@@ -968,7 +968,9 @@ static inline bool oktin_q4_use_u128(int in_dim) {
 }
 
 // Per-device cached hardware __dp4a capability (sm_61+).
-// Avoids bloated software-DP4A u128 SASS and low occupancy on Maxwell/GP100 (sm_50/sm_52/sm_60).
+// Requires OKTIN_HAS_SM61_CODE from build.rs so single-arch sm_50 builds never dispatch
+// compiled-out u128/lmhead_smem kernels on sm_61+ GPUs via compute_50 PTX JIT.
+#ifdef OKTIN_HAS_SM61_CODE
 static std::atomic<int8_t> g_dev_has_dp4a[64]; // 0 = unknown, 1 = < sm_61, 2 = >= sm_61
 static inline bool oktin_device_has_dp4a() {
     int dev = 0;
@@ -986,6 +988,11 @@ static inline bool oktin_device_has_dp4a() {
     g_dev_has_dp4a[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
+#else
+static inline bool oktin_device_has_dp4a() {
+    return false;
+}
+#endif
 
 __device__ __forceinline__ float oktin_fp32_q4_u32_dot(uint32_t p, const float4* x4, int col4_base) {
     float4 a = __ldg(&x4[col4_base]);
@@ -1865,7 +1872,7 @@ __device__ __forceinline__ void oktin_attn_pack_q8_g64(
     }
 }
 
-// Fused GQA attention + Q8_G64 quantization (for head_dim == 64 or 128, i.e. 1 or 2 groups/head).
+// Fused GQA attention + Q8_G64 quantization (for head_dim == 64, 128, 192, or 256; 1..=4 groups/head).
 // Eliminates global write/read of d_attn and removes 28-36 kernel launches per token.
 __global__ void kernel_gqa_attention_kv_bf16_q8_g(
     const float* __restrict__ q,
@@ -2942,10 +2949,19 @@ __device__ __forceinline__ void oktin_head_rmsnorm_pair(
     int lane = idx & 31;
     int wid = idx >> 5;
     int n_warps = (half + 31) >> 5;
+    int active_lanes = min(32, half - wid * 32);
     float ss = x0 * x0 + x1 * x1;
-    unsigned mask = __activemask();
-    for (int off = 16; off > 0; off >>= 1) {
-        ss += __shfl_xor_sync(mask, ss, off);
+    if (active_lanes == 32) {
+        for (int off = 16; off > 0; off >>= 1) {
+            ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        }
+    } else {
+        unsigned mask = __activemask();
+        for (int off = 16; off > 0; off >>= 1) {
+            int src = lane ^ off;
+            float other = __shfl_sync(mask, ss, (src < active_lanes) ? src : lane);
+            if (src < active_lanes) ss += other;
+        }
     }
     if (lane == 0) s_buf[wid] = ss;
     __syncthreads();
@@ -3426,9 +3442,18 @@ __device__ __forceinline__ float block_reduce_max_abs_kv(float v, float* s_buf, 
     int lane = tid & 31;
     int wid = tid >> 5;
     int n_warps = (half_dim + 31) >> 5;
-    unsigned mask = __activemask();
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(mask, v, off));
+    int active_lanes = min(32, half_dim - wid * 32);
+    if (active_lanes == 32) {
+        for (int off = 16; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        }
+    } else {
+        unsigned mask = __activemask();
+        for (int off = 16; off > 0; off >>= 1) {
+            int src = lane ^ off;
+            float other = __shfl_sync(mask, v, (src < active_lanes) ? src : lane);
+            if (src < active_lanes) v = fmaxf(v, other);
+        }
     }
     if (lane == 0) s_buf[wid] = v;
     __syncthreads();

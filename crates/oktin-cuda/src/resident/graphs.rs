@@ -1123,6 +1123,12 @@ impl ResidentCudaEngine {
         token_id: u32,
         pos: usize,
     ) -> Result<(), CudaError> {
+        if self.pinned_tok_out.is_null() {
+            return Err(CudaError::KernelError(-1));
+        }
+        if self.sampling.temperature > 0.0 && self.pinned_logits.is_null() {
+            return Err(CudaError::KernelError(-1));
+        }
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -1172,32 +1178,42 @@ impl ResidentCudaEngine {
                 self.cuda_graph_exec,
                 self.decode_stream,
             ))?;
-            if self.sampling.temperature > 0.0 {
-                chk(oktin_cuda_memcpy_d2h_async(
+            let d2h_rc = if self.sampling.temperature > 0.0 {
+                oktin_cuda_memcpy_d2h_async(
                     self.pinned_logits as *mut c_void,
                     self.d_logits.as_ptr(),
                     self.cfg.vocab * 4,
                     self.decode_stream,
-                ))?;
+                )
             } else {
-                chk(oktin_cuda_memcpy_d2h_async(
+                oktin_cuda_memcpy_d2h_async(
                     self.pinned_tok_out as *mut c_void,
                     self.d_tok_out.as_ptr(),
                     4,
                     self.decode_stream,
-                ))?;
+                )
+            };
+            if d2h_rc != 0 {
+                let _ = oktin_cuda_stream_sync(self.decode_stream);
+                return Err(CudaError::KernelError(d2h_rc));
             }
         }
         Ok(())
     }
 
     pub(super) fn finish_token_graph_async(&mut self) -> Result<u32, CudaError> {
+        if self.sampling.temperature > 0.0 && self.pinned_logits.is_null() {
+            return Err(CudaError::KernelError(-1));
+        }
+        if self.sampling.temperature <= 0.0 && self.pinned_tok_out.is_null() {
+            return Err(CudaError::KernelError(-1));
+        }
         let rc = unsafe { oktin_cuda_stream_sync(self.decode_stream) };
         if rc != 0 {
             return Err(CudaError::KernelError(rc));
         }
         if self.sampling.temperature > 0.0 {
-            // SAFETY: stream sync completed and `pinned_logits` holds `cfg.vocab` valid f32s.
+            // SAFETY: stream sync completed and `pinned_logits` is non-null with `cfg.vocab` f32s.
             let logits = unsafe { std::slice::from_raw_parts(self.pinned_logits, self.cfg.vocab) };
             Ok(sample_logits(logits, &self.sampling, &mut self.rng_state))
         } else {

@@ -106,6 +106,16 @@ fn detect_gpu_archs() -> Vec<String> {
     archs
 }
 
+fn arch_compute_cap(arch: &str) -> Option<u32> {
+    let trimmed = arch.trim();
+    let code = trimmed
+        .strip_prefix("sm_")
+        .or_else(|| trimmed.strip_prefix("compute_"))
+        .unwrap_or(trimmed);
+    let digits: String = code.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
 fn arch_to_gencode(arch: &str) -> String {
     let trimmed = arch.trim();
     let code = trimmed
@@ -229,6 +239,13 @@ fn main() {
         out_dir.join("liboktin_kernels.a")
     };
 
+    let ptx_arch = arch_list
+        .iter()
+        .max_by_key(|a| arch_compute_cap(a).unwrap_or(0));
+    let has_sm61_code = ptx_arch
+        .and_then(|a| arch_compute_cap(a))
+        .is_some_and(|cc| cc >= 61);
+
     let sources = [
         ("kernels/oktin_kernels.cu", &obj_path),
         ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
@@ -236,13 +253,16 @@ fn main() {
     for (src, dst) in sources {
         let mut cmd = Command::new(&nvcc);
         cmd.args(["-O3", "--use_fast_math", "-Xfatbin=-compress-all"]);
+        if has_sm61_code {
+            cmd.arg("-DOKTIN_HAS_SM61_CODE");
+        }
         if arch_list.len() == 1 {
             cmd.arg(format!("-arch={}", arch_list[0]));
         } else {
             for arch in &arch_list {
                 cmd.arg(arch_to_gencode(arch));
             }
-            if let Some(highest) = arch_list.last() {
+            if let Some(highest) = ptx_arch {
                 cmd.arg(arch_to_ptx_gencode(highest));
             }
         }

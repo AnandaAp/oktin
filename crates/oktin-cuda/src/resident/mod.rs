@@ -107,6 +107,10 @@ unsafe impl Sync for ResidentCudaEngine {}
 impl Drop for ResidentCudaEngine {
     fn drop(&mut self) {
         unsafe {
+            if !self.decode_stream.is_null() {
+                // Ensure no async D2H/H2D DMA into pinned buffers or graphs is in flight before freeing.
+                let _ = oktin_cuda_stream_sync(self.decode_stream);
+            }
             if !self.cuda_graph.is_null() || !self.cuda_graph_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
                 self.cuda_graph = std::ptr::null_mut();
@@ -645,6 +649,324 @@ mod pr_c_tests {
                 oktin_q4_gemv_swiglu_dp4a(nu, nv, nu, nv, nv, nf, nf, nm, 4, 72),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn test_pr_d_fused_qk_norm_rope_and_quant_attn_q8() {
+        let chk = |rc: i32| assert_eq!(rc, 0, "CUDA error code {rc}");
+        // Exercise non-multiple-of-32 `half` (head_dim = 80, 96) and partial RoPE (128, rotary=64).
+        for (head_dim, rotary_dim, asym_k_null) in
+            [(80usize, 80usize, false), (96, 96, true), (128, 64, false)]
+        {
+            let num_heads = 4usize;
+            let num_kv_heads = 2usize;
+            let half = head_dim / 2;
+            let r_dim = rotary_dim;
+            let r_half = r_dim / 2;
+            let pos = 3i32;
+            let seq_len = 4i32;
+            let q_in: Vec<f32> = (0..num_heads * head_dim)
+                .map(|i| ((i as f32) * 0.19).sin())
+                .collect();
+            let k_in: Vec<f32> = (0..num_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.13 + 0.4).cos())
+                .collect();
+            let v_in: Vec<f32> = (0..num_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.07 - 0.2).sin())
+                .collect();
+            let qn_u16: Vec<u16> = (0..head_dim)
+                .map(|i| f32_to_bf16_u16(0.8 + (i as f32) * 0.005))
+                .collect();
+            let kn_u16: Vec<u16> = (0..head_dim)
+                .map(|i| f32_to_bf16_u16(1.2 - (i as f32) * 0.004))
+                .collect();
+            let inv_freq: Vec<f32> = (0..half)
+                .map(|i| {
+                    if i < r_half {
+                        1.0f32 / 10000.0f32.powf((2.0 * i as f32) / r_dim as f32)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let eps = 1e-6f32;
+            let params = [0i32, pos, seq_len];
+
+            // CPU reference for Q/K norm + RoPE (matches disjoint pair layout).
+            let mut q_ref = q_in.clone();
+            for h in 0..num_heads {
+                let s = &mut q_ref[h * head_dim..(h + 1) * head_dim];
+                let ss: f32 = s.iter().map(|v| v * v).sum();
+                let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+                for (d, x) in s.iter_mut().enumerate() {
+                    *x *= inv * bf16_to_f32(qn_u16[d]);
+                }
+                for i in 0..r_half {
+                    let ang = pos as f32 * inv_freq[i];
+                    let (sa, ca) = ang.sin_cos();
+                    let (x0, x1) = (s[i], s[i + r_half]);
+                    s[i] = x0 * ca - x1 * sa;
+                    s[i + r_half] = x1 * ca + x0 * sa;
+                }
+            }
+            let mut k_ref = k_in.clone();
+            for kh in 0..num_kv_heads {
+                let s = &mut k_ref[kh * head_dim..(kh + 1) * head_dim];
+                if !asym_k_null {
+                    let ss: f32 = s.iter().map(|v| v * v).sum();
+                    let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+                    for (d, x) in s.iter_mut().enumerate() {
+                        *x *= inv * bf16_to_f32(kn_u16[d]);
+                    }
+                }
+                for i in 0..r_half {
+                    let ang = pos as f32 * inv_freq[i];
+                    let (sa, ca) = ang.sin_cos();
+                    let (x0, x1) = (s[i], s[i + r_half]);
+                    s[i] = x0 * ca - x1 * sa;
+                    s[i + r_half] = x1 * ca + x0 * sa;
+                }
+            }
+
+            let d_q = DeviceBuf::upload_bytes(f32_bytes(&q_in)).unwrap();
+            let d_k = DeviceBuf::upload_bytes(f32_bytes(&k_in)).unwrap();
+            let d_v = DeviceBuf::upload_bytes(f32_bytes(&v_in)).unwrap();
+            let d_qn = DeviceBuf::upload_bytes(u16_bytes(&qn_u16)).unwrap();
+            let d_kn = DeviceBuf::upload_bytes(u16_bytes(&kn_u16)).unwrap();
+            let d_inv = DeviceBuf::upload_bytes(f32_bytes(&inv_freq)).unwrap();
+            let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 12) };
+            let d_params = DeviceBuf::upload_bytes(p_bytes).unwrap();
+            let kv_elems = (seq_len as usize) * num_kv_heads * head_dim;
+            let d_kc_q8 = DeviceBuf::alloc(kv_elems).unwrap();
+            let d_vc_q4 = DeviceBuf::alloc(kv_elems / 2).unwrap();
+            let d_ks = DeviceBuf::alloc((seq_len as usize) * num_kv_heads * 4).unwrap();
+            let d_vs = DeviceBuf::alloc((seq_len as usize) * num_kv_heads * 4).unwrap();
+
+            let kn_ptr = if asym_k_null {
+                std::ptr::null()
+            } else {
+                d_kn.as_ptr()
+            };
+            chk(unsafe {
+                oktin_rope_kv_append_k8v4_g(
+                    d_q.as_f32_ptr(),
+                    d_k.as_f32_ptr(),
+                    d_v.as_f32_ptr(),
+                    d_kc_q8.as_ptr() as *mut i8,
+                    d_vc_q4.as_ptr() as *mut u8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_inv.as_f32_ptr(),
+                    num_heads as i32,
+                    num_kv_heads as i32,
+                    head_dim as i32,
+                    r_dim as i32,
+                    d_params.as_ptr() as *const i32,
+                    d_qn.as_ptr(),
+                    kn_ptr,
+                    eps,
+                )
+            });
+            let mut got_q = vec![0.0f32; num_heads * head_dim];
+            let mut got_k = vec![0.0f32; num_kv_heads * head_dim];
+            chk(unsafe { oktin_cuda_synchronize() });
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h(
+                    got_q.as_mut_ptr() as *mut c_void,
+                    d_q.as_ptr(),
+                    got_q.len() * 4,
+                )
+            });
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h(
+                    got_k.as_mut_ptr() as *mut c_void,
+                    d_k.as_ptr(),
+                    got_k.len() * 4,
+                )
+            });
+            for (i, (&g, &r)) in got_q.iter().zip(q_ref.iter()).enumerate() {
+                assert!(
+                    (g - r).abs() < 1e-4,
+                    "q_norm hd={head_dim} rd={r_dim} i={i}: got={g} ref={r}"
+                );
+            }
+            for (i, (&g, &r)) in got_k.iter().zip(k_ref.iter()).enumerate() {
+                assert!(
+                    (g - r).abs() < 1e-4,
+                    "k_norm hd={head_dim} rd={r_dim} asym={asym_k_null} i={i}: got={g} ref={r}"
+                );
+            }
+
+            // Verify fused quantized attn+Q8 vs unfused attn + quantize_q8_g64 for head_dim=128.
+            if head_dim == 128 {
+                let scale = 1.0f32 / (head_dim as f32).sqrt();
+                let q_dim = num_heads * head_dim;
+                let n_groups = q_dim / 64;
+                let d_attn = DeviceBuf::alloc(q_dim * 4).unwrap();
+                let d_p_ref = DeviceBuf::alloc(n_groups * 8 * 8).unwrap();
+                let d_s_ref = DeviceBuf::alloc(n_groups * 4).unwrap();
+                let d_b_ref = DeviceBuf::alloc(n_groups * 4).unwrap();
+                let d_p_fus = DeviceBuf::alloc(n_groups * 8 * 8).unwrap();
+                let d_s_fus = DeviceBuf::alloc(n_groups * 4).unwrap();
+                let d_b_fus = DeviceBuf::alloc(n_groups * 4).unwrap();
+
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_g(
+                        d_q.as_f32_ptr(),
+                        d_kc_q8.as_ptr() as *const i8,
+                        d_vc_q4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_attn.as_f32_ptr(),
+                        num_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_quantize_q8_g64(
+                        d_attn.as_f32_ptr(),
+                        d_p_ref.as_ptr(),
+                        d_s_ref.as_f32_ptr(),
+                        d_b_ref.as_f32_ptr(),
+                        q_dim as i32,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_q8_g(
+                        d_q.as_f32_ptr(),
+                        d_kc_q8.as_ptr() as *const i8,
+                        d_vc_q4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_p_fus.as_ptr(),
+                        d_s_fus.as_f32_ptr(),
+                        d_b_fus.as_f32_ptr(),
+                        num_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                let mut pr = vec![0u8; n_groups * 64];
+                let mut pf = vec![0u8; n_groups * 64];
+                let mut sr = vec![0.0f32; n_groups];
+                let mut sf = vec![0.0f32; n_groups];
+                let mut br = vec![0.0f32; n_groups];
+                let mut bf = vec![0.0f32; n_groups];
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pr.as_mut_ptr() as *mut c_void,
+                        d_p_ref.as_ptr(),
+                        pr.len(),
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pf.as_mut_ptr() as *mut c_void,
+                        d_p_fus.as_ptr(),
+                        pf.len(),
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        sr.as_mut_ptr() as *mut c_void,
+                        d_s_ref.as_ptr(),
+                        sr.len() * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        sf.as_mut_ptr() as *mut c_void,
+                        d_s_fus.as_ptr(),
+                        sf.len() * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        br.as_mut_ptr() as *mut c_void,
+                        d_b_ref.as_ptr(),
+                        br.len() * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        bf.as_mut_ptr() as *mut c_void,
+                        d_b_fus.as_ptr(),
+                        bf.len() * 4,
+                    )
+                });
+                assert_eq!(pf, pr, "k8v4_q8_g packed bytes mismatch vs unfused");
+                for g in 0..n_groups {
+                    assert!((sf[g] - sr[g]).abs() < 1e-6);
+                    assert!((bf[g] - br[g]).abs() < 1e-4);
+                }
+
+                // Also verify q8_q8_g vs unfused q8_g + quantize_q8_g64.
+                let d_vc_q8 = DeviceBuf::alloc(kv_elems).unwrap();
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_g(
+                        d_q.as_f32_ptr(),
+                        d_kc_q8.as_ptr() as *const i8,
+                        d_vc_q8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_attn.as_f32_ptr(),
+                        num_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_quantize_q8_g64(
+                        d_attn.as_f32_ptr(),
+                        d_p_ref.as_ptr(),
+                        d_s_ref.as_f32_ptr(),
+                        d_b_ref.as_f32_ptr(),
+                        q_dim as i32,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_q8_g(
+                        d_q.as_f32_ptr(),
+                        d_kc_q8.as_ptr() as *const i8,
+                        d_vc_q8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_p_fus.as_ptr(),
+                        d_s_fus.as_f32_ptr(),
+                        d_b_fus.as_f32_ptr(),
+                        num_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pr.as_mut_ptr() as *mut c_void,
+                        d_p_ref.as_ptr(),
+                        pr.len(),
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pf.as_mut_ptr() as *mut c_void,
+                        d_p_fus.as_ptr(),
+                        pf.len(),
+                    )
+                });
+                assert_eq!(pf, pr, "q8_q8_g packed bytes mismatch vs unfused");
+            }
         }
     }
 }

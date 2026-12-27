@@ -539,11 +539,23 @@ impl ResidentCudaEngine {
 
         let mut generated = 0usize;
         let start_gen_pos = effective_prompt.len();
-        let temp_pinned = self.sampling.temperature <= 0.0 || self.ensure_pinned_logits();
+        // Short-circuit before allocating pinned_logits when pipelining is unavailable.
         let can_pipeline = self.use_cuda_graph
             && self.cpu_layer_count() == 0
             && !self.pinned_tok_out.is_null()
-            && temp_pinned;
+            && (self.sampling.temperature <= 0.0 || self.ensure_pinned_logits());
+
+        struct InflightSyncGuard(*mut c_void);
+        impl Drop for InflightSyncGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: drain in-flight async DMA/graph launch before unwinding.
+                    unsafe {
+                        let _ = oktin_cuda_stream_sync(self.0);
+                    }
+                }
+            }
+        }
 
         for step in 0..max_new_tokens {
             let cur_pos = start_gen_pos + step;
@@ -558,7 +570,9 @@ impl ResidentCudaEngine {
                 // Launch next token's CUDA Graph asynchronously BEFORE emitting `next_tok`,
                 // overlapping 100% of detokenizer + IPC + HTTP SSE work with GPU compute.
                 self.launch_token_graph_async(next_tok, cur_pos)?;
+                let mut sync_guard = InflightSyncGuard(self.decode_stream);
                 let keep_going = on_token(next_tok);
+                sync_guard.0 = std::ptr::null_mut();
                 let produced = self.finish_token_graph_async()?;
                 if !keep_going {
                     break;
