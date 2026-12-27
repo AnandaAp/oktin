@@ -376,25 +376,10 @@ pub(crate) fn tokenize_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Returns the current process resident set size (RSS) in MiB by reading
-/// `/proc/self/statm` on Linux. Returns `0` on unsupported platforms or errors.
+/// Returns the current process resident set size (RSS) in MiB.
+/// Delegates to `oktin_hw::process_rss_mb()` (Linux `/proc/self/status`, Windows `K32GetProcessMemoryInfo`).
 pub fn current_process_rss_mb() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
-            && let Some(rss_pages_str) = statm.split_whitespace().nth(1)
-            && let Ok(rss_pages) = rss_pages_str.parse::<u64>()
-        {
-            let page_size = oktin_hw::profile::detect_page_size() as u64;
-            let bytes = rss_pages.saturating_mul(if page_size > 0 { page_size } else { 4096 });
-            return bytes / (1024 * 1024);
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
+    oktin_hw::process_rss_mb()
 }
 
 pub(crate) fn append_daemon_run_receipt(zdr: ZdrPolicy, receipt: RunReceipt) {

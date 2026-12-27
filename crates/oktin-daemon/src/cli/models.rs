@@ -292,28 +292,35 @@ pub(crate) fn cmd_show(args: &[String]) {
     }
 }
 
-fn read_daemon_rss_mb() -> Option<u64> {
-    let entries = fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(p.join("cmdline")) {
-            let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-            if cmdline.contains("oktin")
-                && cmdline.contains(" up")
-                && let Ok(status) = fs::read_to_string(p.join("status"))
-            {
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:") {
-                        let kb: u64 = rest
-                            .split_whitespace()
-                            .next()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-                        return Some((kb / 1024).max(1));
-                    }
+fn read_daemon_rss_mb(socket_path: &Path) -> Option<u64> {
+    let pid_path = oktin_daemon::daemon_pid_path(socket_path);
+    if let Some(pid) = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| oktin_daemon::parse_pid(&s))
+        && let Some(rss_mb) = oktin_hw::process_rss_mb_for_pid(pid, Some("oktin"))
+    {
+        return Some(rss_mb);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/proc").ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(pid) = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Ok(bytes) = fs::read(p.join("cmdline")) {
+                let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                if cmdline.contains("oktin")
+                    && (cmdline.contains(" up") || cmdline.contains(" serve"))
+                    && let Some(rss_mb) = oktin_hw::process_rss_mb_for_pid(pid, None)
+                {
+                    return Some(rss_mb);
                 }
             }
         }
@@ -346,7 +353,7 @@ pub(crate) fn cmd_ps(args: &[String]) {
             .unwrap_or(&line);
         let model_id =
             extract_json_string(models_slice, "id").unwrap_or_else(|| "unknown".to_string());
-        let rss_mb = read_daemon_rss_mb().unwrap_or(0);
+        let rss_mb = read_daemon_rss_mb(&socket_path).unwrap_or(0);
         println!(
             "{:<28} {:<10} {:<18} {:<14}",
             "MODEL", "RAM", "SOCKET", "STATUS"
