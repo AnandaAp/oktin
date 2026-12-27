@@ -408,6 +408,112 @@ fn aligned_rows_per_task(out_dim: usize, threads: usize) -> usize {
         .next_multiple_of(4)
 }
 
+#[inline(always)]
+fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+/// `sum(q[i] * bf16(k[i]))` with an AVX2+FMA fast path (scalar fallback elsewhere).
+#[inline]
+fn bf16_dot_f32(q: &[f32], k: &[u16]) -> f32 {
+    debug_assert_eq!(q.len(), k.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; the kernel bounds itself to `min(len)`.
+            return unsafe { bf16_dot_f32_avx2(q, k) };
+        }
+    }
+    q.iter()
+        .zip(k)
+        .map(|(&a, &b)| a * bf16_bits_to_f32(b))
+        .sum()
+}
+
+/// `o[i] = o[i] * corr + w * bf16(v[i])` with an AVX2+FMA fast path.
+#[inline]
+fn bf16_scale_axpy(o: &mut [f32], corr: f32, w: f32, v: &[u16]) {
+    debug_assert_eq!(o.len(), v.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; the kernel bounds itself to `min(len)`.
+            unsafe { bf16_scale_axpy_avx2(o, corr, w, v) };
+            return;
+        }
+    }
+    for (x, &b) in o.iter_mut().zip(v) {
+        *x = *x * corr + w * bf16_bits_to_f32(b);
+    }
+}
+
+/// # Safety
+/// Caller must guarantee AVX2+FMA support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bf16_dot_f32_avx2(q: &[f32], k: &[u16]) -> f32 {
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = q.len().min(k.len());
+        let (qp, kp) = (q.as_ptr(), k.as_ptr());
+        let load_bf16 = |p: *const u16| -> __m256 {
+            _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i)),
+                16,
+            ))
+        };
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), load_bf16(kp.add(i)), a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i + 8)), load_bf16(kp.add(i + 8)), a1);
+            i += 16;
+        }
+        if i + 8 <= n {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), load_bf16(kp.add(i)), a0);
+            i += 8;
+        }
+        let acc = _mm256_add_ps(a0, a1);
+        let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        let mut r = _mm_cvtss_f32(s);
+        while i < n {
+            r += *qp.add(i) * bf16_bits_to_f32(*kp.add(i));
+            i += 1;
+        }
+        r
+    }
+}
+
+/// # Safety
+/// Caller must guarantee AVX2+FMA support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bf16_scale_axpy_avx2(o: &mut [f32], corr: f32, w: f32, v: &[u16]) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = o.len().min(v.len());
+        let (op, vp) = (o.as_mut_ptr(), v.as_ptr());
+        let (cv, wv) = (_mm256_set1_ps(corr), _mm256_set1_ps(w));
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let vf = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(_mm_loadu_si128(vp.add(i) as *const __m128i)),
+                16,
+            ));
+            let ov = _mm256_mul_ps(_mm256_loadu_ps(op.add(i)), cv);
+            _mm256_storeu_ps(op.add(i), _mm256_fmadd_ps(wv, vf, ov));
+            i += 8;
+        }
+        while i < n {
+            *op.add(i) = *op.add(i) * corr + w * bf16_bits_to_f32(*vp.add(i));
+            i += 1;
+        }
+    }
+}
+
 /// AVX2 vectorized `q8_eo` activation packer (round-to-nearest-even, de-interleaved into 32 even + 32 odd i8).
 ///
 /// # Safety
@@ -1559,8 +1665,9 @@ pub struct CpuLayer {
     pub up_w: HostWeight,
     pub down_w: HostWeight,
     pub moe: Option<CpuMoeBlock>,
-    k_cache: Vec<u16>,
-    v_cache: Vec<u16>,
+    /// Head-major KV cache: one growable `Vec<u16>` (bf16 bits) per KV head, positions contiguous.
+    k_cache: Vec<Vec<u16>>,
+    v_cache: Vec<Vec<u16>>,
 }
 
 impl CpuLayer {
@@ -1909,7 +2016,11 @@ impl CpuLayer {
     }
 
     pub fn kv_cache_bytes(&self) -> usize {
-        (self.k_cache.capacity() + self.v_cache.capacity()) * 2
+        self.k_cache
+            .iter()
+            .chain(self.v_cache.iter())
+            .map(|c| c.capacity() * 2)
+            .sum()
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -1918,20 +2029,28 @@ impl CpuLayer {
 
     /// Drops cached positions `>= len` (longest-common-prefix KV reuse).
     pub fn truncate(&mut self, len: usize, kv_dim: usize) {
-        self.k_cache.truncate(len * kv_dim);
-        self.v_cache.truncate(len * kv_dim);
+        let n_kv = self.k_cache.len();
+        if n_kv == 0 {
+            return;
+        }
+        let head_dim = kv_dim / n_kv;
+        for c in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+            c.truncate(len * head_dim);
+        }
     }
 
+    /// Clears every head's positions while preserving `k_cache.len() == num_kv_heads`.
     pub fn clear(&mut self) {
-        self.k_cache.clear();
-        self.v_cache.clear();
+        for c in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+            c.clear();
+        }
     }
 
     pub fn clear_and_shrink(&mut self) {
-        self.k_cache.clear();
-        self.k_cache.shrink_to_fit();
-        self.v_cache.clear();
-        self.v_cache.shrink_to_fit();
+        for c in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+            c.clear();
+            c.shrink_to_fit();
+        }
     }
 
     /// Runs this layer over `hidden = [t, cfg.hidden]` for positions `start_pos..start_pos + t`.
@@ -2045,20 +2164,30 @@ impl CpuLayer {
             rope.apply(&mut k[j * kvd..(j + 1) * kvd], start_pos + j);
         }
 
-        self.truncate(start_pos, kvd);
-        if self.k_cache.capacity() == 0 {
-            let init_seq = cfg.max_seq.min(256);
-            self.k_cache.reserve(init_seq * kvd);
-            self.v_cache.reserve(init_seq * kvd);
-        }
-        self.k_cache
-            .extend(k.iter().map(|&val| f32_to_bf16_bits(val)));
-        self.v_cache
-            .extend(v.iter().map(|&val| f32_to_bf16_bits(val)));
-
-        // Causal GQA attention, parallel over (token, head).
         let n_kv = cfg.num_kv_heads.max(1);
         let n_h = cfg.num_heads.max(1);
+        debug_assert_eq!(kvd, n_kv * hd);
+        self.truncate(start_pos, kvd);
+        if self.k_cache.len() != n_kv {
+            self.k_cache.resize_with(n_kv, Vec::new);
+            self.v_cache.resize_with(n_kv, Vec::new);
+        }
+        if self.k_cache[0].capacity() == 0 {
+            let init_seq = cfg.max_seq.min(256);
+            for c in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+                c.reserve(init_seq * hd);
+            }
+        }
+        for j in 0..t {
+            for h in 0..n_kv {
+                let o = j * kvd + h * hd;
+                self.k_cache[h].extend(k[o..o + hd].iter().map(|&val| f32_to_bf16_bits(val)));
+                self.v_cache[h].extend(v[o..o + hd].iter().map(|&val| f32_to_bf16_bits(val)));
+            }
+        }
+
+        // Causal GQA attention, parallel over (token, head).
+
         let scale = 1.0 / cfg.query_pre_attn_scalar.unwrap_or(hd as f32).sqrt();
         let attn_softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
         let mut attn = std::mem::take(&mut scratch.attn);
@@ -2079,14 +2208,9 @@ impl CpuLayer {
                     let mut max_s = f32::NEG_INFINITY;
                     let mut sum_exp = 0.0f32;
                     for p in 0..seq {
-                        let kh = &kc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let vh = &vc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let mut s = qh
-                            .iter()
-                            .zip(kh)
-                            .map(|(&a, &b)| a * f32::from_bits((b as u32) << 16))
-                            .sum::<f32>()
-                            * scale;
+                        let kh = &kc[kv_h][p * hd..(p + 1) * hd];
+                        let vh = &vc[kv_h][p * hd..(p + 1) * hd];
+                        let mut s = bf16_dot_f32(qh, kh) * scale;
                         if attn_softcap > 0.0 {
                             s = softcap(s, attn_softcap);
                         }
@@ -2100,16 +2224,12 @@ impl CpuLayer {
                                 0.0
                             };
                             sum_exp = sum_exp * corr + 1.0;
-                            for (o, &vb) in out_h.iter_mut().zip(vh) {
-                                *o = *o * corr + f32::from_bits((vb as u32) << 16);
-                            }
+                            bf16_scale_axpy(out_h, corr, 1.0, vh);
                             max_s = s;
                         } else {
                             let w = (s - max_s).exp();
                             sum_exp += w;
-                            for (o, &vb) in out_h.iter_mut().zip(vh) {
-                                *o += w * f32::from_bits((vb as u32) << 16);
-                            }
+                            bf16_scale_axpy(out_h, 1.0, w, vh);
                         }
                     }
                     let inv = 1.0 / sum_exp.max(1e-12);
@@ -2381,6 +2501,46 @@ pub fn forward_layers_with_scratch(
 #[cfg(test)]
 mod v014_arch_tests {
     use super::*;
+
+    #[test]
+    fn test_bf16_attention_simd_matches_scalar() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 4.0 - 2.0
+        };
+        for n in [
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 64, 80, 96, 128, 131, 256,
+        ] {
+            let q: Vec<f32> = (0..n).map(|_| next()).collect();
+            let kb: Vec<u16> = (0..n).map(|_| (next().to_bits() >> 16) as u16).collect();
+            let scalar: f32 = q
+                .iter()
+                .zip(&kb)
+                .map(|(&a, &b)| a * bf16_bits_to_f32(b))
+                .sum();
+            let got = bf16_dot_f32(&q, &kb);
+            assert!(
+                (got - scalar).abs() <= 1e-4 * (1.0 + scalar.abs()),
+                "dot n={n}: {got} vs {scalar}"
+            );
+
+            let (corr, w) = (0.37f32, 1.9f32);
+            let mut o: Vec<f32> = (0..n).map(|_| next()).collect();
+            let expect: Vec<f32> = o
+                .iter()
+                .zip(&kb)
+                .map(|(&x, &b)| x * corr + w * bf16_bits_to_f32(b))
+                .collect();
+            bf16_scale_axpy(&mut o, corr, w, &kb);
+            for (i, (g, e)) in o.iter().zip(&expect).enumerate() {
+                assert!(
+                    (g - e).abs() <= 1e-5 * (1.0 + e.abs()),
+                    "axpy n={n} i={i}: {g} vs {e}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_gelu_tanh_and_softcap() {
