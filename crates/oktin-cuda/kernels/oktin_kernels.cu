@@ -968,9 +968,21 @@ static inline bool oktin_q4_use_u128(int in_dim) {
 }
 
 // Per-device cached hardware __dp4a capability (sm_61+).
-// Requires OKTIN_HAS_SM61_CODE from build.rs so single-arch sm_50 builds never dispatch
-// compiled-out u128/lmhead_smem kernels on sm_61+ GPUs via compute_50 PTX JIT.
+// Requires OKTIN_HAS_SM61_CODE from build.rs AND attr.binaryVersion >= 61 so neither
+// single-arch sm_50 builds (JIT'd on sm_61+) nor gap fatbins (e.g. sm_60,sm_75 run on sm_61)
+// ever dispatch compiled-out u128/lmhead_smem/qkv<true>/swiglu<true> stubs.
 #ifdef OKTIN_HAS_SM61_CODE
+__global__ void kernel_q4_gemv_dp4a_u128(
+    const uint8_t* __restrict__ weight_q4,
+    const __nv_bfloat16* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ bias,
+    const int2* __restrict__ x_pairs,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ x_bias,
+    float* __restrict__ out,
+    int out_dim,
+    int in_dim
+);
 static std::atomic<int8_t> g_dev_has_dp4a[64]; // 0 = unknown, 1 = < sm_61, 2 = >= sm_61
 static inline bool oktin_device_has_dp4a() {
     int dev = 0;
@@ -980,11 +992,12 @@ static inline bool oktin_device_has_dp4a() {
     int8_t cached = g_dev_has_dp4a[dev].load(std::memory_order_relaxed);
     if (cached != 0) return cached == 2;
     int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess
-        || cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        return false;
-    }
-    bool ok = (major * 10 + minor) >= 61;
+    cudaFuncAttributes attr;
+    bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess
+        && cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess
+        && (major * 10 + minor) >= 61
+        && cudaFuncGetAttributes(&attr, kernel_q4_gemv_dp4a_u128) == cudaSuccess
+        && attr.binaryVersion >= 61;
     g_dev_has_dp4a[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
@@ -2956,7 +2969,7 @@ __device__ __forceinline__ void oktin_head_rmsnorm_pair(
             ss += __shfl_xor_sync(0xffffffffu, ss, off);
         }
     } else {
-        unsigned mask = __activemask();
+        unsigned mask = (1u << active_lanes) - 1u;
         for (int off = 16; off > 0; off >>= 1) {
             int src = lane ^ off;
             float other = __shfl_sync(mask, ss, (src < active_lanes) ? src : lane);
@@ -3448,7 +3461,7 @@ __device__ __forceinline__ float block_reduce_max_abs_kv(float v, float* s_buf, 
             v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
         }
     } else {
-        unsigned mask = __activemask();
+        unsigned mask = (1u << active_lanes) - 1u;
         for (int off = 16; off > 0; off >>= 1) {
             int src = lane ^ off;
             float other = __shfl_sync(mask, v, (src < active_lanes) ? src : lane);

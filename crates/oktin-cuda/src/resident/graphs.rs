@@ -1147,12 +1147,13 @@ impl ResidentCudaEngine {
             *p_params.add(1) = pos as i32;
             *p_params.add(2) = seq_len as i32;
 
-            chk(oktin_cuda_memcpy_h2d_async(
+            let h2d1_rc = oktin_cuda_memcpy_h2d_async(
                 self.d_params.as_ptr(),
                 p_params as *const c_void,
                 12,
                 self.decode_stream,
-            ))?;
+            );
+            chk(h2d1_rc)?;
             if self.repetition_penalty > 1.0 && win > 0 {
                 let p_recent = self.pinned_tok_out.add(4);
                 let recent_slice = std::slice::from_raw_parts_mut(p_recent, win);
@@ -1167,17 +1168,22 @@ impl ResidentCudaEngine {
                         }
                     }
                 }
-                chk(oktin_cuda_memcpy_h2d_async(
+                let h2d2_rc = oktin_cuda_memcpy_h2d_async(
                     self.d_recent_tokens.as_ptr(),
                     p_recent as *const c_void,
                     win * 4,
                     self.decode_stream,
-                ))?;
+                );
+                if h2d2_rc != 0 {
+                    let _ = oktin_cuda_stream_sync(self.decode_stream);
+                    return Err(CudaError::KernelError(h2d2_rc));
+                }
             }
-            chk(oktin_cuda_graph_launch(
-                self.cuda_graph_exec,
-                self.decode_stream,
-            ))?;
+            let gl_rc = oktin_cuda_graph_launch(self.cuda_graph_exec, self.decode_stream);
+            if gl_rc != 0 {
+                let _ = oktin_cuda_stream_sync(self.decode_stream);
+                return Err(CudaError::KernelError(gl_rc));
+            }
             let d2h_rc = if self.sampling.temperature > 0.0 {
                 oktin_cuda_memcpy_d2h_async(
                     self.pinned_logits as *mut c_void,
@@ -1202,15 +1208,15 @@ impl ResidentCudaEngine {
     }
 
     pub(super) fn finish_token_graph_async(&mut self) -> Result<u32, CudaError> {
+        let rc = unsafe { oktin_cuda_stream_sync(self.decode_stream) };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
         if self.sampling.temperature > 0.0 && self.pinned_logits.is_null() {
             return Err(CudaError::KernelError(-1));
         }
         if self.sampling.temperature <= 0.0 && self.pinned_tok_out.is_null() {
             return Err(CudaError::KernelError(-1));
-        }
-        let rc = unsafe { oktin_cuda_stream_sync(self.decode_stream) };
-        if rc != 0 {
-            return Err(CudaError::KernelError(rc));
         }
         if self.sampling.temperature > 0.0 {
             // SAFETY: stream sync completed and `pinned_logits` is non-null with `cfg.vocab` f32s.
