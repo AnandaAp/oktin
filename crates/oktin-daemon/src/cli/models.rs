@@ -357,49 +357,149 @@ pub(crate) fn cmd_ps(args: &[String]) {
     }
 }
 
-pub(crate) fn cmd_stop(args: &[String]) {
-    let socket_path = parse_flag_value(args, "--socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path);
-    let _ = Command::new("pkill")
-        .args(["-TERM", "-f", "oktin up"])
-        .status();
-    // Wait until old daemon processes actually exit so CUDA VRAM and mmap pages are fully
-    // released before the next command probes free VRAM (prevents false low-VRAM fallback).
-    let my_pid = std::process::id();
-    let has_other_daemon = || -> bool {
-        let Ok(out) = Command::new("pgrep").args(["-f", "oktin up"]).output() else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .any(|pid| pid != my_pid)
-    };
-    for _ in 0..50 {
-        if !has_other_daemon() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+fn terminate_daemon_by_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
-    if has_other_daemon() {
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-f", "oktin up"])
+    #[cfg(not(windows))]
+    {
+        let term_ok = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !term_ok {
+            return false;
+        }
+        // Wait until the daemon exits so CUDA VRAM and mmap pages are fully released
+        // before the next command probes free VRAM (prevents false low-VRAM fallback).
+        for _ in 0..50 {
+            let still_alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still_alive {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
             .status();
         for _ in 0..20 {
-            if !has_other_daemon() {
+            let still_alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still_alive {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        true
+    }
+}
+
+fn terminate_daemon_fallback() -> bool {
+    #[cfg(windows)]
+    {
+        let self_pid = std::process::id();
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name = 'oktin.exe'\" | \
+             Where-Object {{ $_.ProcessId -ne {self_pid} -and $_.CommandLine -match '\\s(up|serve)(\\s|$)' }} | \
+             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; 'stopped' }}"
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("stopped"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let term_ok = Command::new("pkill")
+            .args(["-TERM", "-f", "oktin (up|serve)"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let my_pid = std::process::id();
+        let has_other_daemon = || -> bool {
+            let Ok(out) = Command::new("pgrep")
+                .args(["-f", "oktin (up|serve)"])
+                .output()
+            else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .any(|pid| pid != my_pid)
+        };
+        for _ in 0..50 {
+            if !has_other_daemon() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if has_other_daemon() {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", "oktin (up|serve)"])
+                .status();
+            for _ in 0..20 {
+                if !has_other_daemon() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        term_ok
+    }
+}
+
+pub(crate) fn cmd_stop(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let pid_path = oktin_daemon::daemon_pid_path(&socket_path);
+    let had_socket = socket_path.exists();
+
+    let stopped = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| oktin_daemon::parse_pid(&s))
+        .map(terminate_daemon_by_pid)
+        .unwrap_or(false)
+        || terminate_daemon_fallback();
+
+    if pid_path.exists() {
+        let _ = fs::remove_file(&pid_path);
     }
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
-    println!("Oktin daemon stopped & model memory released (idle baseline).");
+
+    if stopped {
+        println!("Oktin daemon stopped & model memory released (idle baseline).");
+    } else if had_socket {
+        println!("Cleaned up stale Oktin socket (no running daemon process found).");
+    } else {
+        println!("No active Oktin daemon found.");
+    }
 }
 
 fn is_safe_model_name(name: &str) -> bool {

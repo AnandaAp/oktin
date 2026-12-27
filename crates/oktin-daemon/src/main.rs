@@ -490,12 +490,16 @@ fn cmd_up(args: &[String]) {
         }
     };
 
+    let pid_path = oktin_daemon::daemon_pid_path(server.path());
+    let _ = fs::write(&pid_path, process::id().to_string());
+
     println!(
         "Oktin daemon listening on UDS {} (mode 0600, no TCP ports)",
         server.path().display()
     );
 
     if let Err(err) = serve_server(server, state) {
+        let _ = fs::remove_file(&pid_path);
         oktin_log!(
             LogLevel::Error,
             "oktin-daemon",
@@ -504,6 +508,7 @@ fn cmd_up(args: &[String]) {
         );
         process::exit(1);
     }
+    let _ = fs::remove_file(&pid_path);
 }
 
 fn cmd_status(args: &[String]) {
