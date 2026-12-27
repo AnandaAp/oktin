@@ -3879,11 +3879,23 @@ __global__ void kernel_gqa_attention_kv_k8v4_g(
         float new_max = fmaxf(max_w, score);
         float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
         float exp_cur = __expf(score - new_max);
-        for (int i = 0; i < n_items; ++i) {
-            int d = lane + i * 32;
-            uint8_t packed = __ldg(&v_head[(d < half) ? d : (d - half)]);
-            int qv = (d < half) ? ((int)(packed & 0x0F) - 8) : ((int)((packed >> 4) & 0x0F) - 8);
-            acc[i] = fmaf(exp_cur * vs, (float)qv, acc[i] * exp_old);
+        float ev = exp_cur * vs;
+        if ((head_dim & 63) == 0) {
+            int half_iters = half >> 5;
+            for (int i = 0; i < half_iters; ++i) {
+                uint8_t packed = __ldg(&v_head[lane + i * 32]);
+                int qlo = (int)(packed & 0x0F) - 8;
+                int qhi = (int)(packed >> 4) - 8;
+                acc[i] = fmaf(ev, (float)qlo, acc[i] * exp_old);
+                acc[i + half_iters] = fmaf(ev, (float)qhi, acc[i + half_iters] * exp_old);
+            }
+        } else {
+            for (int i = 0; i < n_items; ++i) {
+                int d = lane + i * 32;
+                uint8_t packed = __ldg(&v_head[(d < half) ? d : (d - half)]);
+                int qv = (d < half) ? ((int)(packed & 0x0F) - 8) : ((int)((packed >> 4) & 0x0F) - 8);
+                acc[i] = fmaf(ev, (float)qv, acc[i] * exp_old);
+            }
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
@@ -3997,11 +4009,23 @@ __global__ void kernel_gqa_attention_kv_k8v4_batch(
         float new_max = fmaxf(max_w, score);
         float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
         float exp_cur = __expf(score - new_max);
-        for (int i = 0; i < n_items; ++i) {
-            int d = lane + i * 32;
-            uint8_t packed = __ldg(&v_head[(d < half) ? d : (d - half)]);
-            int qv = (d < half) ? ((int)(packed & 0x0F) - 8) : ((int)((packed >> 4) & 0x0F) - 8);
-            acc[i] = fmaf(exp_cur * vs, (float)qv, acc[i] * exp_old);
+        float ev = exp_cur * vs;
+        if ((head_dim & 63) == 0) {
+            int half_iters = half >> 5;
+            for (int i = 0; i < half_iters; ++i) {
+                uint8_t packed = __ldg(&v_head[lane + i * 32]);
+                int qlo = (int)(packed & 0x0F) - 8;
+                int qhi = (int)(packed >> 4) - 8;
+                acc[i] = fmaf(ev, (float)qlo, acc[i] * exp_old);
+                acc[i + half_iters] = fmaf(ev, (float)qhi, acc[i + half_iters] * exp_old);
+            }
+        } else {
+            for (int i = 0; i < n_items; ++i) {
+                int d = lane + i * 32;
+                uint8_t packed = __ldg(&v_head[(d < half) ? d : (d - half)]);
+                int qv = (d < half) ? ((int)(packed & 0x0F) - 8) : ((int)((packed >> 4) & 0x0F) - 8);
+                acc[i] = fmaf(ev, (float)qv, acc[i] * exp_old);
+            }
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
