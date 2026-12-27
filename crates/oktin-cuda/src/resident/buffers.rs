@@ -347,8 +347,9 @@ impl DeviceWeight {
     /// Launches the BF16 or Q4_G64 GEMV kernel into `d_out`.
     ///
     /// # Safety
-    /// `d_x` must point to at least `in_dim` valid device `f32` elements and `d_out`
-    /// must point to at least `out_dim` writable device `f32` elements.
+    /// `d_x` must be 16-byte aligned (for `float4` vector loads) and point to at least `in_dim`
+    /// valid device `f32` elements; `d_out` must point to at least `out_dim` writable device
+    /// `f32` elements. For `Q4` weights, `in_dim` must be a multiple of 64.
     #[inline]
     pub unsafe fn gemv(&self, d_x: *const f32, d_out: *mut f32, out_dim: i32, in_dim: i32) -> i32 {
         unsafe {

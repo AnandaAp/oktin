@@ -963,6 +963,10 @@ int oktin_bf16_gemv_fast(
 // 12. q4_gemv_fast: in-situ symmetric group-wise 4-bit GEMV (group_size = 64)
 // Packing: 2 weights per byte, lo = (q0 + 8), hi = (q1 + 8) << 4
 // Scale: 1 BF16 scale per 64 weights (0.53125 bytes/weight — tighter than GGUF Q4_K_M!)
+static inline bool oktin_q4_use_u128(int in_dim) {
+    return ((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096);
+}
+
 __device__ __forceinline__ float oktin_fp32_q4_u32_dot(uint32_t p, const float4* x4, int col4_base) {
     float4 a = __ldg(&x4[col4_base]);
     float4 b = __ldg(&x4[col4_base + 1]);
@@ -990,34 +994,55 @@ __global__ void kernel_q4_gemv_fast(
     int lane = threadIdx.x & 31;
     if (warp_global >= out_dim) return;
 
+    int packed_u32 = in_dim >> 3;          // in_dim / 8 (4 packed bytes = 8 weights)
     int groups_per_row = in_dim >> 6;      // in_dim / 64
-    const uint8_t* w_row = weight_q4 + (size_t)warp_global * (in_dim >> 1);
+    const uint32_t* w_u32 = (const uint32_t*)(weight_q4 + (size_t)warp_global * (in_dim >> 1));
     const __nv_bfloat16* s_row = scales + (size_t)warp_global * groups_per_row;
     const float4* x4 = (const float4*)x;
-    bool use_u128 = ((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096);
 
     float sum = 0.0f;
-    if (use_u128) {
-        int packed_u128 = in_dim >> 5; // 16 bytes = 32 weights per uint4
-        const uint4* w_u128 = (const uint4*)w_row;
-        for (int col16 = lane; col16 < packed_u128; col16 += 32) {
-            uint4 p = __ldg(&w_u128[col16]);
-            float s = oktin_bf16_to_f32(__ldg(&s_row[col16 >> 1]));
-            int base = col16 * 8;
-            float gs = oktin_fp32_q4_u32_dot(p.x, x4, base)
-                     + oktin_fp32_q4_u32_dot(p.y, x4, base + 2)
-                     + oktin_fp32_q4_u32_dot(p.z, x4, base + 4)
-                     + oktin_fp32_q4_u32_dot(p.w, x4, base + 6);
-            sum = fmaf(gs, s, sum);
-        }
-    } else {
-        int packed_u32 = in_dim >> 3;          // in_dim / 8 (4 packed bytes = 8 weights)
-        const uint32_t* w_u32 = (const uint32_t*)w_row;
-        for (int col4 = lane; col4 < packed_u32; col4 += 32) {
-            uint32_t p = __ldg(&w_u32[col4]);
-            float s = oktin_bf16_to_f32(__ldg(&s_row[col4 >> 3]));
-            sum = fmaf(oktin_fp32_q4_u32_dot(p, x4, col4 * 2), s, sum);
-        }
+    for (int col4 = lane; col4 < packed_u32; col4 += 32) {
+        uint32_t p = __ldg(&w_u32[col4]);
+        float s = oktin_bf16_to_f32(__ldg(&s_row[col4 >> 3]));
+        sum = fmaf(oktin_fp32_q4_u32_dot(p, x4, col4 * 2), s, sum);
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    if (lane == 0) {
+        out[warp_global] = sum;
+    }
+}
+
+__global__ void kernel_q4_gemv_fast_u128(
+    const uint8_t* __restrict__ weight_q4,   // [out_dim, in_dim / 2]
+    const __nv_bfloat16* __restrict__ scales, // [out_dim, in_dim / 64]
+    const float* __restrict__ x,             // [in_dim]
+    float* __restrict__ out,                 // [out_dim]
+    int out_dim,
+    int in_dim
+) {
+    int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_global >= out_dim) return;
+
+    int packed_u128 = in_dim >> 5;         // 16 bytes = 32 weights per uint4
+    int groups_per_row = in_dim >> 6;      // in_dim / 64
+    const uint4* w_u128 = (const uint4*)(weight_q4 + (size_t)warp_global * (in_dim >> 1));
+    const __nv_bfloat16* s_row = scales + (size_t)warp_global * groups_per_row;
+    const float4* x4 = (const float4*)x;
+
+    float sum = 0.0f;
+    for (int col16 = lane; col16 < packed_u128; col16 += 32) {
+        uint4 p = __ldg(&w_u128[col16]);
+        float s = oktin_bf16_to_f32(__ldg(&s_row[col16 >> 1]));
+        int base = col16 * 8;
+        float gs = oktin_fp32_q4_u32_dot(p.x, x4, base)
+                 + oktin_fp32_q4_u32_dot(p.y, x4, base + 2)
+                 + oktin_fp32_q4_u32_dot(p.z, x4, base + 4)
+                 + oktin_fp32_q4_u32_dot(p.w, x4, base + 6);
+        sum = fmaf(gs, s, sum);
     }
 
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1036,16 +1061,29 @@ int oktin_q4_gemv_fast(
     int out_dim,
     int in_dim
 ) {
+    if (out_dim <= 0 || in_dim <= 0) return 0;
     int warps_per_block = 4; // 128 threads/block
     int blocks = (out_dim + warps_per_block - 1) / warps_per_block;
-    kernel_q4_gemv_fast<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
-        d_weight_q4,
-        (const __nv_bfloat16*)d_scales_bf16,
-        d_x,
-        d_out,
-        out_dim,
-        in_dim
-    );
+    bool aligned16 = ((((uintptr_t)d_weight_q4) | ((uintptr_t)d_x)) & 15u) == 0u;
+    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+        kernel_q4_gemv_fast_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            d_weight_q4,
+            (const __nv_bfloat16*)d_scales_bf16,
+            d_x,
+            d_out,
+            out_dim,
+            in_dim
+        );
+    } else {
+        kernel_q4_gemv_fast<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            d_weight_q4,
+            (const __nv_bfloat16*)d_scales_bf16,
+            d_x,
+            d_out,
+            out_dim,
+            in_dim
+        );
+    }
     return (int)cudaGetLastError();
 }
 
@@ -2010,6 +2048,26 @@ int oktin_quantize_q8_g64(
     return (int)cudaGetLastError();
 }
 
+__device__ __forceinline__ int oktin_dp4a_q4_u64(uint2 p, int4 xv) {
+    int dot = oktin_dp4a((int)(p.x & 0x0F0F0F0Fu), xv.x, 0);
+    dot = oktin_dp4a((int)((p.x >> 4) & 0x0F0F0F0Fu), xv.y, dot);
+    dot = oktin_dp4a((int)(p.y & 0x0F0F0F0Fu), xv.z, dot);
+    dot = oktin_dp4a((int)((p.y >> 4) & 0x0F0F0F0Fu), xv.w, dot);
+    return dot;
+}
+
+__device__ __forceinline__ int oktin_dp4a_q4_u128(uint4 p, int4 xva, int4 xvb) {
+    int dot = oktin_dp4a((int)(p.x & 0x0F0F0F0Fu), xva.x, 0);
+    dot = oktin_dp4a((int)((p.x >> 4) & 0x0F0F0F0Fu), xva.y, dot);
+    dot = oktin_dp4a((int)(p.y & 0x0F0F0F0Fu), xva.z, dot);
+    dot = oktin_dp4a((int)((p.y >> 4) & 0x0F0F0F0Fu), xva.w, dot);
+    dot = oktin_dp4a((int)(p.z & 0x0F0F0F0Fu), xvb.x, dot);
+    dot = oktin_dp4a((int)((p.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot);
+    dot = oktin_dp4a((int)(p.w & 0x0F0F0F0Fu), xvb.z, dot);
+    dot = oktin_dp4a((int)((p.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot);
+    return dot;
+}
+
 // 14. q4_gemv_dp4a: 2-rows-per-warp 64-bit vectorized (uint2 = 16 weights/iter) INT8 DP4A GEMV
 // with optional fused BF16 bias. Achieves 100% warp lane utilization on hidden=1536 & 2048.
 __global__ void kernel_q4_gemv_dp4a(
@@ -2049,20 +2107,12 @@ __global__ void kernel_q4_gemv_dp4a(
         float xs = __ldg(&x_scales[g]);
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
 
-        uint2 p0 = __ldg(&w0[col8]);
-        int dot0 = oktin_dp4a((int)(p0.x & 0x0F0F0F0Fu), xv.x, 0);
-        dot0 = oktin_dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
-        dot0 = oktin_dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
-        dot0 = oktin_dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
+        int dot0 = oktin_dp4a_q4_u64(__ldg(&w0[col8]), xv);
         float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
 
         if (has_row1) {
-            uint2 p1 = __ldg(&w1[col8]);
-            int dot1 = oktin_dp4a((int)(p1.x & 0x0F0F0F0Fu), xv.x, 0);
-            dot1 = oktin_dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
-            dot1 = oktin_dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
-            dot1 = oktin_dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
+            int dot1 = oktin_dp4a_q4_u64(__ldg(&w1[col8]), xv);
             float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
             sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
@@ -2080,26 +2130,6 @@ __global__ void kernel_q4_gemv_dp4a(
         out[row0] = sum0;
         if (has_row1) out[row1] = sum1;
     }
-}
-
-__device__ __forceinline__ int oktin_dp4a_q4_u64(uint2 p, int4 xv) {
-    int dot = oktin_dp4a((int)(p.x & 0x0F0F0F0Fu), xv.x, 0);
-    dot = oktin_dp4a((int)((p.x >> 4) & 0x0F0F0F0Fu), xv.y, dot);
-    dot = oktin_dp4a((int)(p.y & 0x0F0F0F0Fu), xv.z, dot);
-    dot = oktin_dp4a((int)((p.y >> 4) & 0x0F0F0F0Fu), xv.w, dot);
-    return dot;
-}
-
-__device__ __forceinline__ int oktin_dp4a_q4_u128(uint4 p, int4 xva, int4 xvb) {
-    int dot = oktin_dp4a((int)(p.x & 0x0F0F0F0Fu), xva.x, 0);
-    dot = oktin_dp4a((int)((p.x >> 4) & 0x0F0F0F0Fu), xva.y, dot);
-    dot = oktin_dp4a((int)(p.y & 0x0F0F0F0Fu), xva.z, dot);
-    dot = oktin_dp4a((int)((p.y >> 4) & 0x0F0F0F0Fu), xva.w, dot);
-    dot = oktin_dp4a((int)(p.z & 0x0F0F0F0Fu), xvb.x, dot);
-    dot = oktin_dp4a((int)((p.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot);
-    dot = oktin_dp4a((int)(p.w & 0x0F0F0F0Fu), xvb.z, dot);
-    dot = oktin_dp4a((int)((p.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot);
-    return dot;
 }
 
 // 128-bit (uint4) coalesced Q4_G64 x Q8_G64 DP4A GEMV: 32 Q4 weights per load.
@@ -2178,12 +2208,14 @@ int oktin_q4_gemv_dp4a(
     int out_dim,
     int in_dim
 ) {
+    if (out_dim <= 0 || in_dim <= 0) return 0;
     int warps_needed = (out_dim + 1) / 2;
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
+    bool aligned16 = ((((uintptr_t)d_weight_q4) | ((uintptr_t)d_x_pairs)) & 15u) == 0u;
     // Dispatch u128 for multiples of 1024, or large inner dims (>= 4096, e.g. down_proj)
     // where almost every warp iteration is 100% full.
-    if (((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096)) {
+    if (aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_dp4a_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             d_weight_q4,
             (const __nv_bfloat16*)d_scales_bf16,
@@ -2211,8 +2243,12 @@ int oktin_q4_gemv_dp4a(
     return (int)cudaGetLastError();
 }
 
+} // extern "C"
+
 // 15. q4_gemv_qkv_dp4a: fused Q + K + V projection + optional biases in a single launch.
-__global__ void kernel_q4_gemv_qkv_dp4a(
+// Warps are assigned per matrix segment so odd q_dim / kv_dim never skip K[0] or V[0].
+template <bool USE_U128>
+__global__ void kernel_q4_gemv_qkv_dp4a_impl(
     const uint8_t* __restrict__ qw, const __nv_bfloat16* __restrict__ qs, const __nv_bfloat16* __restrict__ qb,
     const uint8_t* __restrict__ kw, const __nv_bfloat16* __restrict__ ks, const __nv_bfloat16* __restrict__ kb,
     const uint8_t* __restrict__ vw, const __nv_bfloat16* __restrict__ vs, const __nv_bfloat16* __restrict__ vb,
@@ -2228,9 +2264,10 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
 ) {
     int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    int row0 = warp_global * 2;
-    int total_rows = q_dim + kv_dim + kv_dim;
-    if (row0 >= total_rows) return;
+    int q_warps = (q_dim > 0) ? ((q_dim + 1) >> 1) : 0;
+    int kv_warps = (kv_dim > 0) ? ((kv_dim + 1) >> 1) : 0;
+    int total_warps = q_warps + kv_warps + kv_warps;
+    if (warp_global >= total_warps) return;
 
     const uint8_t* w_base;
     const __nv_bfloat16* s_base;
@@ -2238,15 +2275,15 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
     float* out_base;
     int local_row;
     int local_dim;
-    if (row0 < q_dim) {
+    if (warp_global < q_warps) {
         w_base = qw; s_base = qs; b_base = qb; out_base = d_q;
-        local_row = row0; local_dim = q_dim;
-    } else if (row0 < q_dim + kv_dim) {
+        local_row = warp_global * 2; local_dim = q_dim;
+    } else if (warp_global < q_warps + kv_warps) {
         w_base = kw; s_base = ks; b_base = kb; out_base = d_k;
-        local_row = row0 - q_dim; local_dim = kv_dim;
+        local_row = (warp_global - q_warps) * 2; local_dim = kv_dim;
     } else {
         w_base = vw; s_base = vs; b_base = vb; out_base = d_v;
-        local_row = row0 - q_dim - kv_dim; local_dim = kv_dim;
+        local_row = (warp_global - q_warps - kv_warps) * 2; local_dim = kv_dim;
     }
     int local_row1 = local_row + 1;
     bool has_row1 = (local_row1 < local_dim);
@@ -2258,11 +2295,10 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
     const uint8_t* w1_bytes = has_row1 ? (w_base + (size_t)local_row1 * row_bytes) : w0_bytes;
     const __nv_bfloat16* s1 = has_row1 ? (s_base + (size_t)local_row1 * groups_per_row) : s0;
     const int4* x_i4 = (const int4*)x_pairs;
-    bool use_u128 = ((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096);
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
-    if (use_u128) {
+    if constexpr (USE_U128) {
         int packed_u128 = in_dim >> 5;
         const uint4* w0 = (const uint4*)w0_bytes;
         const uint4* w1 = (const uint4*)w1_bytes;
@@ -2316,6 +2352,8 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
     }
 }
 
+extern "C" {
+
 int oktin_q4_gemv_qkv_dp4a(
     const uint8_t* qw, const void* qs, const void* qb,
     const uint8_t* kw, const void* ks, const void* kb,
@@ -2324,22 +2362,38 @@ int oktin_q4_gemv_qkv_dp4a(
     float* d_q, float* d_k, float* d_v,
     int q_dim, int kv_dim, int in_dim
 ) {
-    int total_rows = q_dim + kv_dim + kv_dim;
-    int warps_needed = (total_rows + 1) / 2;
+    int q_warps = (q_dim > 0) ? ((q_dim + 1) >> 1) : 0;
+    int kv_warps = (kv_dim > 0) ? ((kv_dim + 1) >> 1) : 0;
+    int total_warps = q_warps + kv_warps + kv_warps;
+    if (total_warps <= 0 || in_dim <= 0) return 0;
     int warps_per_block = 4;
-    int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
-    kernel_q4_gemv_qkv_dp4a<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
-        qw, (const __nv_bfloat16*)qs, (const __nv_bfloat16*)qb,
-        kw, (const __nv_bfloat16*)ks, (const __nv_bfloat16*)kb,
-        vw, (const __nv_bfloat16*)vs, (const __nv_bfloat16*)vb,
-        (const int2*)d_x_pairs, d_x_scales, d_x_bias,
-        d_q, d_k, d_v, q_dim, kv_dim, in_dim
-    );
+    int blocks = (total_warps + warps_per_block - 1) / warps_per_block;
+    bool aligned16 = ((((uintptr_t)qw) | ((uintptr_t)kw) | ((uintptr_t)vw) | ((uintptr_t)d_x_pairs)) & 15u) == 0u;
+    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+        kernel_q4_gemv_qkv_dp4a_impl<true><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            qw, (const __nv_bfloat16*)qs, (const __nv_bfloat16*)qb,
+            kw, (const __nv_bfloat16*)ks, (const __nv_bfloat16*)kb,
+            vw, (const __nv_bfloat16*)vs, (const __nv_bfloat16*)vb,
+            (const int2*)d_x_pairs, d_x_scales, d_x_bias,
+            d_q, d_k, d_v, q_dim, kv_dim, in_dim
+        );
+    } else {
+        kernel_q4_gemv_qkv_dp4a_impl<false><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            qw, (const __nv_bfloat16*)qs, (const __nv_bfloat16*)qb,
+            kw, (const __nv_bfloat16*)ks, (const __nv_bfloat16*)kb,
+            vw, (const __nv_bfloat16*)vs, (const __nv_bfloat16*)vb,
+            (const int2*)d_x_pairs, d_x_scales, d_x_bias,
+            d_q, d_k, d_v, q_dim, kv_dim, in_dim
+        );
+    }
     return (int)cudaGetLastError();
 }
 
-// 16. q4_gemv_swiglu_dp4a: fused gate_proj + up_proj + SiLU(gate)*up in ONE kernel!
-__global__ void kernel_q4_gemv_swiglu_dp4a(
+} // extern "C"
+
+// 16. q4_gemv_swiglu_dp4a: fused gate_proj + up_proj + SiLU(gate)*up (2 rows/warp) in ONE kernel!
+template <bool USE_U128>
+__global__ void kernel_q4_gemv_swiglu_dp4a_impl(
     const uint8_t* __restrict__ gate_w,
     const __nv_bfloat16* __restrict__ gate_s,
     const uint8_t* __restrict__ up_w,
@@ -2369,13 +2423,12 @@ __global__ void kernel_q4_gemv_swiglu_dp4a(
     const uint8_t* wu1_b = has_row1 ? (up_w + (size_t)row1 * row_bytes) : wu0_b;
     const __nv_bfloat16* su1 = has_row1 ? (up_s + (size_t)row1 * groups_per_row) : su0;
     const int4* x_i4 = (const int4*)x_pairs;
-    bool use_u128 = ((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096);
 
     float sum_g0 = 0.0f;
     float sum_u0 = 0.0f;
     float sum_g1 = 0.0f;
     float sum_u1 = 0.0f;
-    if (use_u128) {
+    if constexpr (USE_U128) {
         int packed_u128 = in_dim >> 5;
         const uint4* wg0 = (const uint4*)wg0_b;
         const uint4* wu0 = (const uint4*)wu0_b;
@@ -2443,21 +2496,34 @@ __global__ void kernel_q4_gemv_swiglu_dp4a(
     }
 }
 
+extern "C" {
+
 int oktin_q4_gemv_swiglu_dp4a(
     const uint8_t* gate_w, const void* gate_s,
     const uint8_t* up_w, const void* up_s,
     const void* d_x_pairs, const float* d_x_scales, const float* d_x_bias,
     float* d_out, int inter_dim, int in_dim
 ) {
+    if (inter_dim <= 0 || in_dim <= 0) return 0;
     int warps_needed = (inter_dim + 1) / 2;
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
-    kernel_q4_gemv_swiglu_dp4a<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
-        gate_w, (const __nv_bfloat16*)gate_s,
-        up_w, (const __nv_bfloat16*)up_s,
-        (const int2*)d_x_pairs, d_x_scales, d_x_bias,
-        d_out, inter_dim, in_dim
-    );
+    bool aligned16 = ((((uintptr_t)gate_w) | ((uintptr_t)up_w) | ((uintptr_t)d_x_pairs)) & 15u) == 0u;
+    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+        kernel_q4_gemv_swiglu_dp4a_impl<true><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            gate_w, (const __nv_bfloat16*)gate_s,
+            up_w, (const __nv_bfloat16*)up_s,
+            (const int2*)d_x_pairs, d_x_scales, d_x_bias,
+            d_out, inter_dim, in_dim
+        );
+    } else {
+        kernel_q4_gemv_swiglu_dp4a_impl<false><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
+            gate_w, (const __nv_bfloat16*)gate_s,
+            up_w, (const __nv_bfloat16*)up_s,
+            (const int2*)d_x_pairs, d_x_scales, d_x_bias,
+            d_out, inter_dim, in_dim
+        );
+    }
     return (int)cudaGetLastError();
 }
 

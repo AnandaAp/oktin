@@ -321,3 +321,231 @@ impl ResidentCudaEngine {
         self.cpu_overflow = Some(overflow);
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod pr_c_tests {
+    use super::*;
+
+    fn f32_to_bf16_u16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+    }
+
+    fn bf16_to_f32(raw: u16) -> f32 {
+        f32::from_bits((raw as u32) << 16)
+    }
+
+    fn make_q4_host(rows: usize, in_dim: usize, seed: u32) -> (Vec<u8>, Vec<u16>) {
+        let groups = in_dim / 64;
+        let mut packed = vec![0u8; rows * in_dim / 2];
+        let mut scales = vec![0u16; rows * groups];
+        for r in 0..rows {
+            for g in 0..groups {
+                let s = 0.01 + (((r * 13 + g * 7 + seed as usize) % 11) as f32) * 0.005;
+                scales[r * groups + g] = f32_to_bf16_u16(s);
+                for p in 0..32 {
+                    let q0 = ((r * 17 + g * 5 + p * 3 + seed as usize) % 15) as u8;
+                    let q1 = ((r * 11 + g * 9 + p * 7 + seed as usize + 2) % 15) as u8;
+                    packed[r * (in_dim / 2) + g * 32 + p] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+            }
+        }
+        (packed, scales)
+    }
+
+    fn ref_q4_dot(packed: &[u8], scales: &[u16], row: usize, in_dim: usize, x: &[f32]) -> f32 {
+        let groups = in_dim / 64;
+        let row_bytes = in_dim / 2;
+        let mut sum = 0.0f32;
+        for g in 0..groups {
+            let s = bf16_to_f32(scales[row * groups + g]);
+            let mut gs = 0.0f32;
+            for p in 0..32 {
+                let b = packed[row * row_bytes + g * 32 + p];
+                let w0 = ((b & 0x0F) as i32 - 8) as f32;
+                let w1 = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                gs += w0 * x[g * 64 + p * 2] + w1 * x[g * 64 + p * 2 + 1];
+            }
+            sum += gs * s;
+        }
+        sum
+    }
+
+    fn u16_bytes(s: &[u16]) -> &[u8] {
+        // SAFETY: `u16` has no padding and we only borrow as read-only bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
+    }
+
+    fn f32_bytes(s: &[f32]) -> &[u8] {
+        // SAFETY: `f32` has no padding and we only borrow as read-only bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+    }
+
+    #[test]
+    fn test_pr_c_q4_gemv_fast_qkv_swiglu_parity() {
+        let chk = |rc: i32| assert_eq!(rc, 0, "CUDA error code {rc}");
+        // Cover uint2/uint32 fallback (128), exact u128 multiple (1024), and >=4096 non-1024 tail (4160).
+        for in_dim in [128usize, 1024, 4160] {
+            let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.031).sin()).collect();
+            let d_x = DeviceBuf::upload_bytes(f32_bytes(&x)).unwrap();
+            let n_groups = in_dim / 64;
+            let d_x_pairs = DeviceBuf::alloc(n_groups * 8 * 8).unwrap();
+            let d_x_scales = DeviceBuf::alloc(n_groups * 4).unwrap();
+            let d_x_bias = DeviceBuf::alloc(n_groups * 4).unwrap();
+            chk(unsafe {
+                oktin_quantize_q8_g64(
+                    d_x.as_f32_ptr(),
+                    d_x_pairs.as_ptr(),
+                    d_x_scales.as_f32_ptr(),
+                    d_x_bias.as_f32_ptr(),
+                    in_dim as i32,
+                )
+            });
+
+            // 1. oktin_q4_gemv_fast (odd out_dim = 5)
+            let (fw, fs) = make_q4_host(5, in_dim, 1);
+            let d_fw = DeviceBuf::upload_bytes(&fw).unwrap();
+            let d_fs = DeviceBuf::upload_bytes(u16_bytes(&fs)).unwrap();
+            let d_fo = DeviceBuf::alloc(5 * 4).unwrap();
+            chk(unsafe {
+                oktin_q4_gemv_fast(
+                    d_fw.as_ptr() as *const u8,
+                    d_fs.as_ptr(),
+                    d_x.as_f32_ptr(),
+                    d_fo.as_f32_ptr(),
+                    5,
+                    in_dim as i32,
+                )
+            });
+            let mut got_f = vec![0.0f32; 5];
+            chk(unsafe { oktin_cuda_synchronize() });
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h(got_f.as_mut_ptr() as *mut c_void, d_fo.as_ptr(), 20)
+            });
+            for (r, &gv) in got_f.iter().enumerate() {
+                let rv = ref_q4_dot(&fw, &fs, r, in_dim, &x);
+                assert!(
+                    (gv - rv).abs() < 1e-3 * (1.0 + rv.abs()),
+                    "fast in_dim={in_dim} r={r}: got={gv} ref={rv}"
+                );
+            }
+
+            // 2. oktin_q4_gemv_qkv_dp4a (odd q_dim=3, kv_dim=3 exercises segment warp alignment!)
+            for (q_dim, kv_dim) in [(3usize, 3usize), (4, 2)] {
+                let (qw, qs) = make_q4_host(q_dim, in_dim, 2);
+                let (kw, ks) = make_q4_host(kv_dim, in_dim, 3);
+                let (vw, vs) = make_q4_host(kv_dim, in_dim, 4);
+                let d_qw = DeviceBuf::upload_bytes(&qw).unwrap();
+                let d_qs = DeviceBuf::upload_bytes(u16_bytes(&qs)).unwrap();
+                let d_kw = DeviceBuf::upload_bytes(&kw).unwrap();
+                let d_ks = DeviceBuf::upload_bytes(u16_bytes(&ks)).unwrap();
+                let d_vw = DeviceBuf::upload_bytes(&vw).unwrap();
+                let d_vs = DeviceBuf::upload_bytes(u16_bytes(&vs)).unwrap();
+                let d_q = DeviceBuf::alloc(q_dim * 4).unwrap();
+                let d_k = DeviceBuf::alloc(kv_dim * 4).unwrap();
+                let d_v = DeviceBuf::alloc(kv_dim * 4).unwrap();
+                chk(unsafe {
+                    oktin_q4_gemv_qkv_dp4a(
+                        d_qw.as_ptr() as *const u8,
+                        d_qs.as_ptr(),
+                        std::ptr::null(),
+                        d_kw.as_ptr() as *const u8,
+                        d_ks.as_ptr(),
+                        std::ptr::null(),
+                        d_vw.as_ptr() as *const u8,
+                        d_vs.as_ptr(),
+                        std::ptr::null(),
+                        d_x_pairs.as_ptr(),
+                        d_x_scales.as_f32_ptr(),
+                        d_x_bias.as_f32_ptr(),
+                        d_q.as_f32_ptr(),
+                        d_k.as_f32_ptr(),
+                        d_v.as_f32_ptr(),
+                        q_dim as i32,
+                        kv_dim as i32,
+                        in_dim as i32,
+                    )
+                });
+                let mut gq = vec![0.0f32; q_dim];
+                let mut gk = vec![0.0f32; kv_dim];
+                let mut gv = vec![0.0f32; kv_dim];
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(gq.as_mut_ptr() as *mut c_void, d_q.as_ptr(), q_dim * 4)
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(gk.as_mut_ptr() as *mut c_void, d_k.as_ptr(), kv_dim * 4)
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(gv.as_mut_ptr() as *mut c_void, d_v.as_ptr(), kv_dim * 4)
+                });
+                for r in 0..q_dim {
+                    let rv = ref_q4_dot(&qw, &qs, r, in_dim, &x);
+                    assert!(
+                        (gq[r] - rv).abs() < 0.05 * (1.0 + rv.abs()),
+                        "qkv Q in_dim={in_dim} q={q_dim} kv={kv_dim} r={r}: got={} ref={rv}",
+                        gq[r]
+                    );
+                }
+                for r in 0..kv_dim {
+                    let rk = ref_q4_dot(&kw, &ks, r, in_dim, &x);
+                    let rv = ref_q4_dot(&vw, &vs, r, in_dim, &x);
+                    assert!(
+                        (gk[r] - rk).abs() < 0.05 * (1.0 + rk.abs()),
+                        "qkv K in_dim={in_dim} q={q_dim} kv={kv_dim} r={r}: got={} ref={rk}",
+                        gk[r]
+                    );
+                    assert!(
+                        (gv[r] - rv).abs() < 0.05 * (1.0 + rv.abs()),
+                        "qkv V in_dim={in_dim} q={q_dim} kv={kv_dim} r={r}: got={} ref={rv}",
+                        gv[r]
+                    );
+                }
+            }
+
+            // 3. oktin_q4_gemv_swiglu_dp4a (odd inter_dim tails 1, 3, 9)
+            for inter_dim in [1usize, 3, 9] {
+                let (gw, gs) = make_q4_host(inter_dim, in_dim, 5);
+                let (uw, us) = make_q4_host(inter_dim, in_dim, 6);
+                let d_gw = DeviceBuf::upload_bytes(&gw).unwrap();
+                let d_gs = DeviceBuf::upload_bytes(u16_bytes(&gs)).unwrap();
+                let d_uw = DeviceBuf::upload_bytes(&uw).unwrap();
+                let d_us = DeviceBuf::upload_bytes(u16_bytes(&us)).unwrap();
+                let d_out = DeviceBuf::alloc(inter_dim * 4).unwrap();
+                chk(unsafe {
+                    oktin_q4_gemv_swiglu_dp4a(
+                        d_gw.as_ptr() as *const u8,
+                        d_gs.as_ptr(),
+                        d_uw.as_ptr() as *const u8,
+                        d_us.as_ptr(),
+                        d_x_pairs.as_ptr(),
+                        d_x_scales.as_f32_ptr(),
+                        d_x_bias.as_f32_ptr(),
+                        d_out.as_f32_ptr(),
+                        inter_dim as i32,
+                        in_dim as i32,
+                    )
+                });
+                let mut got_sw = vec![0.0f32; inter_dim];
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        got_sw.as_mut_ptr() as *mut c_void,
+                        d_out.as_ptr(),
+                        inter_dim * 4,
+                    )
+                });
+                for (r, &gv) in got_sw.iter().enumerate() {
+                    let g = ref_q4_dot(&gw, &gs, r, in_dim, &x);
+                    let u = ref_q4_dot(&uw, &us, r, in_dim, &x);
+                    let rv = (g / (1.0 + (-g).exp())) * u;
+                    assert!(
+                        (gv - rv).abs() < 0.08 * (1.0 + rv.abs()),
+                        "swiglu in_dim={in_dim} inter={inter_dim} r={r}: got={gv} ref={rv}"
+                    );
+                }
+            }
+        }
+    }
+}
