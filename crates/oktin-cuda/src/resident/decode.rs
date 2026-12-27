@@ -113,26 +113,14 @@ impl ResidentCudaEngine {
                     ))?;
                 }
 
-                if let Some(ref qn) = layer.q_norm {
-                    chk(oktin_bf16_rmsnorm(
-                        self.d_q.as_f32_ptr(),
-                        qn.as_ptr(),
-                        self.d_q.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rms_eps,
-                    ))?;
-                }
-                if let Some(ref kn) = layer.k_norm {
-                    chk(oktin_bf16_rmsnorm(
-                        self.d_k.as_f32_ptr(),
-                        kn.as_ptr(),
-                        self.d_k.as_f32_ptr(),
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rms_eps,
-                    ))?;
-                }
+                let q_norm_ptr = layer
+                    .q_norm
+                    .as_ref()
+                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                let k_norm_ptr = layer
+                    .k_norm
+                    .as_ref()
+                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
 
                 match self.kv_quant {
                     oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
@@ -151,6 +139,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         chk(oktin_gqa_attention_kv_k8v4_batch(
                             self.d_q.as_f32_ptr(),
@@ -183,6 +174,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         chk(oktin_gqa_attention_kv_q8_batch(
                             self.d_q.as_f32_ptr(),
@@ -200,6 +194,26 @@ impl ResidentCudaEngine {
                         ))?;
                     }
                     oktin_protocol::KvMode::Bf16 => {
+                        if let Some(ref qn) = layer.q_norm {
+                            chk(oktin_bf16_rmsnorm(
+                                self.d_q.as_f32_ptr(),
+                                qn.as_ptr(),
+                                self.d_q.as_f32_ptr(),
+                                cfg.num_heads as i32,
+                                cfg.head_dim as i32,
+                                cfg.rms_eps,
+                            ))?;
+                        }
+                        if let Some(ref kn) = layer.k_norm {
+                            chk(oktin_bf16_rmsnorm(
+                                self.d_k.as_f32_ptr(),
+                                kn.as_ptr(),
+                                self.d_k.as_f32_ptr(),
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                cfg.rms_eps,
+                            ))?;
+                        }
                         chk(oktin_rope_apply(
                             self.d_q.as_f32_ptr(),
                             cfg.num_heads as i32,
@@ -525,10 +539,11 @@ impl ResidentCudaEngine {
 
         let mut generated = 0usize;
         let start_gen_pos = effective_prompt.len();
+        let temp_pinned = self.sampling.temperature <= 0.0 || self.ensure_pinned_logits();
         let can_pipeline = self.use_cuda_graph
             && self.cpu_layer_count() == 0
-            && self.sampling.temperature <= 0.0
-            && !self.pinned_tok_out.is_null();
+            && !self.pinned_tok_out.is_null()
+            && temp_pinned;
 
         for step in 0..max_new_tokens {
             let cur_pos = start_gen_pos + step;

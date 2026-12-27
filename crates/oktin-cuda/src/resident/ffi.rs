@@ -232,6 +232,9 @@ unsafe extern "C" {
         head_dim: i32,
         rotary_dim: i32,
         d_params: *const i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_argmax_fast(
         d_logits: *const f32,
@@ -293,6 +296,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_bf16_batch(
         d_q: *const f32,
@@ -332,6 +338,9 @@ unsafe extern "C" {
         head_dim: i32,
         rotary_dim: i32,
         d_params: *const i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_rope_kv_append_q8_batch(
         d_q: *mut f32,
@@ -348,6 +357,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_q8_g(
         d_q: *const f32,
@@ -356,6 +368,21 @@ unsafe extern "C" {
         d_k_scales: *const f32,
         d_v_scales: *const f32,
         d_out: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_q8_q8_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q8: *const i8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
@@ -390,6 +417,9 @@ unsafe extern "C" {
         head_dim: i32,
         rotary_dim: i32,
         d_params: *const i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_rope_kv_append_k8v4_batch(
         d_q: *mut f32,
@@ -406,6 +436,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_k8v4_g(
         d_q: *const f32,
@@ -414,6 +447,21 @@ unsafe extern "C" {
         d_k_scales: *const f32,
         d_v_scales: *const f32,
         d_out: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_k8v4_q8_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q4: *const u8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,

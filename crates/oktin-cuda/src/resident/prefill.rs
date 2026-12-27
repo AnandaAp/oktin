@@ -240,26 +240,14 @@ impl ResidentCudaEngine {
                             cfg.kv_dim as i32,
                         ))?;
                     }
-                    if let Some(ref qn) = layer.q_norm {
-                        chk(oktin_bf16_rmsnorm(
-                            b_q.as_f32_ptr(),
-                            qn.as_ptr(),
-                            b_q.as_f32_ptr(),
-                            (m * cfg.num_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_eps,
-                        ))?;
-                    }
-                    if let Some(ref kn) = layer.k_norm {
-                        chk(oktin_bf16_rmsnorm(
-                            b_k.as_f32_ptr(),
-                            kn.as_ptr(),
-                            b_k.as_f32_ptr(),
-                            (m * cfg.num_kv_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_eps,
-                        ))?;
-                    }
+                    let q_norm_ptr = layer
+                        .q_norm
+                        .as_ref()
+                        .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                    let k_norm_ptr = layer
+                        .k_norm
+                        .as_ref()
+                        .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
                     if self.kv_quant == oktin_protocol::KvMode::K8V4
                         || self.kv_quant == oktin_protocol::KvMode::Turbo
                     {
@@ -278,6 +266,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         chk(oktin_gqa_attention_kv_k8v4_batch(
                             b_q.as_f32_ptr(),
@@ -309,6 +300,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         chk(oktin_gqa_attention_kv_q8_batch(
                             b_q.as_f32_ptr(),
@@ -338,6 +332,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         if cur_pos + m >= 128 && cfg.head_dim <= 256 {
                             chk(oktin_gqa_attention_kv_bf16_flash_batch(

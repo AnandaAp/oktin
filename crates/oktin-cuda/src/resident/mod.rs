@@ -79,6 +79,7 @@ pub struct ResidentCudaEngine {
     verify_logits: Option<(usize, DeviceBuf)>,
     pinned_hidden: *mut f32,
     pinned_tok_out: *mut u32,
+    pinned_logits: *mut f32,
     decode_stream: *mut c_void,
     cuda_graph: *mut c_void,
     cuda_graph_exec: *mut c_void,
@@ -128,6 +129,10 @@ impl Drop for ResidentCudaEngine {
             if !self.pinned_tok_out.is_null() {
                 let _ = oktin_cuda_host_free(self.pinned_tok_out as *mut c_void);
                 self.pinned_tok_out = std::ptr::null_mut();
+            }
+            if !self.pinned_logits.is_null() {
+                let _ = oktin_cuda_host_free(self.pinned_logits as *mut c_void);
+                self.pinned_logits = std::ptr::null_mut();
             }
             if !self.decode_stream.is_null() {
                 let _ = oktin_cuda_stream_destroy(self.decode_stream);
@@ -260,6 +265,7 @@ impl ResidentCudaEngine {
             verify_logits: None,
             pinned_hidden,
             pinned_tok_out,
+            pinned_logits: std::ptr::null_mut(),
             decode_stream: std::ptr::null_mut(),
             cuda_graph: std::ptr::null_mut(),
             cuda_graph_exec: std::ptr::null_mut(),
@@ -310,6 +316,23 @@ impl ResidentCudaEngine {
                     self.cuda_graph_head_exec = std::ptr::null_mut();
                 }
             }
+        }
+    }
+
+    /// Lazily allocates page-locked host memory for async D2H logit transfers (`temperature > 0`).
+    #[inline]
+    pub(super) fn ensure_pinned_logits(&mut self) -> bool {
+        if !self.pinned_logits.is_null() {
+            return true;
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `ptr` is valid stack storage and `cfg.vocab * 4` bytes matches `d_logits`.
+        let rc = unsafe { oktin_cuda_host_alloc(&mut ptr, self.cfg.vocab * 4) };
+        if rc == 0 && !ptr.is_null() {
+            self.pinned_logits = ptr as *mut f32;
+            true
+        } else {
+            false
         }
     }
 

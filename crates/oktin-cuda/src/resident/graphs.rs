@@ -313,26 +313,14 @@ impl ResidentCudaEngine {
                     }
                 }
 
-                if let Some(ref qn) = layer.q_norm {
-                    chk(oktin_bf16_rmsnorm(
-                        self.d_q.as_f32_ptr(),
-                        qn.as_ptr(),
-                        self.d_q.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rms_eps,
-                    ))?;
-                }
-                if let Some(ref kn) = layer.k_norm {
-                    chk(oktin_bf16_rmsnorm(
-                        self.d_k.as_f32_ptr(),
-                        kn.as_ptr(),
-                        self.d_k.as_f32_ptr(),
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rms_eps,
-                    ))?;
-                }
+                let q_norm_ptr = layer
+                    .q_norm
+                    .as_ref()
+                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                let k_norm_ptr = layer
+                    .k_norm
+                    .as_ref()
+                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
 
                 if self.kv_quant == oktin_protocol::KvMode::K8V4
                     || self.kv_quant == oktin_protocol::KvMode::Turbo
@@ -351,28 +339,26 @@ impl ResidentCudaEngine {
                         cfg.head_dim as i32,
                         cfg.rotary_dim as i32,
                         d_params,
+                        q_norm_ptr,
+                        k_norm_ptr,
+                        cfg.rms_eps,
                     ))?;
-                    chk(oktin_gqa_attention_kv_k8v4_g(
-                        self.d_q.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *const i8,
-                        self.v_caches[i].as_ptr() as *const u8,
-                        self.k_scales[i].as_f32_ptr() as *const f32,
-                        self.v_scales[i].as_f32_ptr() as *const f32,
-                        self.d_attn.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        d_params,
-                        scale,
-                    ))?;
-                    if can_dp4a_q {
+                    if can_dp4a_q && cfg.head_dim.is_multiple_of(64) && cfg.head_dim <= 256 {
                         if let Some((ow, os)) = layer.o_w.q4_ptrs() {
-                            chk(oktin_quantize_q8_g64(
-                                self.d_attn.as_f32_ptr(),
+                            chk(oktin_gqa_attention_kv_k8v4_q8_g(
+                                self.d_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr() as *const i8,
+                                self.v_caches[i].as_ptr() as *const u8,
+                                self.k_scales[i].as_f32_ptr() as *const f32,
+                                self.v_scales[i].as_f32_ptr() as *const f32,
                                 self.d_x_pairs.as_ptr(),
                                 self.d_x_scales.as_f32_ptr(),
                                 self.d_x_bias.as_f32_ptr(),
-                                cfg.q_dim as i32,
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                d_params,
+                                scale,
                             ))?;
                             chk(oktin_q4_gemv_dp4a(
                                 ow,
@@ -386,6 +372,19 @@ impl ResidentCudaEngine {
                                 cfg.q_dim as i32,
                             ))?;
                         } else {
+                            chk(oktin_gqa_attention_kv_k8v4_g(
+                                self.d_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr() as *const i8,
+                                self.v_caches[i].as_ptr() as *const u8,
+                                self.k_scales[i].as_f32_ptr() as *const f32,
+                                self.v_scales[i].as_f32_ptr() as *const f32,
+                                self.d_attn.as_f32_ptr(),
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                d_params,
+                                scale,
+                            ))?;
                             chk(layer.o_w.gemv(
                                 self.d_attn.as_f32_ptr(),
                                 self.d_proj.as_f32_ptr(),
@@ -394,12 +393,55 @@ impl ResidentCudaEngine {
                             ))?;
                         }
                     } else {
-                        chk(layer.o_w.gemv(
+                        chk(oktin_gqa_attention_kv_k8v4_g(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const u8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
                             self.d_attn.as_f32_ptr(),
-                            self.d_proj.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.q_dim as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            d_params,
+                            scale,
                         ))?;
+                        if can_dp4a_q {
+                            if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                                chk(oktin_quantize_q8_g64(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    cfg.q_dim as i32,
+                                ))?;
+                                chk(oktin_q4_gemv_dp4a(
+                                    ow,
+                                    os,
+                                    std::ptr::null(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            } else {
+                                chk(layer.o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
+                        } else {
+                            chk(layer.o_w.gemv(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        }
                     }
                 } else if self.kv_quant == oktin_protocol::KvMode::Q8 {
                     chk(oktin_rope_kv_append_q8_g(
@@ -416,28 +458,26 @@ impl ResidentCudaEngine {
                         cfg.head_dim as i32,
                         cfg.rotary_dim as i32,
                         d_params,
+                        q_norm_ptr,
+                        k_norm_ptr,
+                        cfg.rms_eps,
                     ))?;
-                    chk(oktin_gqa_attention_kv_q8_g(
-                        self.d_q.as_f32_ptr(),
-                        self.k_caches[i].as_ptr() as *const i8,
-                        self.v_caches[i].as_ptr() as *const i8,
-                        self.k_scales[i].as_f32_ptr() as *const f32,
-                        self.v_scales[i].as_f32_ptr() as *const f32,
-                        self.d_attn.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        d_params,
-                        scale,
-                    ))?;
-                    if can_dp4a_q {
+                    if can_dp4a_q && cfg.head_dim.is_multiple_of(64) && cfg.head_dim <= 256 {
                         if let Some((ow, os)) = layer.o_w.q4_ptrs() {
-                            chk(oktin_quantize_q8_g64(
-                                self.d_attn.as_f32_ptr(),
+                            chk(oktin_gqa_attention_kv_q8_q8_g(
+                                self.d_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr() as *const i8,
+                                self.v_caches[i].as_ptr() as *const i8,
+                                self.k_scales[i].as_f32_ptr() as *const f32,
+                                self.v_scales[i].as_f32_ptr() as *const f32,
                                 self.d_x_pairs.as_ptr(),
                                 self.d_x_scales.as_f32_ptr(),
                                 self.d_x_bias.as_f32_ptr(),
-                                cfg.q_dim as i32,
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                d_params,
+                                scale,
                             ))?;
                             chk(oktin_q4_gemv_dp4a(
                                 ow,
@@ -451,6 +491,19 @@ impl ResidentCudaEngine {
                                 cfg.q_dim as i32,
                             ))?;
                         } else {
+                            chk(oktin_gqa_attention_kv_q8_g(
+                                self.d_q.as_f32_ptr(),
+                                self.k_caches[i].as_ptr() as *const i8,
+                                self.v_caches[i].as_ptr() as *const i8,
+                                self.k_scales[i].as_f32_ptr() as *const f32,
+                                self.v_scales[i].as_f32_ptr() as *const f32,
+                                self.d_attn.as_f32_ptr(),
+                                cfg.num_heads as i32,
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                d_params,
+                                scale,
+                            ))?;
                             chk(layer.o_w.gemv(
                                 self.d_attn.as_f32_ptr(),
                                 self.d_proj.as_f32_ptr(),
@@ -459,12 +512,55 @@ impl ResidentCudaEngine {
                             ))?;
                         }
                     } else {
-                        chk(layer.o_w.gemv(
+                        chk(oktin_gqa_attention_kv_q8_g(
+                            self.d_q.as_f32_ptr(),
+                            self.k_caches[i].as_ptr() as *const i8,
+                            self.v_caches[i].as_ptr() as *const i8,
+                            self.k_scales[i].as_f32_ptr() as *const f32,
+                            self.v_scales[i].as_f32_ptr() as *const f32,
                             self.d_attn.as_f32_ptr(),
-                            self.d_proj.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.q_dim as i32,
+                            cfg.num_heads as i32,
+                            cfg.num_kv_heads as i32,
+                            cfg.head_dim as i32,
+                            d_params,
+                            scale,
                         ))?;
+                        if can_dp4a_q {
+                            if let Some((ow, os)) = layer.o_w.q4_ptrs() {
+                                chk(oktin_quantize_q8_g64(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    cfg.q_dim as i32,
+                                ))?;
+                                chk(oktin_q4_gemv_dp4a(
+                                    ow,
+                                    os,
+                                    std::ptr::null(),
+                                    self.d_x_pairs.as_ptr(),
+                                    self.d_x_scales.as_f32_ptr(),
+                                    self.d_x_bias.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            } else {
+                                chk(layer.o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
+                        } else {
+                            chk(layer.o_w.gemv(
+                                self.d_attn.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.q_dim as i32,
+                            ))?;
+                        }
                     }
                 } else {
                     chk(oktin_rope_kv_append_g(
@@ -479,6 +575,9 @@ impl ResidentCudaEngine {
                         cfg.head_dim as i32,
                         cfg.rotary_dim as i32,
                         d_params,
+                        q_norm_ptr,
+                        k_norm_ptr,
+                        cfg.rms_eps,
                     ))?;
 
                     if can_dp4a_q && cfg.head_dim.is_multiple_of(64) && cfg.head_dim <= 256 {
@@ -806,6 +905,8 @@ impl ResidentCudaEngine {
         let cfg = &self.cfg;
         let win = self.repetition_window.min(128);
         let can_dp4a_hidden = cfg.hidden.is_multiple_of(64);
+        let can_fused_norm_q8 = can_dp4a_hidden
+            && unsafe { oktin_prepare_residual_rmsnorm_q8_smem(cfg.hidden as i32) == 0 };
 
         unsafe {
             if self.decode_stream.is_null() {
@@ -814,25 +915,14 @@ impl ResidentCudaEngine {
             oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
             let mut capture_guard = CaptureAbortGuard::new(self.decode_stream);
-            chk(oktin_residual_add_rmsnorm(
-                self.d_hidden.as_f32_ptr(),
-                std::ptr::null(),
-                self.final_norm_w.as_ptr(),
-                self.d_normed.as_f32_ptr(),
-                1,
-                cfg.hidden as i32,
-                cfg.rms_eps,
-            ))?;
             let lm_weight = self.lm_head_w.as_ref().unwrap_or(&self.embed_w);
             if can_dp4a_hidden {
                 if let Some((lw, ls)) = lm_weight.q4_ptrs() {
-                    chk(oktin_quantize_q8_g64(
-                        self.d_normed.as_f32_ptr(),
-                        self.d_x_pairs.as_ptr(),
-                        self.d_x_scales.as_f32_ptr(),
-                        self.d_x_bias.as_f32_ptr(),
-                        cfg.hidden as i32,
-                    ))?;
+                    self.capture_residual_rmsnorm_q8(
+                        std::ptr::null(),
+                        self.final_norm_w.as_ptr(),
+                        can_fused_norm_q8,
+                    )?;
                     chk(oktin_q4_gemv_dp4a(
                         lw,
                         ls,
@@ -845,6 +935,15 @@ impl ResidentCudaEngine {
                         cfg.hidden as i32,
                     ))?;
                 } else {
+                    chk(oktin_residual_add_rmsnorm(
+                        self.d_hidden.as_f32_ptr(),
+                        std::ptr::null(),
+                        self.final_norm_w.as_ptr(),
+                        self.d_normed.as_f32_ptr(),
+                        1,
+                        cfg.hidden as i32,
+                        cfg.rms_eps,
+                    ))?;
                     chk(lm_weight.gemv(
                         self.d_normed.as_f32_ptr(),
                         self.d_logits.as_f32_ptr(),
@@ -853,6 +952,15 @@ impl ResidentCudaEngine {
                     ))?;
                 }
             } else {
+                chk(oktin_residual_add_rmsnorm(
+                    self.d_hidden.as_f32_ptr(),
+                    std::ptr::null(),
+                    self.final_norm_w.as_ptr(),
+                    self.d_normed.as_f32_ptr(),
+                    1,
+                    cfg.hidden as i32,
+                    cfg.rms_eps,
+                ))?;
                 chk(lm_weight.gemv(
                     self.d_normed.as_f32_ptr(),
                     self.d_logits.as_f32_ptr(),
@@ -961,21 +1069,33 @@ impl ResidentCudaEngine {
                 self.decode_stream,
             ))?;
             if self.sampling.temperature > 0.0 {
-                if self.host_logits_scratch.len() != self.cfg.vocab {
-                    self.host_logits_scratch.resize(self.cfg.vocab, 0.0);
+                if self.ensure_pinned_logits() {
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.pinned_logits as *mut c_void,
+                        self.d_logits.as_ptr(),
+                        self.cfg.vocab * 4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                    let logits = std::slice::from_raw_parts(self.pinned_logits, self.cfg.vocab);
+                    next_tok = sample_logits(logits, &self.sampling, &mut self.rng_state);
+                } else {
+                    if self.host_logits_scratch.len() != self.cfg.vocab {
+                        self.host_logits_scratch.resize(self.cfg.vocab, 0.0);
+                    }
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.host_logits_scratch.as_mut_ptr() as *mut c_void,
+                        self.d_logits.as_ptr(),
+                        self.cfg.vocab * 4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                    next_tok = sample_logits(
+                        &self.host_logits_scratch,
+                        &self.sampling,
+                        &mut self.rng_state,
+                    );
                 }
-                chk(oktin_cuda_memcpy_d2h_async(
-                    self.host_logits_scratch.as_mut_ptr() as *mut c_void,
-                    self.d_logits.as_ptr(),
-                    self.cfg.vocab * 4,
-                    self.decode_stream,
-                ))?;
-                chk(oktin_cuda_stream_sync(self.decode_stream))?;
-                next_tok = sample_logits(
-                    &self.host_logits_scratch,
-                    &self.sampling,
-                    &mut self.rng_state,
-                );
             } else if !self.pinned_tok_out.is_null() {
                 chk(oktin_cuda_memcpy_d2h_async(
                     self.pinned_tok_out as *mut c_void,
@@ -1052,12 +1172,21 @@ impl ResidentCudaEngine {
                 self.cuda_graph_exec,
                 self.decode_stream,
             ))?;
-            chk(oktin_cuda_memcpy_d2h_async(
-                self.pinned_tok_out as *mut c_void,
-                self.d_tok_out.as_ptr(),
-                4,
-                self.decode_stream,
-            ))?;
+            if self.sampling.temperature > 0.0 {
+                chk(oktin_cuda_memcpy_d2h_async(
+                    self.pinned_logits as *mut c_void,
+                    self.d_logits.as_ptr(),
+                    self.cfg.vocab * 4,
+                    self.decode_stream,
+                ))?;
+            } else {
+                chk(oktin_cuda_memcpy_d2h_async(
+                    self.pinned_tok_out as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                ))?;
+            }
         }
         Ok(())
     }
@@ -1067,7 +1196,13 @@ impl ResidentCudaEngine {
         if rc != 0 {
             return Err(CudaError::KernelError(rc));
         }
-        Ok(unsafe { *self.pinned_tok_out })
+        if self.sampling.temperature > 0.0 {
+            // SAFETY: stream sync completed and `pinned_logits` holds `cfg.vocab` valid f32s.
+            let logits = unsafe { std::slice::from_raw_parts(self.pinned_logits, self.cfg.vocab) };
+            Ok(sample_logits(logits, &self.sampling, &mut self.rng_state))
+        } else {
+            Ok(unsafe { *self.pinned_tok_out })
+        }
     }
 
     pub(super) fn forward_token_hybrid_graph(
@@ -1165,21 +1300,33 @@ impl ResidentCudaEngine {
                 self.decode_stream,
             ))?;
             if self.sampling.temperature > 0.0 {
-                if self.host_logits_scratch.len() != self.cfg.vocab {
-                    self.host_logits_scratch.resize(self.cfg.vocab, 0.0);
+                if self.ensure_pinned_logits() {
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.pinned_logits as *mut c_void,
+                        self.d_logits.as_ptr(),
+                        self.cfg.vocab * 4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                    let logits = std::slice::from_raw_parts(self.pinned_logits, self.cfg.vocab);
+                    next_tok = sample_logits(logits, &self.sampling, &mut self.rng_state);
+                } else {
+                    if self.host_logits_scratch.len() != self.cfg.vocab {
+                        self.host_logits_scratch.resize(self.cfg.vocab, 0.0);
+                    }
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.host_logits_scratch.as_mut_ptr() as *mut c_void,
+                        self.d_logits.as_ptr(),
+                        self.cfg.vocab * 4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                    next_tok = sample_logits(
+                        &self.host_logits_scratch,
+                        &self.sampling,
+                        &mut self.rng_state,
+                    );
                 }
-                chk(oktin_cuda_memcpy_d2h_async(
-                    self.host_logits_scratch.as_mut_ptr() as *mut c_void,
-                    self.d_logits.as_ptr(),
-                    self.cfg.vocab * 4,
-                    self.decode_stream,
-                ))?;
-                chk(oktin_cuda_stream_sync(self.decode_stream))?;
-                next_tok = sample_logits(
-                    &self.host_logits_scratch,
-                    &self.sampling,
-                    &mut self.rng_state,
-                );
             } else if !self.pinned_tok_out.is_null() {
                 chk(oktin_cuda_memcpy_d2h_async(
                     self.pinned_tok_out as *mut c_void,
