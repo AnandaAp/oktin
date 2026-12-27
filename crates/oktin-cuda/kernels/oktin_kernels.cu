@@ -967,6 +967,26 @@ static inline bool oktin_q4_use_u128(int in_dim) {
     return ((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096);
 }
 
+// Per-device cached hardware __dp4a capability (sm_61+).
+// Avoids bloated software-DP4A u128 SASS and low occupancy on Maxwell/GP100 (sm_50/sm_52/sm_60).
+static std::atomic<int8_t> g_dev_has_dp4a[64]; // 0 = unknown, 1 = < sm_61, 2 = >= sm_61
+static inline bool oktin_device_has_dp4a() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        return false;
+    }
+    int8_t cached = g_dev_has_dp4a[dev].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 2;
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess
+        || cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return false;
+    }
+    bool ok = (major * 10 + minor) >= 61;
+    g_dev_has_dp4a[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
+
 __device__ __forceinline__ float oktin_fp32_q4_u32_dot(uint32_t p, const float4* x4, int col4_base) {
     float4 a = __ldg(&x4[col4_base]);
     float4 b = __ldg(&x4[col4_base + 1]);
@@ -2149,6 +2169,7 @@ __global__ void kernel_q4_gemv_dp4a_u128(
     int out_dim,
     int in_dim
 ) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610
     int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     int row0 = warp_global * 2;
@@ -2200,6 +2221,7 @@ __global__ void kernel_q4_gemv_dp4a_u128(
         out[row0] = sum0;
         if (has_row1) out[row1] = sum1;
     }
+#endif
 }
 
 int oktin_q4_gemv_dp4a(
@@ -2223,9 +2245,8 @@ int oktin_q4_gemv_dp4a(
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
     bool w_aligned16 = (((uintptr_t)d_weight_q4) & 15u) == 0u;
-    // Dispatch u128 for multiples of 1024, or large inner dims (>= 4096, e.g. down_proj)
-    // where almost every warp iteration is 100% full.
-    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
+    // Dispatch u128 only on sm_61+ (hardware __dp4a) for multiples of 1024 or large inner dims (>= 4096).
+    if (oktin_device_has_dp4a() && w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_dp4a_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             d_weight_q4,
             (const __nv_bfloat16*)d_scales_bf16,
@@ -2309,6 +2330,7 @@ __global__ void kernel_q4_gemv_qkv_dp4a_impl(
     float sum0 = 0.0f;
     float sum1 = 0.0f;
     if constexpr (USE_U128) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610
         int packed_u128 = in_dim >> 5;
         const uint4* w0 = (const uint4*)w0_bytes;
         const uint4* w1 = (const uint4*)w1_bytes;
@@ -2328,6 +2350,7 @@ __global__ void kernel_q4_gemv_qkv_dp4a_impl(
                 sum1 = fmaf((float)dot1 * xs + xb, oktin_bf16_to_f32(__ldg(&s1[g])), sum1);
             }
         }
+#endif
     } else {
         int packed_u64 = in_dim >> 4;
         const uint2* w0 = (const uint2*)w0_bytes;
@@ -2387,7 +2410,7 @@ int oktin_q4_gemv_qkv_dp4a(
     int warps_per_block = 4;
     int blocks = (total_warps + warps_per_block - 1) / warps_per_block;
     bool w_aligned16 = ((((uintptr_t)qw) | ((uintptr_t)kw) | ((uintptr_t)vw)) & 15u) == 0u;
-    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
+    if (oktin_device_has_dp4a() && w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_qkv_dp4a_impl<true><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             qw, (const __nv_bfloat16*)qs, (const __nv_bfloat16*)qb,
             kw, (const __nv_bfloat16*)ks, (const __nv_bfloat16*)kb,
@@ -2447,6 +2470,7 @@ __global__ void kernel_q4_gemv_swiglu_dp4a_impl(
     float sum_g1 = 0.0f;
     float sum_u1 = 0.0f;
     if constexpr (USE_U128) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610
         int packed_u128 = in_dim >> 5;
         const uint4* wg0 = (const uint4*)wg0_b;
         const uint4* wu0 = (const uint4*)wu0_b;
@@ -2472,6 +2496,7 @@ __global__ void kernel_q4_gemv_swiglu_dp4a_impl(
                 sum_u1 = fmaf((float)du1 * xs + xb, oktin_bf16_to_f32(__ldg(&su1[g])), sum_u1);
             }
         }
+#endif
     } else {
         int packed_u64 = in_dim >> 4;
         const uint2* wg0 = (const uint2*)wg0_b;
@@ -2533,7 +2558,7 @@ int oktin_q4_gemv_swiglu_dp4a(
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
     bool w_aligned16 = ((((uintptr_t)gate_w) | ((uintptr_t)up_w)) & 15u) == 0u;
-    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
+    if (oktin_device_has_dp4a() && w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_swiglu_dp4a_impl<true><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             gate_w, (const __nv_bfloat16*)gate_s,
             up_w, (const __nv_bfloat16*)up_s,
