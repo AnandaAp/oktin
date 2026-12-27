@@ -215,7 +215,7 @@ pub(crate) fn physical_cores_info() -> (usize, bool) {
     #[cfg(target_os = "windows")]
     {
         if let Some(info) = windows_physical_cores_info() {
-            return (info.0.min(logical).max(1), info.1);
+            return (info.0.clamp(1, logical), info.1);
         }
         if logical > 2 {
             return ((logical / 2).max(1), false);
@@ -249,14 +249,23 @@ fn windows_physical_cores_info() -> Option<(usize, bool)> {
     if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
         return None;
     }
-    let mut buf = vec![0u8; len as usize];
-    // SAFETY: `buf` has at least `len` writable bytes.
+    // Back the buffer with `u64` words so `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX`
+    // (8-byte aligned due to `KAFFINITY`) always meets its alignment contract.
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `words` provides at least `len` writable, 8-byte aligned bytes.
     let ok2 = unsafe {
-        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len)
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            words.as_mut_ptr().cast::<u8>(),
+            &mut len,
+        )
     };
     if ok2 == 0 {
         return None;
     }
+    // SAFETY: `words` is initialized `u64` storage of length `words.len() * 8` bytes.
+    let buf: &[u8] =
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) };
     let total = (len as usize).min(buf.len());
     let mut offset = 0usize;
     let mut classes: Vec<u8> = Vec::new();
@@ -273,7 +282,7 @@ fn windows_physical_cores_info() -> Option<(usize, bool)> {
             buf[offset + 6],
             buf[offset + 7],
         ]) as usize;
-        if size < 10 || offset + size > total {
+        if size < 10 || size > total - offset {
             break;
         }
         if rel == RELATION_PROCESSOR_CORE {
@@ -293,11 +302,6 @@ fn windows_physical_cores_info() -> Option<(usize, bool)> {
     } else {
         Some((classes.len(), false))
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn physical_cores() -> usize {
-    physical_cores_info().0
 }
 
 #[cfg(target_arch = "x86_64")]

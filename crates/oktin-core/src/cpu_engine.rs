@@ -152,7 +152,7 @@ impl PreparedScratch {
             #[cfg(target_arch = "x86_64")]
             self.q8_bias.resize(n_groups, 0.0);
             #[cfg(target_arch = "x86_64")]
-            if has_avx2_fma() {
+            let packed_avx2 = if has_avx2_fma() {
                 // SAFETY: AVX2+FMA availability verified; buffers resized to `n_groups * 64` / `n_groups`.
                 unsafe {
                     pack_q8_eo_avx2(
@@ -163,7 +163,13 @@ impl PreparedScratch {
                         &mut self.q8_bias,
                     );
                 }
+                true
             } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let packed_avx2 = false;
+            if !packed_avx2 {
                 for g in 0..n_groups {
                     let base = g * Q4_GROUP_SIZE;
                     let mut max_abs = 0.0f32;
@@ -173,45 +179,39 @@ impl PreparedScratch {
                             max_abs = a;
                         }
                     }
-                    let scale = max_abs * (1.0 / 127.0);
-                    let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+                    let (scale, inv_scale) =
+                        if max_abs.is_finite() && max_abs >= Q8_MIN_NORMAL_GROUP {
+                            (max_abs * (1.0 / 127.0), 127.0 / max_abs)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                    #[cfg(target_arch = "x86_64")]
                     let mut sum_q = 0i32;
                     let dst = &mut self.q8_eo[base..base + Q4_GROUP_SIZE];
-                    for k in 0..32 {
-                        let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                        let qo = (x[base + 2 * k + 1] * inv_scale)
-                            .round()
-                            .clamp(-127.0, 127.0) as i8;
-                        dst[k] = qe;
-                        dst[32 + k] = qo;
-                        sum_q += (qe as i32) + (qo as i32);
+                    if inv_scale == 0.0 {
+                        dst.fill(0);
+                    } else {
+                        for k in 0..32 {
+                            let qe = (x[base + 2 * k] * inv_scale)
+                                .round_ties_even()
+                                .clamp(-127.0, 127.0) as i8;
+                            let qo = (x[base + 2 * k + 1] * inv_scale)
+                                .round_ties_even()
+                                .clamp(-127.0, 127.0) as i8;
+                            dst[k] = qe;
+                            dst[32 + k] = qo;
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                sum_q += (qe as i32) + (qo as i32);
+                            }
+                        }
                     }
                     self.q8_scales[g] = scale;
-                    self.q8_bias[g] = -8.0 * (sum_q as f32) * scale;
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            for g in 0..n_groups {
-                let base = g * Q4_GROUP_SIZE;
-                let mut max_abs = 0.0f32;
-                for &v in &x[base..base + Q4_GROUP_SIZE] {
-                    let a = v.abs();
-                    if a > max_abs {
-                        max_abs = a;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        self.q8_bias[g] = -8.0 * (sum_q as f32) * scale;
                     }
                 }
-                let scale = max_abs * (1.0 / 127.0);
-                let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
-                let dst = &mut self.q8_eo[base..base + Q4_GROUP_SIZE];
-                for k in 0..32 {
-                    let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                    let qo = (x[base + 2 * k + 1] * inv_scale)
-                        .round()
-                        .clamp(-127.0, 127.0) as i8;
-                    dst[k] = qe;
-                    dst[32 + k] = qo;
-                }
-                self.q8_scales[g] = scale;
             }
         } else {
             self.q8_eo.clear();
@@ -390,7 +390,23 @@ unsafe fn dot_q4_g64_aarch64_neon(packed: &[u8], scales: &[f32], even: &[f32], o
     }
 }
 
+/// Minimum finite group max magnitude where `127.0 / max_abs` stays well below `f32::MAX`
+/// (avoiding `+Inf` overflow and `0.0 * +Inf = NaN` corruption in Q8 activation packing).
+const Q8_MIN_NORMAL_GROUP: f32 = 1e-36;
+
+/// Returns a task row count rounded up to a multiple of 4 (for 4-row SIMD tiles and FFN `TILE = 256`).
+#[inline]
+fn aligned_rows_per_task(out_dim: usize, threads: usize) -> usize {
+    (out_dim / (threads.max(1) * 4))
+        .max(MIN_ROWS_PER_TASK)
+        .next_multiple_of(4)
+}
+
 /// AVX2 vectorized `q8_eo` activation packer (round-to-nearest-even, de-interleaved into 32 even + 32 odd i8).
+///
+/// # Safety
+/// Caller must guarantee AVX2+FMA support and `x.len() >= n_groups * 64`,
+/// `q8_eo.len() >= n_groups * 64`, `q8_scales.len() >= n_groups`, `q8_bias.len() >= n_groups`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pack_q8_eo_avx2(
@@ -400,6 +416,9 @@ unsafe fn pack_q8_eo_avx2(
     q8_scales: &mut [f32],
     q8_bias: &mut [f32],
 ) {
+    debug_assert!(x.len() >= n_groups * Q4_GROUP_SIZE);
+    debug_assert!(q8_eo.len() >= n_groups * Q4_GROUP_SIZE);
+    debug_assert!(q8_scales.len() >= n_groups && q8_bias.len() >= n_groups);
     unsafe {
         use std::arch::x86_64::*;
         let sign_mask = _mm256_set1_ps(-0.0);
@@ -426,8 +445,18 @@ unsafe fn pack_q8_eo_avx2(
             let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
             let max_abs = _mm_cvtss_f32(m1);
 
+            if !max_abs.is_finite() || max_abs < Q8_MIN_NORMAL_GROUP {
+                let out_p = dp.add(base);
+                let z = _mm256_setzero_si256();
+                _mm256_storeu_si256(out_p as *mut __m256i, z);
+                _mm256_storeu_si256(out_p.add(32) as *mut __m256i, z);
+                *q8_scales.get_unchecked_mut(g) = 0.0;
+                *q8_bias.get_unchecked_mut(g) = 0.0;
+                continue;
+            }
+
             let scale = max_abs * (1.0 / 127.0);
-            let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+            let inv_scale = 127.0 / max_abs;
             let v_inv = _mm256_set1_ps(inv_scale);
 
             let mut ev_i32 = [_mm256_setzero_si256(); 4];
@@ -445,19 +474,18 @@ unsafe fn pack_q8_eo_avx2(
                     _mm256_castps_si256(_mm256_shuffle_ps(a, b, 0xDD)),
                     0xD8,
                 );
+                let se = _mm256_mul_ps(_mm256_castsi256_ps(e), v_inv);
+                let so = _mm256_mul_ps(_mm256_castsi256_ps(o), v_inv);
+                // Zero NaN lanes before cvtps_epi32 so they never map to i32::MIN -> -127.
+                let se_clean = _mm256_and_ps(se, _mm256_cmp_ps(se, se, _CMP_ORD_Q));
+                let so_clean = _mm256_and_ps(so, _mm256_cmp_ps(so, so, _CMP_ORD_Q));
                 let ie = _mm256_max_epi32(
                     neg127,
-                    _mm256_min_epi32(
-                        pos127,
-                        _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_castsi256_ps(e), v_inv)),
-                    ),
+                    _mm256_min_epi32(pos127, _mm256_cvtps_epi32(se_clean)),
                 );
                 let io = _mm256_max_epi32(
                     neg127,
-                    _mm256_min_epi32(
-                        pos127,
-                        _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_castsi256_ps(o), v_inv)),
-                    ),
+                    _mm256_min_epi32(pos127, _mm256_cvtps_epi32(so_clean)),
                 );
                 ev_i32[k] = ie;
                 od_i32[k] = io;
@@ -494,7 +522,7 @@ unsafe fn pack_q8_eo_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hsum_avx2_ps(v: std::arch::x86_64::__m256) -> f32 {
+fn hsum_avx2_ps(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
     let hi = _mm256_extractf128_ps(v, 1);
     let s4 = _mm_add_ps(_mm256_castps256_ps128(v), hi);
@@ -504,6 +532,9 @@ unsafe fn hsum_avx2_ps(v: std::arch::x86_64::__m256) -> f32 {
 }
 
 /// 1-row AVX2 integer `Q4_G64` × `q8_eo` dot product (`vpmaddubsw` + `vpmaddwd`).
+///
+/// # Safety
+/// Caller must guarantee AVX2+FMA support and slice lengths matching `scales.len()` groups of 64.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q4_g64_avx2_q8(
@@ -513,6 +544,9 @@ unsafe fn dot_q4_g64_avx2_q8(
     q8_scales: &[f32],
     q8_bias: &[f32],
 ) -> f32 {
+    debug_assert!(packed.len() >= scales.len() * 32);
+    debug_assert!(q8_eo.len() >= scales.len() * Q4_GROUP_SIZE);
+    debug_assert!(q8_scales.len() >= scales.len() && q8_bias.len() >= scales.len());
     unsafe {
         use std::arch::x86_64::*;
         let mask0f = _mm256_set1_epi8(0x0F);
@@ -543,6 +577,10 @@ unsafe fn dot_q4_g64_avx2_q8(
 
 /// Processes 4 output rows simultaneously in AVX2 integer `Q4_G64` × `q8_eo` so `xe`/`xo`
 /// are loaded from L1 once per 4 rows (16-YMM register budget, zero spills).
+///
+/// # Safety
+/// Caller must guarantee AVX2+FMA support, `r0 + 3 < m.out_dim`, and `x` prepared with `q8_eo`
+/// buffers for `m.in_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q4_g64_avx2_4rows(
@@ -551,6 +589,10 @@ unsafe fn dot_q4_g64_avx2_4rows(
     x: PreparedInputRef<'_>,
     out4: &mut [f32; 4],
 ) {
+    debug_assert!(r0 + 3 < m.out_dim);
+    debug_assert!(x.q8_eo.len() >= m.in_dim);
+    debug_assert!(x.q8_scales.len() >= m.in_dim / Q4_GROUP_SIZE);
+    debug_assert!(x.q8_bias.len() >= m.in_dim / Q4_GROUP_SIZE);
     unsafe {
         use std::arch::x86_64::*;
         let ppr = m.in_dim / 2;
@@ -745,43 +787,6 @@ unsafe fn dot_q4_g64_avx512(packed: &[u8], scales: &[f32], even: &[f32], odd: &[
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_q4_g64_avx2(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f32]) -> f32 {
-    // SAFETY: Caller guarantees AVX2+FMA support and slice lengths matching `scales.len()` groups of 64 elements.
-    unsafe {
-        use std::arch::x86_64::*;
-        debug_assert!(packed.len() >= scales.len() * 32);
-        debug_assert!(even.len() >= scales.len() * 32 && odd.len() >= scales.len() * 32);
-        let mask = _mm256_set1_epi32(0x0F);
-        let eight = _mm256_set1_ps(8.0);
-        let mut acc = _mm256_setzero_ps();
-        let p = packed.as_ptr();
-        let e = even.as_ptr();
-        let o = odd.as_ptr();
-        for (g, &scale) in scales.iter().enumerate() {
-            let mut gacc = _mm256_setzero_ps();
-            let base = g * 32;
-            for k in 0..4 {
-                let off = base + k * 8;
-                let bytes = _mm_loadl_epi64(p.add(off) as *const __m128i);
-                let b32 = _mm256_cvtepu8_epi32(bytes);
-                let lo = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(b32, mask)), eight);
-                let hi = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(b32, 4)), eight);
-                gacc = _mm256_fmadd_ps(lo, _mm256_loadu_ps(e.add(off)), gacc);
-                gacc = _mm256_fmadd_ps(hi, _mm256_loadu_ps(o.add(off)), gacc);
-            }
-            acc = _mm256_fmadd_ps(gacc, _mm256_set1_ps(scale), acc);
-        }
-        let hi128 = _mm256_extractf128_ps(acc, 1);
-        let lo128 = _mm256_castps256_ps128(acc);
-        let s = _mm_add_ps(hi128, lo128);
-        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
-        _mm_cvtss_f32(s)
-    }
-}
-
 /// Quantization policy for host-resident CPU inference weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuQuantPolicy {
@@ -926,10 +931,6 @@ impl HostWeight {
                     if has_avx512f() && x.even.len() >= ppr && x.odd.len() >= ppr {
                         // SAFETY: AVX-512F availability (without AVX2+FMA) and slice lengths verified.
                         return unsafe { dot_q4_g64_avx512(packed, scales, x.even, x.odd) };
-                    }
-                    if has_avx2_fma() && x.even.len() >= ppr && x.odd.len() >= ppr {
-                        // SAFETY: AVX2+FMA availability and slice lengths verified.
-                        return unsafe { dot_q4_g64_avx2(packed, scales, x.even, x.odd) };
                     }
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -1084,8 +1085,7 @@ impl HostWeight {
     pub fn matmul_single(&self, x: PreparedInputRef<'_>, out: &mut [f32]) {
         let od = self.out_dim();
         assert_eq!(out.len(), od);
-        let threads = cpu_threads().max(1);
-        let rows_per_task = ((od / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
+        let rows_per_task = aligned_rows_per_task(od, cpu_threads());
         run_in_cpu_pool(|| {
             out.par_chunks_mut(rows_per_task)
                 .enumerate()
@@ -1102,10 +1102,12 @@ impl HostWeight {
     /// which turns the prefill from `T` full weight sweeps into one.
     pub fn matmul(&self, xs: &[PreparedInput], out: &mut [f32]) {
         let t = xs.len();
+        if t == 0 {
+            return;
+        }
         let od = self.out_dim();
         debug_assert_eq!(out.len(), t * od);
-        let threads = cpu_threads().max(1);
-        let rows_per_task = ((od / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
+        let rows_per_task = aligned_rows_per_task(od, cpu_threads());
 
         if t == 1 {
             self.matmul_single(xs[0].as_ref(), out);
@@ -1960,9 +1962,9 @@ impl CpuLayer {
         if t == 1 {
             rmsnorm_into(hidden, &self.in_norm, cfg.rms_eps, &mut scratch.normed_buf);
             let x = scratch.prep.prepare(&scratch.normed_buf, need_qkv_prep);
-            let threads = cpu_threads().max(1);
-            let rpt_q = ((qd / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
-            let rpt_kv = ((kvd / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
+            let threads = cpu_threads();
+            let rpt_q = aligned_rows_per_task(qd, threads);
+            let rpt_kv = aligned_rows_per_task(kvd, threads);
             run_in_cpu_pool(|| {
                 rayon::join(
                     || {
@@ -2157,8 +2159,7 @@ impl CpuLayer {
         if t == 1 {
             rmsnorm_into(hidden, mlp_norm, cfg.rms_eps, &mut scratch.normed_buf);
             let x = scratch.prep.prepare(&scratch.normed_buf, need_ffn_prep);
-            let threads = cpu_threads().max(1);
-            let rpt = ((id / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
+            let rpt = aligned_rows_per_task(id, cpu_threads());
             let mut fused = std::mem::take(&mut scratch.fused);
             fused.resize(id, 0.0);
             run_in_cpu_pool(|| {
@@ -2562,6 +2563,7 @@ mod v014_arch_tests {
         let mut got_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
         let mut got_s = vec![0.0f32; n_groups];
         let mut got_b = vec![0.0f32; n_groups];
+        // SAFETY: `has_avx2_fma()` checked at test entry; buffers sized for `n_groups`.
         unsafe { pack_q8_eo_avx2(&x, n_groups, &mut got_eo, &mut got_s, &mut got_b) };
         assert_eq!(got_eo, ref_eo, "AVX2 q8_eo byte order mismatch");
         for g in 0..n_groups {
@@ -2569,7 +2571,46 @@ mod v014_arch_tests {
             assert!((got_b[g] - ref_b[g]).abs() < 1e-4);
         }
 
-        // Q4_G64 matvec parity across 4-row tiles + tail
+        // Edge float inputs: 0.0, -0.0, tiny-normal 1e-37, subnormal 1e-40, f32::MAX, +/-Inf, NaN, .5 ties
+        let mut edge = [0.0f32; Q4_GROUP_SIZE];
+        let mut e_eo = [0i8; Q4_GROUP_SIZE];
+        let mut e_s = [0.0f32; 1];
+        let mut e_b = [0.0f32; 1];
+        for bad in [0.0f32, -0.0, 1e-37, 1e-40, f32::INFINITY, f32::NEG_INFINITY] {
+            edge.fill(0.0);
+            edge[0] = bad;
+            edge[1] = -bad;
+            // SAFETY: AVX2+FMA checked; 1 group of 64 elements.
+            unsafe { pack_q8_eo_avx2(&edge, 1, &mut e_eo, &mut e_s, &mut e_b) };
+            assert!(
+                e_eo.iter().all(|&b| b == 0),
+                "bad={bad} leaked non-zero q8_eo"
+            );
+            assert_eq!(e_s[0], 0.0);
+            assert_eq!(e_b[0], 0.0);
+        }
+        // NaN lane inside finite group must map to 0, never -127.
+        edge.fill(0.0);
+        edge[0] = 2.0;
+        edge[2] = f32::NAN;
+        edge[3] = -1.0;
+        // SAFETY: AVX2+FMA checked; 1 group of 64 elements.
+        unsafe { pack_q8_eo_avx2(&edge, 1, &mut e_eo, &mut e_s, &mut e_b) };
+        assert_eq!(e_eo[0], 127);
+        assert_eq!(e_eo[1], 0, "NaN lane must pack to 0, not -127");
+        assert_eq!(e_eo[33], -64, ".5 tie must round-to-even (-63.5 -> -64)");
+
+        // f32::MAX must remain finite and well-scaled
+        edge.fill(0.0);
+        edge[0] = f32::MAX;
+        edge[1] = -f32::MAX;
+        // SAFETY: AVX2+FMA checked; 1 group of 64 elements.
+        unsafe { pack_q8_eo_avx2(&edge, 1, &mut e_eo, &mut e_s, &mut e_b) };
+        assert_eq!(e_eo[0], 127);
+        assert_eq!(e_eo[32], -127);
+        assert!(e_s[0].is_finite() && e_b[0].is_finite());
+
+        // Q4_G64 matvec parity across 4-row tiles + tail (out_dim = 19) and small tails (1, 2, 3, 4)
         let raw_bf16: Vec<u8> = (0..out_dim * in_dim)
             .flat_map(|i| f32_to_bf16_bits(((i * 17 + 3) as f32 * 0.07).cos() * 0.5).to_le_bytes())
             .collect();
@@ -2603,7 +2644,51 @@ mod v014_arch_tests {
         let cos = dot_ab / (na * nb).sqrt().max(1e-12);
         assert!(cos >= 0.9999, "cosine similarity too low: {cos}");
 
-        // Verify physical_cores_info sanity
+        // Batched matmul (t = 2, all_q8 = true) exercises AVX2 4-row + tail path.
+        let xs_q8 = [
+            PreparedInput::new(x.clone()),
+            PreparedInput::new(x.iter().map(|v| -v * 0.5).collect()),
+        ];
+        let mut batched_q8 = vec![0.0f32; xs_q8.len() * out_dim];
+        w.matmul(&xs_q8, &mut batched_q8);
+        for (r, &single_val) in got.iter().enumerate() {
+            assert!((batched_q8[r] - single_val).abs() < 1e-4);
+            assert!((batched_q8[out_dim + r] - (-0.5 * single_val)).abs() < 0.05);
+        }
+
+        // Mixed batch with new_plain exercises scalar fallback cleanly.
+        let xs_plain = [
+            PreparedInput::new(x.clone()),
+            PreparedInput::new_plain(x.clone()),
+        ];
+        let mut batched_plain = vec![0.0f32; xs_plain.len() * out_dim];
+        w.matmul(&xs_plain, &mut batched_plain);
+        for r in 0..out_dim {
+            let ref_val = dot_q4_g64_row(
+                &m.packed[r * ppr..(r + 1) * ppr],
+                &m.scales[r * n_groups..(r + 1) * n_groups],
+                &x,
+            );
+            assert!((batched_plain[out_dim + r] - ref_val).abs() < 1e-4);
+        }
+
+        // Empty batch guard (t == 0) must be a no-op, not panic.
+        w.matmul(&[], &mut []);
+
+        // Small out_dim boundary cases (1, 2, 3, 4)
+        for small_od in 1..=4 {
+            let sw =
+                HostWeight::from_bf16(&raw_bf16[..small_od * in_dim * 2], small_od, in_dim, true);
+            let mut sout = vec![0.0f32; small_od];
+            sw.matmul_single(prep.as_ref(), &mut sout);
+            for (r, &sv) in sout.iter().enumerate() {
+                assert!((sv - got[r]).abs() < 1e-4, "small_od={small_od} row={r}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_physical_cores_info_sanity() {
         let (cores, _) = physical_cores_info();
         assert!(cores >= 1);
     }
