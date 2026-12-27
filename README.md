@@ -93,7 +93,7 @@ oktin parity --all-backends            # verify math accuracy across backends (1
 oktin zdr --check --json               # confirm zero data is being saved to disk
 oktin inspect Qwen/Qwen2.5-3B-Instruct --json # header-only compatibility & RAM/VRAM check
 oktin bench --model qwen2.5-coder-1.5b --device gpu --runs 3 --json
-oktin pull Qwen/Qwen2.5-3B-Instruct    # download a SafeTensors model
+oktin pull Qwen/Qwen2.5-3B-Instruct    # download a SafeTensors model (set HF_ENDPOINT to use a mirror)
 oktin run Qwen/Qwen2.5-3B-Instruct "Explain Rust ownership."
 echo "Explain Rust ownership." | oktin -q      # quiet piped text for scripts/bots
 echo "Explain Rust ownership." | oktin --json-stream # NDJSON token stream for bots
