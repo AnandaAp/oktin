@@ -1061,11 +1061,16 @@ int oktin_q4_gemv_fast(
     int out_dim,
     int in_dim
 ) {
-    if (out_dim <= 0 || in_dim <= 0) return 0;
+    if (out_dim <= 0 || in_dim == 0) return 0;
+    if (in_dim < 0 || (in_dim & 63) != 0) return (int)cudaErrorInvalidValue;
+    // Hard preconditions: float4 loads require 16B-aligned d_x; uint32_t fallback requires 4B weights.
+    if ((((uintptr_t)d_x) & 15u) != 0u || (((uintptr_t)d_weight_q4) & 3u) != 0u) {
+        return (int)cudaErrorInvalidValue;
+    }
     int warps_per_block = 4; // 128 threads/block
     int blocks = (out_dim + warps_per_block - 1) / warps_per_block;
-    bool aligned16 = ((((uintptr_t)d_weight_q4) | ((uintptr_t)d_x)) & 15u) == 0u;
-    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+    bool w_aligned16 = (((uintptr_t)d_weight_q4) & 15u) == 0u;
+    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_fast_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             d_weight_q4,
             (const __nv_bfloat16*)d_scales_bf16,
@@ -2208,14 +2213,19 @@ int oktin_q4_gemv_dp4a(
     int out_dim,
     int in_dim
 ) {
-    if (out_dim <= 0 || in_dim <= 0) return 0;
+    if (out_dim <= 0 || in_dim == 0) return 0;
+    if (in_dim < 0 || (in_dim & 63) != 0) return (int)cudaErrorInvalidValue;
+    // Hard preconditions: int4 loads require 16B-aligned d_x_pairs; uint2 fallback requires 8B weights.
+    if ((((uintptr_t)d_x_pairs) & 15u) != 0u || (((uintptr_t)d_weight_q4) & 7u) != 0u) {
+        return (int)cudaErrorInvalidValue;
+    }
     int warps_needed = (out_dim + 1) / 2;
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
-    bool aligned16 = ((((uintptr_t)d_weight_q4) | ((uintptr_t)d_x_pairs)) & 15u) == 0u;
+    bool w_aligned16 = (((uintptr_t)d_weight_q4) & 15u) == 0u;
     // Dispatch u128 for multiples of 1024, or large inner dims (>= 4096, e.g. down_proj)
     // where almost every warp iteration is 100% full.
-    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_dp4a_u128<<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             d_weight_q4,
             (const __nv_bfloat16*)d_scales_bf16,
@@ -2362,14 +2372,22 @@ int oktin_q4_gemv_qkv_dp4a(
     float* d_q, float* d_k, float* d_v,
     int q_dim, int kv_dim, int in_dim
 ) {
-    int q_warps = (q_dim > 0) ? ((q_dim + 1) >> 1) : 0;
-    int kv_warps = (kv_dim > 0) ? ((kv_dim + 1) >> 1) : 0;
+    if (q_dim < 0 || kv_dim < 0 || in_dim < 0 || (in_dim & 63) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    int q_warps = (q_dim + 1) >> 1;
+    int kv_warps = (kv_dim + 1) >> 1;
     int total_warps = q_warps + kv_warps + kv_warps;
-    if (total_warps <= 0 || in_dim <= 0) return 0;
+    if (total_warps <= 0 || in_dim == 0) return 0;
+    // Hard preconditions: int4 loads require 16B-aligned d_x_pairs; uint2 fallback requires 8B weights.
+    if ((((uintptr_t)d_x_pairs) & 15u) != 0u
+        || ((((uintptr_t)qw) | ((uintptr_t)kw) | ((uintptr_t)vw)) & 7u) != 0u) {
+        return (int)cudaErrorInvalidValue;
+    }
     int warps_per_block = 4;
     int blocks = (total_warps + warps_per_block - 1) / warps_per_block;
-    bool aligned16 = ((((uintptr_t)qw) | ((uintptr_t)kw) | ((uintptr_t)vw) | ((uintptr_t)d_x_pairs)) & 15u) == 0u;
-    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+    bool w_aligned16 = ((((uintptr_t)qw) | ((uintptr_t)kw) | ((uintptr_t)vw)) & 15u) == 0u;
+    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_qkv_dp4a_impl<true><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             qw, (const __nv_bfloat16*)qs, (const __nv_bfloat16*)qb,
             kw, (const __nv_bfloat16*)ks, (const __nv_bfloat16*)kb,
@@ -2504,12 +2522,18 @@ int oktin_q4_gemv_swiglu_dp4a(
     const void* d_x_pairs, const float* d_x_scales, const float* d_x_bias,
     float* d_out, int inter_dim, int in_dim
 ) {
-    if (inter_dim <= 0 || in_dim <= 0) return 0;
+    if (inter_dim <= 0 || in_dim == 0) return 0;
+    if (in_dim < 0 || (in_dim & 63) != 0) return (int)cudaErrorInvalidValue;
+    // Hard preconditions: int4 loads require 16B-aligned d_x_pairs; uint2 fallback requires 8B weights.
+    if ((((uintptr_t)d_x_pairs) & 15u) != 0u
+        || ((((uintptr_t)gate_w) | ((uintptr_t)up_w)) & 7u) != 0u) {
+        return (int)cudaErrorInvalidValue;
+    }
     int warps_needed = (inter_dim + 1) / 2;
     int warps_per_block = 4;
     int blocks = (warps_needed + warps_per_block - 1) / warps_per_block;
-    bool aligned16 = ((((uintptr_t)gate_w) | ((uintptr_t)up_w) | ((uintptr_t)d_x_pairs)) & 15u) == 0u;
-    if (aligned16 && oktin_q4_use_u128(in_dim)) {
+    bool w_aligned16 = ((((uintptr_t)gate_w) | ((uintptr_t)up_w)) & 15u) == 0u;
+    if (w_aligned16 && oktin_q4_use_u128(in_dim)) {
         kernel_q4_gemv_swiglu_dp4a_impl<true><<<blocks, warps_per_block * 32, 0, decode_stream()>>>(
             gate_w, (const __nv_bfloat16*)gate_s,
             up_w, (const __nv_bfloat16*)up_s,

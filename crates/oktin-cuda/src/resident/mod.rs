@@ -431,17 +431,61 @@ mod pr_c_tests {
                 );
             }
 
-            // 2. oktin_q4_gemv_qkv_dp4a (odd q_dim=3, kv_dim=3 exercises segment warp alignment!)
+            // 2. oktin_q4_gemv_dp4a direct check (odd out_dim = 5, with non-null BF16 bias)
+            let dp_bias: Vec<u16> = (0..5)
+                .map(|r| f32_to_bf16_u16(-0.2 + r as f32 * 0.15))
+                .collect();
+            let d_dp_bias = DeviceBuf::upload_bytes(u16_bytes(&dp_bias)).unwrap();
+            let d_dpo = DeviceBuf::alloc(5 * 4).unwrap();
+            chk(unsafe {
+                oktin_q4_gemv_dp4a(
+                    d_fw.as_ptr() as *const u8,
+                    d_fs.as_ptr(),
+                    d_dp_bias.as_ptr(),
+                    d_x_pairs.as_ptr(),
+                    d_x_scales.as_f32_ptr(),
+                    d_x_bias.as_f32_ptr(),
+                    d_dpo.as_f32_ptr(),
+                    5,
+                    in_dim as i32,
+                )
+            });
+            let mut got_dp = vec![0.0f32; 5];
+            chk(unsafe { oktin_cuda_synchronize() });
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h(got_dp.as_mut_ptr() as *mut c_void, d_dpo.as_ptr(), 20)
+            });
+            for (r, &gv) in got_dp.iter().enumerate() {
+                let rv = ref_q4_dot(&fw, &fs, r, in_dim, &x) + bf16_to_f32(dp_bias[r]);
+                assert!(
+                    (gv - rv).abs() < 0.05 * (1.0 + rv.abs()),
+                    "dp4a in_dim={in_dim} r={r}: got={gv} ref={rv}"
+                );
+            }
+
+            // 3. oktin_q4_gemv_qkv_dp4a (odd q_dim=3, kv_dim=3 exercises segment warp alignment + bias!)
             for (q_dim, kv_dim) in [(3usize, 3usize), (4, 2)] {
                 let (qw, qs) = make_q4_host(q_dim, in_dim, 2);
                 let (kw, ks) = make_q4_host(kv_dim, in_dim, 3);
                 let (vw, vs) = make_q4_host(kv_dim, in_dim, 4);
+                let qb: Vec<u16> = (0..q_dim)
+                    .map(|r| f32_to_bf16_u16(0.1 * (r as f32 + 1.0)))
+                    .collect();
+                let kb: Vec<u16> = (0..kv_dim)
+                    .map(|r| f32_to_bf16_u16(-0.15 * (r as f32 + 1.0)))
+                    .collect();
+                let vb: Vec<u16> = (0..kv_dim)
+                    .map(|r| f32_to_bf16_u16(0.05 * (r as f32 - 1.0)))
+                    .collect();
                 let d_qw = DeviceBuf::upload_bytes(&qw).unwrap();
                 let d_qs = DeviceBuf::upload_bytes(u16_bytes(&qs)).unwrap();
+                let d_qb = DeviceBuf::upload_bytes(u16_bytes(&qb)).unwrap();
                 let d_kw = DeviceBuf::upload_bytes(&kw).unwrap();
                 let d_ks = DeviceBuf::upload_bytes(u16_bytes(&ks)).unwrap();
+                let d_kb = DeviceBuf::upload_bytes(u16_bytes(&kb)).unwrap();
                 let d_vw = DeviceBuf::upload_bytes(&vw).unwrap();
                 let d_vs = DeviceBuf::upload_bytes(u16_bytes(&vs)).unwrap();
+                let d_vb = DeviceBuf::upload_bytes(u16_bytes(&vb)).unwrap();
                 let d_q = DeviceBuf::alloc(q_dim * 4).unwrap();
                 let d_k = DeviceBuf::alloc(kv_dim * 4).unwrap();
                 let d_v = DeviceBuf::alloc(kv_dim * 4).unwrap();
@@ -449,13 +493,13 @@ mod pr_c_tests {
                     oktin_q4_gemv_qkv_dp4a(
                         d_qw.as_ptr() as *const u8,
                         d_qs.as_ptr(),
-                        std::ptr::null(),
+                        d_qb.as_ptr(),
                         d_kw.as_ptr() as *const u8,
                         d_ks.as_ptr(),
-                        std::ptr::null(),
+                        d_kb.as_ptr(),
                         d_vw.as_ptr() as *const u8,
                         d_vs.as_ptr(),
-                        std::ptr::null(),
+                        d_vb.as_ptr(),
                         d_x_pairs.as_ptr(),
                         d_x_scales.as_f32_ptr(),
                         d_x_bias.as_f32_ptr(),
@@ -481,7 +525,7 @@ mod pr_c_tests {
                     oktin_cuda_memcpy_d2h(gv.as_mut_ptr() as *mut c_void, d_v.as_ptr(), kv_dim * 4)
                 });
                 for r in 0..q_dim {
-                    let rv = ref_q4_dot(&qw, &qs, r, in_dim, &x);
+                    let rv = ref_q4_dot(&qw, &qs, r, in_dim, &x) + bf16_to_f32(qb[r]);
                     assert!(
                         (gq[r] - rv).abs() < 0.05 * (1.0 + rv.abs()),
                         "qkv Q in_dim={in_dim} q={q_dim} kv={kv_dim} r={r}: got={} ref={rv}",
@@ -489,8 +533,8 @@ mod pr_c_tests {
                     );
                 }
                 for r in 0..kv_dim {
-                    let rk = ref_q4_dot(&kw, &ks, r, in_dim, &x);
-                    let rv = ref_q4_dot(&vw, &vs, r, in_dim, &x);
+                    let rk = ref_q4_dot(&kw, &ks, r, in_dim, &x) + bf16_to_f32(kb[r]);
+                    let rv = ref_q4_dot(&vw, &vs, r, in_dim, &x) + bf16_to_f32(vb[r]);
                     assert!(
                         (gk[r] - rk).abs() < 0.05 * (1.0 + rk.abs()),
                         "qkv K in_dim={in_dim} q={q_dim} kv={kv_dim} r={r}: got={} ref={rk}",
@@ -504,7 +548,7 @@ mod pr_c_tests {
                 }
             }
 
-            // 3. oktin_q4_gemv_swiglu_dp4a (odd inter_dim tails 1, 3, 9)
+            // 4. oktin_q4_gemv_swiglu_dp4a (odd inter_dim tails 1, 3, 9)
             for inter_dim in [1usize, 3, 9] {
                 let (gw, gs) = make_q4_host(inter_dim, in_dim, 5);
                 let (uw, us) = make_q4_host(inter_dim, in_dim, 6);
@@ -546,6 +590,38 @@ mod pr_c_tests {
                     );
                 }
             }
+        }
+
+        // Zero-dim no-op and invalid-arg guards.
+        let nu = std::ptr::null::<u8>();
+        let nv = std::ptr::null::<c_void>();
+        let nf = std::ptr::null::<f32>();
+        let nm = std::ptr::null_mut::<f32>();
+        unsafe {
+            assert_eq!(oktin_q4_gemv_fast(nu, nv, nf, nm, 0, 128), 0);
+            assert_eq!(oktin_q4_gemv_dp4a(nu, nv, nv, nv, nf, nf, nm, 0, 128), 0);
+            assert_eq!(
+                oktin_q4_gemv_qkv_dp4a(
+                    nu, nv, nv, nu, nv, nv, nu, nv, nv, nv, nf, nf, nm, nm, nm, 0, 0, 128
+                ),
+                0
+            );
+            assert_eq!(
+                oktin_q4_gemv_swiglu_dp4a(nu, nv, nu, nv, nv, nf, nf, nm, 0, 128),
+                0
+            );
+            assert_ne!(oktin_q4_gemv_fast(nu, nv, nf, nm, 4, 72), 0);
+            assert_ne!(oktin_q4_gemv_dp4a(nu, nv, nv, nv, nf, nf, nm, 4, 72), 0);
+            assert_ne!(
+                oktin_q4_gemv_qkv_dp4a(
+                    nu, nv, nv, nu, nv, nv, nu, nv, nv, nv, nf, nf, nm, nm, nm, -1, 2, 128
+                ),
+                0
+            );
+            assert_ne!(
+                oktin_q4_gemv_swiglu_dp4a(nu, nv, nu, nv, nv, nf, nf, nm, 4, 72),
+                0
+            );
         }
     }
 }
