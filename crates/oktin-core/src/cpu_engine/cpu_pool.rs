@@ -246,6 +246,7 @@ fn windows_physical_cores_info() -> Option<(usize, bool)> {
     if ok != 0 || len == 0 {
         return None;
     }
+    // SAFETY: `GetLastError` takes no pointers and reads the calling thread's last-error slot.
     if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
         return None;
     }

@@ -179,12 +179,13 @@ impl PreparedScratch {
                             max_abs = a;
                         }
                     }
-                    let (scale, inv_scale) =
-                        if max_abs.is_finite() && max_abs >= Q8_MIN_NORMAL_GROUP {
-                            (max_abs * (1.0 / 127.0), 127.0 / max_abs)
-                        } else {
-                            (0.0, 0.0)
-                        };
+                    let (scale, inv_scale) = if max_abs.is_finite()
+                        && (Q8_MIN_NORMAL_GROUP..=Q8_MAX_FINITE_GROUP).contains(&max_abs)
+                    {
+                        (max_abs * (1.0 / 127.0), 127.0 / max_abs)
+                    } else {
+                        (0.0, 0.0)
+                    };
                     #[cfg(target_arch = "x86_64")]
                     let mut sum_q = 0i32;
                     let dst = &mut self.q8_eo[base..base + Q4_GROUP_SIZE];
@@ -390,9 +391,14 @@ unsafe fn dot_q4_g64_aarch64_neon(packed: &[u8], scales: &[f32], even: &[f32], o
     }
 }
 
-/// Minimum finite group max magnitude where `127.0 / max_abs` stays well below `f32::MAX`
-/// (avoiding `+Inf` overflow and `0.0 * +Inf = NaN` corruption in Q8 activation packing).
+/// Finite activation group magnitude bounds for Q8 packing:
+/// - Lower bound (`1e-36`): keeps `127.0 / max_abs` well below `f32::MAX` (prevents `+Inf` / `NaN`).
+/// - Upper bound (`1e35`): keeps `q8_bias = -8.0 * sum_q * (max_abs / 127.0)` finite
+///   (`|sum_q| <= 64 * 127 = 8128`, so `|q8_bias| <= 512.0 * max_abs <= 5.12e37`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const Q8_MIN_NORMAL_GROUP: f32 = 1e-36;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const Q8_MAX_FINITE_GROUP: f32 = 1e35;
 
 /// Returns a task row count rounded up to a multiple of 4 (for 4-row SIMD tiles and FFN `TILE = 256`).
 #[inline]
@@ -445,7 +451,9 @@ unsafe fn pack_q8_eo_avx2(
             let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
             let max_abs = _mm_cvtss_f32(m1);
 
-            if !max_abs.is_finite() || max_abs < Q8_MIN_NORMAL_GROUP {
+            if !max_abs.is_finite()
+                || !(Q8_MIN_NORMAL_GROUP..=Q8_MAX_FINITE_GROUP).contains(&max_abs)
+            {
                 let out_p = dp.add(base);
                 let z = _mm256_setzero_si256();
                 _mm256_storeu_si256(out_p as *mut __m256i, z);
@@ -2542,8 +2550,13 @@ mod v014_arch_tests {
             let max_abs = x[base..base + Q4_GROUP_SIZE]
                 .iter()
                 .fold(0.0f32, |m, v| m.max(v.abs()));
-            let scale = max_abs * (1.0 / 127.0);
-            let inv = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+            let (scale, inv) = if max_abs.is_finite()
+                && (Q8_MIN_NORMAL_GROUP..=Q8_MAX_FINITE_GROUP).contains(&max_abs)
+            {
+                (max_abs * (1.0 / 127.0), 127.0 / max_abs)
+            } else {
+                (0.0, 0.0)
+            };
             let mut sq = 0i32;
             for k in 0..32 {
                 let qe = (x[base + 2 * k] * inv)
@@ -2576,10 +2589,18 @@ mod v014_arch_tests {
         let mut e_eo = [0i8; Q4_GROUP_SIZE];
         let mut e_s = [0.0f32; 1];
         let mut e_b = [0.0f32; 1];
-        for bad in [0.0f32, -0.0, 1e-37, 1e-40, f32::INFINITY, f32::NEG_INFINITY] {
+        for bad in [
+            0.0f32,
+            -0.0,
+            1e-37,
+            1e-40,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
             edge.fill(0.0);
             edge[0] = bad;
-            edge[1] = -bad;
+            edge[1] = bad;
             // SAFETY: AVX2+FMA checked; 1 group of 64 elements.
             unsafe { pack_q8_eo_avx2(&edge, 1, &mut e_eo, &mut e_s, &mut e_b) };
             assert!(
@@ -2600,14 +2621,24 @@ mod v014_arch_tests {
         assert_eq!(e_eo[1], 0, "NaN lane must pack to 0, not -127");
         assert_eq!(e_eo[33], -64, ".5 tie must round-to-even (-63.5 -> -64)");
 
-        // f32::MAX must remain finite and well-scaled
+        // Even-adjacent half-ties distinguish round-to-even from ties-away-from-zero (`.round()`).
+        // max_abs = 127.0 => inv_scale = 1.0: 0.5 -> 0 (not 1), -2.5 -> -2 (not -3).
         edge.fill(0.0);
-        edge[0] = f32::MAX;
-        edge[1] = -f32::MAX;
+        edge[0] = 127.0;
+        edge[1] = 0.5;
+        edge[2] = -2.5;
         // SAFETY: AVX2+FMA checked; 1 group of 64 elements.
         unsafe { pack_q8_eo_avx2(&edge, 1, &mut e_eo, &mut e_s, &mut e_b) };
         assert_eq!(e_eo[0], 127);
-        assert_eq!(e_eo[32], -127);
+        assert_eq!(e_eo[32], 0, "0.5 must round-to-even to 0 (not 1)");
+        assert_eq!(e_eo[1], -2, "-2.5 must round-to-even to -2 (not -3)");
+        assert!(e_s[0].is_finite() && e_b[0].is_finite());
+
+        // Non-cancelling large finite group at Q8_MAX_FINITE_GROUP keeps scale and q8_bias finite.
+        edge.fill(Q8_MAX_FINITE_GROUP);
+        // SAFETY: AVX2+FMA checked; 1 group of 64 elements.
+        unsafe { pack_q8_eo_avx2(&edge, 1, &mut e_eo, &mut e_s, &mut e_b) };
+        assert!(e_eo.iter().all(|&b| b == 127));
         assert!(e_s[0].is_finite() && e_b[0].is_finite());
 
         // Q4_G64 matvec parity across 4-row tiles + tail (out_dim = 19) and small tails (1, 2, 3, 4)
@@ -2669,6 +2700,7 @@ mod v014_arch_tests {
                 &m.scales[r * n_groups..(r + 1) * n_groups],
                 &x,
             );
+            assert!((batched_plain[r] - got[r]).abs() < 1e-4);
             assert!((batched_plain[out_dim + r] - ref_val).abs() < 1e-4);
         }
 
