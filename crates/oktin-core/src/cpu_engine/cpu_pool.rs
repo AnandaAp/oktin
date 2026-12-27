@@ -139,8 +139,15 @@ pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or_else(|| {
-                let cores = physical_cores();
-                if cores >= 4 { cores - 1 } else { cores.max(1) }
+                let (cores, is_heterogeneous) = physical_cores_info();
+                // On hybrid P/E-core CPUs, use full P-core count (E-cores handle OS/compositor).
+                if is_heterogeneous {
+                    cores.max(1)
+                } else if cores >= 4 {
+                    cores - 1
+                } else {
+                    cores.max(1)
+                }
             });
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -154,13 +161,19 @@ pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
 #[inline]
 pub(crate) fn run_in_cpu_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if let Some(pool) = cpu_pool() {
-        pool.install(f)
+        if pool.current_thread_index().is_some() {
+            f()
+        } else {
+            pool.install(f)
+        }
     } else {
         f()
     }
 }
 
-pub(crate) fn physical_cores() -> usize {
+/// Returns `(compute_cores, is_heterogeneous)`.
+/// On Windows hybrid P/E CPUs, `compute_cores` is the P-core count (`EfficiencyClass == max`).
+pub(crate) fn physical_cores_info() -> (usize, bool) {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -180,7 +193,7 @@ pub(crate) fn physical_cores() -> usize {
                 }
             }
             if !cores.is_empty() {
-                return cores.len().min(logical);
+                return (cores.len().min(logical), false);
             }
         }
     }
@@ -193,7 +206,7 @@ pub(crate) fn physical_cores() -> usize {
             if out.status.success() {
                 if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() {
                     if n > 0 {
-                        return n.min(logical);
+                        return (n.min(logical), false);
                     }
                 }
             }
@@ -201,11 +214,90 @@ pub(crate) fn physical_cores() -> usize {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(info) = windows_physical_cores_info() {
+            return (info.0.min(logical).max(1), info.1);
+        }
         if logical > 2 {
-            return (logical / 2).max(1);
+            return ((logical / 2).max(1), false);
         }
     }
-    logical
+    (logical, false)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_physical_cores_info() -> Option<(usize, bool)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: i32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const RELATION_PROCESSOR_CORE: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let mut len: u32 = 0;
+    // SAFETY: First call with null buffer queries required byte length.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len)
+    };
+    if ok != 0 || len == 0 {
+        return None;
+    }
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: `buf` has at least `len` writable bytes.
+    let ok2 = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len)
+    };
+    if ok2 == 0 {
+        return None;
+    }
+    let total = (len as usize).min(buf.len());
+    let mut offset = 0usize;
+    let mut classes: Vec<u8> = Vec::new();
+    while offset + 10 <= total {
+        let rel = i32::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let size = u32::from_le_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        if size < 10 || offset + size > total {
+            break;
+        }
+        if rel == RELATION_PROCESSOR_CORE {
+            // PROCESSOR_RELATIONSHIP.EfficiencyClass sits at offset + 9.
+            classes.push(buf[offset + 9]);
+        }
+        offset += size;
+    }
+    if classes.is_empty() {
+        return None;
+    }
+    let min_eff = *classes.iter().min().unwrap_or(&0);
+    let max_eff = *classes.iter().max().unwrap_or(&0);
+    if max_eff > min_eff {
+        let p_cores = classes.iter().filter(|&&e| e == max_eff).count();
+        Some((p_cores.max(1), true))
+    } else {
+        Some((classes.len(), false))
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn physical_cores() -> usize {
+    physical_cores_info().0
 }
 
 #[cfg(target_arch = "x86_64")]

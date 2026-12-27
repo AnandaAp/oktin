@@ -124,12 +124,12 @@ impl PreparedScratch {
         }
 
         #[cfg(target_arch = "x86_64")]
-        let use_q8 = has_avx512_vnni();
+        let use_q8 = has_avx512_vnni() || has_avx2_fma();
         #[cfg(target_arch = "aarch64")]
         let use_q8 = has_aarch64_dotprod();
 
         #[cfg(target_arch = "x86_64")]
-        let use_eo = !use_q8 && (has_avx512f() || has_avx2_fma());
+        let use_eo = !use_q8 && has_avx512f();
         #[cfg(target_arch = "aarch64")]
         let use_eo = !use_q8 && has_aarch64_neon();
 
@@ -151,6 +151,46 @@ impl PreparedScratch {
             self.q8_scales.resize(n_groups, 0.0);
             #[cfg(target_arch = "x86_64")]
             self.q8_bias.resize(n_groups, 0.0);
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2_fma() {
+                // SAFETY: AVX2+FMA availability verified; buffers resized to `n_groups * 64` / `n_groups`.
+                unsafe {
+                    pack_q8_eo_avx2(
+                        x,
+                        n_groups,
+                        &mut self.q8_eo,
+                        &mut self.q8_scales,
+                        &mut self.q8_bias,
+                    );
+                }
+            } else {
+                for g in 0..n_groups {
+                    let base = g * Q4_GROUP_SIZE;
+                    let mut max_abs = 0.0f32;
+                    for &v in &x[base..base + Q4_GROUP_SIZE] {
+                        let a = v.abs();
+                        if a > max_abs {
+                            max_abs = a;
+                        }
+                    }
+                    let scale = max_abs * (1.0 / 127.0);
+                    let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+                    let mut sum_q = 0i32;
+                    let dst = &mut self.q8_eo[base..base + Q4_GROUP_SIZE];
+                    for k in 0..32 {
+                        let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                        let qo = (x[base + 2 * k + 1] * inv_scale)
+                            .round()
+                            .clamp(-127.0, 127.0) as i8;
+                        dst[k] = qe;
+                        dst[32 + k] = qo;
+                        sum_q += (qe as i32) + (qo as i32);
+                    }
+                    self.q8_scales[g] = scale;
+                    self.q8_bias[g] = -8.0 * (sum_q as f32) * scale;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for g in 0..n_groups {
                 let base = g * Q4_GROUP_SIZE;
                 let mut max_abs = 0.0f32;
@@ -162,8 +202,6 @@ impl PreparedScratch {
                 }
                 let scale = max_abs * (1.0 / 127.0);
                 let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
-                #[cfg(target_arch = "x86_64")]
-                let mut sum_q = 0i32;
                 let dst = &mut self.q8_eo[base..base + Q4_GROUP_SIZE];
                 for k in 0..32 {
                     let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
@@ -172,16 +210,8 @@ impl PreparedScratch {
                         .clamp(-127.0, 127.0) as i8;
                     dst[k] = qe;
                     dst[32 + k] = qo;
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        sum_q += (qe as i32) + (qo as i32);
-                    }
                 }
                 self.q8_scales[g] = scale;
-                #[cfg(target_arch = "x86_64")]
-                {
-                    self.q8_bias[g] = -8.0 * (sum_q as f32) * scale;
-                }
             }
         } else {
             self.q8_eo.clear();
@@ -357,6 +387,227 @@ unsafe fn dot_q4_g64_aarch64_neon(packed: &[u8], scales: &[f32], even: &[f32], o
             total += vaddvq_f32(acc) * scale;
         }
         total
+    }
+}
+
+/// AVX2 vectorized `q8_eo` activation packer (round-to-nearest-even, de-interleaved into 32 even + 32 odd i8).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pack_q8_eo_avx2(
+    x: &[f32],
+    n_groups: usize,
+    q8_eo: &mut [i8],
+    q8_scales: &mut [f32],
+    q8_bias: &mut [f32],
+) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let sign_mask = _mm256_set1_ps(-0.0);
+        let pos127 = _mm256_set1_epi32(127);
+        let neg127 = _mm256_set1_epi32(-127);
+        let xp = x.as_ptr();
+        let dp = q8_eo.as_mut_ptr();
+
+        for g in 0..n_groups {
+            let base = g * Q4_GROUP_SIZE;
+            let gp = xp.add(base);
+            let mut v = [_mm256_setzero_ps(); 8];
+            let mut max_v = _mm256_setzero_ps();
+            for (k, slot) in v.iter_mut().enumerate() {
+                let vk = _mm256_loadu_ps(gp.add(k * 8));
+                *slot = vk;
+                let av = _mm256_andnot_ps(sign_mask, vk);
+                // Put `av` first so NaN lanes preserve `max_v`.
+                max_v = _mm256_max_ps(av, max_v);
+            }
+            let hi128 = _mm256_extractf128_ps(max_v, 1);
+            let m4 = _mm_max_ps(_mm256_castps256_ps128(max_v), hi128);
+            let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+            let max_abs = _mm_cvtss_f32(m1);
+
+            let scale = max_abs * (1.0 / 127.0);
+            let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+            let v_inv = _mm256_set1_ps(inv_scale);
+
+            let mut ev_i32 = [_mm256_setzero_si256(); 4];
+            let mut od_i32 = [_mm256_setzero_si256(); 4];
+            let mut sum_v = _mm256_setzero_si256();
+
+            for k in 0..4 {
+                let a = v[k * 2];
+                let b = v[k * 2 + 1];
+                let e = _mm256_permute4x64_epi64(
+                    _mm256_castps_si256(_mm256_shuffle_ps(a, b, 0x88)),
+                    0xD8,
+                );
+                let o = _mm256_permute4x64_epi64(
+                    _mm256_castps_si256(_mm256_shuffle_ps(a, b, 0xDD)),
+                    0xD8,
+                );
+                let ie = _mm256_max_epi32(
+                    neg127,
+                    _mm256_min_epi32(
+                        pos127,
+                        _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_castsi256_ps(e), v_inv)),
+                    ),
+                );
+                let io = _mm256_max_epi32(
+                    neg127,
+                    _mm256_min_epi32(
+                        pos127,
+                        _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_castsi256_ps(o), v_inv)),
+                    ),
+                );
+                ev_i32[k] = ie;
+                od_i32[k] = io;
+                sum_v = _mm256_add_epi32(sum_v, _mm256_add_epi32(ie, io));
+            }
+
+            let e01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(ev_i32[0], ev_i32[1]), 0xD8);
+            let e23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(ev_i32[2], ev_i32[3]), 0xD8);
+            let e_bytes = _mm256_permute4x64_epi64(_mm256_packs_epi16(e01, e23), 0xD8);
+
+            let o01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(od_i32[0], od_i32[1]), 0xD8);
+            let o23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(od_i32[2], od_i32[3]), 0xD8);
+            let o_bytes = _mm256_permute4x64_epi64(_mm256_packs_epi16(o01, o23), 0xD8);
+
+            let out_p = dp.add(base);
+            _mm256_storeu_si256(out_p as *mut __m256i, e_bytes);
+            _mm256_storeu_si256(out_p.add(32) as *mut __m256i, o_bytes);
+
+            let s128 = _mm_add_epi32(
+                _mm256_castsi256_si128(sum_v),
+                _mm256_extracti128_si256(sum_v, 1),
+            );
+            let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+            let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+            let sum_q = _mm_cvtsi128_si32(s32);
+
+            *q8_scales.get_unchecked_mut(g) = scale;
+            *q8_bias.get_unchecked_mut(g) = -8.0 * (sum_q as f32) * scale;
+        }
+    }
+}
+
+/// Horizontal sum of 8 `f32` lanes in an AVX2 register.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_avx2_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let s4 = _mm_add_ps(_mm256_castps256_ps128(v), hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    _mm_cvtss_f32(s1)
+}
+
+/// 1-row AVX2 integer `Q4_G64` × `q8_eo` dot product (`vpmaddubsw` + `vpmaddwd`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_g64_avx2_q8(
+    packed: &[u8],
+    scales: &[f32],
+    q8_eo: &[i8],
+    q8_scales: &[f32],
+    q8_bias: &[f32],
+) -> f32 {
+    unsafe {
+        use std::arch::x86_64::*;
+        let mask0f = _mm256_set1_epi8(0x0F);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_ps();
+        let mut bias_acc = 0.0f32;
+        let p = packed.as_ptr();
+        let x = q8_eo.as_ptr();
+        for g in 0..scales.len() {
+            let p256 = _mm256_loadu_si256(p.add(g * 32) as *const __m256i);
+            let lo = _mm256_and_si256(p256, mask0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(p256, 4), mask0f);
+            let xp = x.add(g * 64);
+            let xe = _mm256_loadu_si256(xp as *const __m256i);
+            let xo = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+            let pe = _mm256_maddubs_epi16(lo, xe);
+            let po = _mm256_maddubs_epi16(hi, xo);
+            let d32 = _mm256_madd_epi16(_mm256_add_epi16(pe, po), ones16);
+            let sw = *scales.get_unchecked(g);
+            let xs = *q8_scales.get_unchecked(g);
+            let xb = *q8_bias.get_unchecked(g);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d32), _mm256_set1_ps(sw * xs), acc);
+            bias_acc += sw * xb;
+        }
+        hsum_avx2_ps(acc) + bias_acc
+    }
+}
+
+/// Processes 4 output rows simultaneously in AVX2 integer `Q4_G64` × `q8_eo` so `xe`/`xo`
+/// are loaded from L1 once per 4 rows (16-YMM register budget, zero spills).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_g64_avx2_4rows(
+    m: &Q4Matrix,
+    r0: usize,
+    x: PreparedInputRef<'_>,
+    out4: &mut [f32; 4],
+) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let ppr = m.in_dim / 2;
+        let gpr = m.in_dim / Q4_GROUP_SIZE;
+        let mask0f = _mm256_set1_epi8(0x0F);
+        let ones16 = _mm256_set1_epi16(1);
+
+        let p0 = m.packed.as_ptr().add(r0 * ppr);
+        let p1 = p0.add(ppr);
+        let p2 = p1.add(ppr);
+        let p3 = p2.add(ppr);
+        let s0 = m.scales.as_ptr().add(r0 * gpr);
+        let s1 = s0.add(gpr);
+        let s2 = s1.add(gpr);
+        let s3 = s2.add(gpr);
+        let xp = x.q8_eo.as_ptr();
+
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut b0 = 0.0f32;
+        let mut b1 = 0.0f32;
+        let mut b2 = 0.0f32;
+        let mut b3 = 0.0f32;
+
+        for g in 0..gpr {
+            let xgp = xp.add(g * 64);
+            let xe = _mm256_loadu_si256(xgp as *const __m256i);
+            let xo = _mm256_loadu_si256(xgp.add(32) as *const __m256i);
+            let xs = *x.q8_scales.get_unchecked(g);
+            let xb = *x.q8_bias.get_unchecked(g);
+            let goff = g * 32;
+
+            macro_rules! step_row {
+                ($pp:expr, $sp:expr, $acc:expr, $bacc:expr) => {{
+                    let pv = _mm256_loadu_si256($pp.add(goff) as *const __m256i);
+                    let lo = _mm256_and_si256(pv, mask0f);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                    let pe = _mm256_maddubs_epi16(lo, xe);
+                    let po = _mm256_maddubs_epi16(hi, xo);
+                    let d32 = _mm256_madd_epi16(_mm256_add_epi16(pe, po), ones16);
+                    let sw = *$sp.add(g);
+                    $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d32), _mm256_set1_ps(sw * xs), $acc);
+                    $bacc += sw * xb;
+                }};
+            }
+            step_row!(p0, s0, a0, b0);
+            step_row!(p1, s1, a1, b1);
+            step_row!(p2, s2, a2, b2);
+            step_row!(p3, s3, a3, b3);
+        }
+
+        out4[0] = hsum_avx2_ps(a0) + b0;
+        out4[1] = hsum_avx2_ps(a1) + b1;
+        out4[2] = hsum_avx2_ps(a2) + b2;
+        out4[3] = hsum_avx2_ps(a3) + b3;
     }
 }
 
@@ -662,8 +913,18 @@ impl HostWeight {
                             dot_q4_g64_vnni(packed, scales, x.q8_eo, x.q8_scales, x.q8_bias)
                         };
                     }
+                    if has_avx2_fma()
+                        && x.q8_eo.len() >= m.in_dim
+                        && x.q8_scales.len() >= gpr
+                        && x.q8_bias.len() >= gpr
+                    {
+                        // SAFETY: AVX2+FMA availability (also covers non-VNNI AVX-512F+AVX2+FMA) and slice lengths verified.
+                        return unsafe {
+                            dot_q4_g64_avx2_q8(packed, scales, x.q8_eo, x.q8_scales, x.q8_bias)
+                        };
+                    }
                     if has_avx512f() && x.even.len() >= ppr && x.odd.len() >= ppr {
-                        // SAFETY: AVX-512F availability and slice lengths verified.
+                        // SAFETY: AVX-512F availability (without AVX2+FMA) and slice lengths verified.
                         return unsafe { dot_q4_g64_avx512(packed, scales, x.even, x.odd) };
                     }
                     if has_avx2_fma() && x.even.len() >= ppr && x.odd.len() >= ppr {
@@ -699,26 +960,62 @@ impl HostWeight {
     #[inline]
     fn dot_chunk_1(&self, r0: usize, x: PreparedInputRef<'_>, chunk: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if let Self::Q4(m) = self
-            && has_avx512_vnni()
-            && x.q8_eo.len() >= m.in_dim
-            && x.q8_scales.len() >= m.in_dim / Q4_GROUP_SIZE
-            && x.q8_bias.len() >= m.in_dim / Q4_GROUP_SIZE
-        {
-            let mut i = 0usize;
+        if let Self::Q4(m) = self {
+            let gpr = m.in_dim / Q4_GROUP_SIZE;
+            let ppr = m.in_dim / 2;
+            let has_q8 =
+                x.q8_eo.len() >= m.in_dim && x.q8_scales.len() >= gpr && x.q8_bias.len() >= gpr;
             let n = chunk.len();
-            while i + 4 <= n && r0 + i + 3 < m.out_dim {
-                let mut tmp = [0.0f32; 4];
-                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim` because `chunk` is within `out_dim`.
-                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
-                chunk[i..i + 4].copy_from_slice(&tmp);
-                i += 4;
+            if has_q8 && has_avx512_vnni() {
+                let mut i = 0usize;
+                while i + 4 <= n && r0 + i + 3 < m.out_dim {
+                    let mut tmp = [0.0f32; 4];
+                    // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
+                    unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
+                    chunk[i..i + 4].copy_from_slice(&tmp);
+                    i += 4;
+                }
+                while i < n {
+                    let r = r0 + i;
+                    // SAFETY: AVX-512 VNNI and slice lengths verified.
+                    chunk[i] = unsafe {
+                        dot_q4_g64_vnni(
+                            &m.packed[r * ppr..(r + 1) * ppr],
+                            &m.scales[r * gpr..(r + 1) * gpr],
+                            x.q8_eo,
+                            x.q8_scales,
+                            x.q8_bias,
+                        )
+                    };
+                    i += 1;
+                }
+                return;
             }
-            while i < n {
-                chunk[i] = self.dot_row(r0 + i, x);
-                i += 1;
+            if has_q8 && has_avx2_fma() {
+                let mut i = 0usize;
+                while i + 4 <= n && r0 + i + 3 < m.out_dim {
+                    let mut tmp = [0.0f32; 4];
+                    // SAFETY: AVX2+FMA verified (also covers non-VNNI AVX-512F+AVX2+FMA); `r0 + i + 3 < m.out_dim`.
+                    unsafe { dot_q4_g64_avx2_4rows(m, r0 + i, x, &mut tmp) };
+                    chunk[i..i + 4].copy_from_slice(&tmp);
+                    i += 4;
+                }
+                while i < n {
+                    let r = r0 + i;
+                    // SAFETY: AVX2+FMA and slice lengths verified.
+                    chunk[i] = unsafe {
+                        dot_q4_g64_avx2_q8(
+                            &m.packed[r * ppr..(r + 1) * ppr],
+                            &m.scales[r * gpr..(r + 1) * gpr],
+                            x.q8_eo,
+                            x.q8_scales,
+                            x.q8_bias,
+                        )
+                    };
+                    i += 1;
+                }
+                return;
             }
-            return;
         }
         #[cfg(target_arch = "x86_64")]
         if let Self::Bf16 { data, in_dim, .. } = self {
@@ -788,7 +1085,7 @@ impl HostWeight {
         let od = self.out_dim();
         assert_eq!(out.len(), od);
         let threads = cpu_threads().max(1);
-        let rows_per_task = (od / (threads * 4)).max(MIN_ROWS_PER_TASK);
+        let rows_per_task = ((od / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
         run_in_cpu_pool(|| {
             out.par_chunks_mut(rows_per_task)
                 .enumerate()
@@ -808,7 +1105,7 @@ impl HostWeight {
         let od = self.out_dim();
         debug_assert_eq!(out.len(), t * od);
         let threads = cpu_threads().max(1);
-        let rows_per_task = (od / (threads * 4)).max(MIN_ROWS_PER_TASK);
+        let rows_per_task = ((od / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
 
         if t == 1 {
             self.matmul_single(xs[0].as_ref(), out);
@@ -817,6 +1114,22 @@ impl HostWeight {
 
         // Row-major-by-row scratch `[out_dim, t]`, then transpose into `[t, out_dim]`.
         let mut tmp = vec![0.0f32; od * t];
+        #[cfg(target_arch = "x86_64")]
+        let (vnni, avx2) = if let Self::Q4(m) = self {
+            let gpr = m.in_dim / Q4_GROUP_SIZE;
+            let all_q8 = xs.iter().all(|x| {
+                let r = x.as_ref();
+                r.q8_eo.len() >= m.in_dim && r.q8_scales.len() >= gpr && r.q8_bias.len() >= gpr
+            });
+            if all_q8 {
+                let v = has_avx512_vnni();
+                (v, !v && has_avx2_fma())
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
         run_in_cpu_pool(|| {
             tmp.par_chunks_mut(rows_per_task * t)
                 .enumerate()
@@ -825,19 +1138,35 @@ impl HostWeight {
                     let rows_in_chunk = chunk.len() / t;
                     let mut i = 0usize;
                     #[cfg(target_arch = "x86_64")]
-                    if let Self::Q4(m) = self
-                        && has_avx512_vnni()
-                    {
-                        while i + 4 <= rows_in_chunk {
-                            for (j, x) in xs.iter().enumerate() {
-                                let mut tmp4 = [0.0f32; 4];
-                                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
-                                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x.as_ref(), &mut tmp4) };
-                                for (k, &v) in tmp4.iter().enumerate() {
-                                    chunk[(i + k) * t + j] = v;
+                    if let Self::Q4(m) = self {
+                        if vnni {
+                            while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
+                                for (j, x) in xs.iter().enumerate() {
+                                    let mut tmp4 = [0.0f32; 4];
+                                    // SAFETY: AVX-512 VNNI and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
+                                    unsafe {
+                                        dot_q4_g64_vnni_4rows(m, r0 + i, x.as_ref(), &mut tmp4)
+                                    };
+                                    for (k, &v) in tmp4.iter().enumerate() {
+                                        chunk[(i + k) * t + j] = v;
+                                    }
                                 }
+                                i += 4;
                             }
-                            i += 4;
+                        } else if avx2 {
+                            while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
+                                for (j, x) in xs.iter().enumerate() {
+                                    let mut tmp4 = [0.0f32; 4];
+                                    // SAFETY: AVX2+FMA and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
+                                    unsafe {
+                                        dot_q4_g64_avx2_4rows(m, r0 + i, x.as_ref(), &mut tmp4)
+                                    };
+                                    for (k, &v) in tmp4.iter().enumerate() {
+                                        chunk[(i + k) * t + j] = v;
+                                    }
+                                }
+                                i += 4;
+                            }
                         }
                     }
                     while i < rows_in_chunk {
@@ -1632,8 +1961,8 @@ impl CpuLayer {
             rmsnorm_into(hidden, &self.in_norm, cfg.rms_eps, &mut scratch.normed_buf);
             let x = scratch.prep.prepare(&scratch.normed_buf, need_qkv_prep);
             let threads = cpu_threads().max(1);
-            let rpt_q = (qd / (threads * 4)).max(MIN_ROWS_PER_TASK);
-            let rpt_kv = (kvd / (threads * 4)).max(MIN_ROWS_PER_TASK);
+            let rpt_q = ((qd / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
+            let rpt_kv = ((kvd / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
             run_in_cpu_pool(|| {
                 rayon::join(
                     || {
@@ -1829,7 +2158,7 @@ impl CpuLayer {
             rmsnorm_into(hidden, mlp_norm, cfg.rms_eps, &mut scratch.normed_buf);
             let x = scratch.prep.prepare(&scratch.normed_buf, need_ffn_prep);
             let threads = cpu_threads().max(1);
-            let rpt = (id / (threads * 4)).max(MIN_ROWS_PER_TASK);
+            let rpt = ((id / (threads * 4)).max(MIN_ROWS_PER_TASK) + 3) & !3;
             let mut fused = std::mem::take(&mut scratch.fused);
             fused.resize(id, 0.0);
             run_in_cpu_pool(|| {
@@ -2031,9 +2360,13 @@ pub fn forward_layers_with_scratch(
     rope: &Rope,
     scratch: &mut CpuDecodeScratch,
 ) {
-    for layer in layers {
-        layer.forward_with_scratch(hidden, start_pos, cfg, rope, scratch);
-    }
+    // Enter the CPU Rayon pool once per forward pass (covering both CpuResidentEngine and
+    // hybrid CpuOverflowRunner). Inner `run_in_cpu_pool` calls detect active pool membership.
+    run_in_cpu_pool(|| {
+        for layer in layers {
+            layer.forward_with_scratch(hidden, start_pos, cfg, rope, scratch);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2184,6 +2517,95 @@ mod v014_arch_tests {
         assert_eq!(cfg.inter_dim, inter);
         let layer = CpuLayer::load(&loader, 0, false).expect("unprefixed layer 0 must load");
         assert_eq!(layer.in_norm.len(), hidden);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_avx2_q8_eo_pack_and_4row_dot_parity() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let in_dim = 256usize;
+        let out_dim = 19usize; // exercises 4-row tiles AND 3-row tail
+        let n_groups = in_dim / Q4_GROUP_SIZE;
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| ((i * 37) as f32 * 0.13).sin() * 2.3)
+            .collect();
+
+        // Scalar reference pack
+        let mut ref_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
+        let mut ref_s = vec![0.0f32; n_groups];
+        let mut ref_b = vec![0.0f32; n_groups];
+        for g in 0..n_groups {
+            let base = g * Q4_GROUP_SIZE;
+            let max_abs = x[base..base + Q4_GROUP_SIZE]
+                .iter()
+                .fold(0.0f32, |m, v| m.max(v.abs()));
+            let scale = max_abs * (1.0 / 127.0);
+            let inv = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+            let mut sq = 0i32;
+            for k in 0..32 {
+                let qe = (x[base + 2 * k] * inv)
+                    .round_ties_even()
+                    .clamp(-127.0, 127.0) as i8;
+                let qo = (x[base + 2 * k + 1] * inv)
+                    .round_ties_even()
+                    .clamp(-127.0, 127.0) as i8;
+                ref_eo[base + k] = qe;
+                ref_eo[base + 32 + k] = qo;
+                sq += qe as i32 + qo as i32;
+            }
+            ref_s[g] = scale;
+            ref_b[g] = -8.0 * (sq as f32) * scale;
+        }
+
+        let mut got_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
+        let mut got_s = vec![0.0f32; n_groups];
+        let mut got_b = vec![0.0f32; n_groups];
+        unsafe { pack_q8_eo_avx2(&x, n_groups, &mut got_eo, &mut got_s, &mut got_b) };
+        assert_eq!(got_eo, ref_eo, "AVX2 q8_eo byte order mismatch");
+        for g in 0..n_groups {
+            assert!((got_s[g] - ref_s[g]).abs() < 1e-6);
+            assert!((got_b[g] - ref_b[g]).abs() < 1e-4);
+        }
+
+        // Q4_G64 matvec parity across 4-row tiles + tail
+        let raw_bf16: Vec<u8> = (0..out_dim * in_dim)
+            .flat_map(|i| f32_to_bf16_bits(((i * 17 + 3) as f32 * 0.07).cos() * 0.5).to_le_bytes())
+            .collect();
+        let w = HostWeight::from_bf16(&raw_bf16, out_dim, in_dim, true);
+        let HostWeight::Q4(ref m) = w else {
+            panic!("expected Q4");
+        };
+        let prep = PreparedInput::new(x.clone());
+        let mut got = vec![0.0f32; out_dim];
+        w.matmul_single(prep.as_ref(), &mut got);
+
+        let mut dot_ab = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let ppr = in_dim / 2;
+        for (r, &gval) in got.iter().enumerate() {
+            let ref_val = dot_q4_g64_row(
+                &m.packed[r * ppr..(r + 1) * ppr],
+                &m.scales[r * n_groups..(r + 1) * n_groups],
+                &x,
+            );
+            let max_err = (gval - ref_val).abs();
+            assert!(
+                max_err < 0.08 * (1.0 + ref_val.abs()),
+                "row {r}: got={gval} ref={ref_val} err={max_err}"
+            );
+            dot_ab += gval as f64 * ref_val as f64;
+            na += gval as f64 * gval as f64;
+            nb += ref_val as f64 * ref_val as f64;
+        }
+        let cos = dot_ab / (na * nb).sqrt().max(1e-12);
+        assert!(cos >= 0.9999, "cosine similarity too low: {cos}");
+
+        // Verify physical_cores_info sanity
+        let (cores, _) = physical_cores_info();
+        assert!(cores >= 1);
     }
 }
 
