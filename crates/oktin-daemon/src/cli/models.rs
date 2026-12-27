@@ -383,14 +383,45 @@ pub(crate) fn cmd_ps(args: &[String]) {
     }
 }
 
-fn terminate_daemon_by_pid(pid: u32) -> bool {
+fn verify_pid_is_oktin(pid: u32) -> bool {
     if !oktin_hw::process_matches_name(pid, "oktin") {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let cmdline = String::from_utf8_lossy(&bytes)
+            .replace('\0', " ")
+            .to_ascii_lowercase();
+        cmdline.contains("oktin") && (cmdline.contains(" up") || cmdline.contains(" serve"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> PathBuf {
+    if let Some(root) = env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("System32").join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn terminate_daemon_by_pid(pid: u32) -> bool {
+    if !verify_pid_is_oktin(pid) {
         return false;
     }
     #[cfg(windows)]
     {
-        Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        Command::new(system32_exe("taskkill.exe"))
+            .args(["/PID", &pid.to_string(), "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -442,16 +473,22 @@ fn terminate_daemon_by_pid(pid: u32) -> bool {
     }
 }
 
-fn terminate_daemon_fallback() -> bool {
+fn terminate_daemon_fallback(socket_path: &Path) -> bool {
     #[cfg(windows)]
     {
         let self_pid = std::process::id();
+        let sock_escaped = socket_path.to_string_lossy().replace('\'', "''");
+        let ps_exe = env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
         let script = format!(
-            "Get-CimInstance Win32_Process -Filter \"Name = 'oktin.exe'\" | \
-             Where-Object {{ $_.ProcessId -ne {self_pid} -and $_.CommandLine -match '\\s(up|serve)(\\s|$)' }} | \
+            "$sock = '{sock_escaped}'; \
+             Get-CimInstance Win32_Process -Filter \"Name = 'oktin.exe'\" | \
+             Where-Object {{ $_.ProcessId -ne {self_pid} -and $_.CommandLine -match '\\s(up|serve)(\\s|$)' -and $_.CommandLine.Contains($sock) }} | \
              ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; 'stopped' }}"
         );
-        Command::new("powershell")
+        Command::new(ps_exe)
             .args(["-NoProfile", "-Command", &script])
             .output()
             .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("stopped"))
@@ -459,6 +496,7 @@ fn terminate_daemon_fallback() -> bool {
     }
     #[cfg(not(windows))]
     {
+        let _ = socket_path;
         let term_ok = Command::new("pkill")
             .args(["-TERM", "-f", "oktin (up|serve)"])
             .status()
@@ -501,26 +539,34 @@ fn terminate_daemon_fallback() -> bool {
     }
 }
 
-pub(crate) fn cmd_stop(args: &[String]) {
-    let socket_path = parse_flag_value(args, "--socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path);
-    let pid_path = oktin_daemon::daemon_pid_path(&socket_path);
+pub(crate) fn stop_daemon_at_socket(socket_path: &Path) -> (bool, bool) {
+    let pid_path = oktin_daemon::daemon_pid_path(socket_path);
+    let device_path = oktin_daemon::daemon_device_path(socket_path);
     let had_socket = socket_path.exists();
 
-    let stopped = fs::read_to_string(&pid_path)
-        .ok()
+    let stopped = oktin_daemon::read_sidecar_bounded(&pid_path, 64)
         .and_then(|s| oktin_daemon::parse_pid(&s))
         .map(terminate_daemon_by_pid)
         .unwrap_or(false)
-        || terminate_daemon_fallback();
+        || terminate_daemon_fallback(socket_path);
 
     if pid_path.exists() {
         let _ = fs::remove_file(&pid_path);
     }
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
+    if device_path.exists() {
+        let _ = fs::remove_file(&device_path);
     }
+    if socket_path.exists() {
+        let _ = fs::remove_file(socket_path);
+    }
+    (stopped, had_socket)
+}
+
+pub(crate) fn cmd_stop(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let (stopped, had_socket) = stop_daemon_at_socket(&socket_path);
 
     if stopped {
         println!("Oktin daemon stopped & model memory released (idle baseline).");

@@ -308,6 +308,79 @@ pub fn daemon_pid_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+pub fn daemon_device_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".device");
+    std::path::PathBuf::from(os)
+}
+
+pub fn normalize_device_label(device: &str) -> Option<&'static str> {
+    match device.trim().to_ascii_lowercase().as_str() {
+        "cuda" | "gpu" => Some("gpu"),
+        "hybrid" => Some("hybrid"),
+        "cpu" => Some("cpu"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
+/// Reads a small regular sidecar file (e.g. `.pid` or `.device`) safely:
+/// rejects symlinks, non-regular files (such as FIFOs), and files exceeding `max_bytes`.
+pub fn read_sidecar_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK prevents following symlink races or blocking on FIFOs.
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        opts.custom_flags(0x0000_8000 | 0x0000_0800);
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        opts.custom_flags(0x0002_0000 | 0x0000_0800);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0000_0100 | 0x0000_0004);
+    }
+    let file = opts.open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Atomically writes a small private sidecar file (`0600` on Unix) without following symlinks.
+pub fn write_sidecar_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(contents.as_bytes())?;
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn parse_pid(contents: &str) -> Option<u32> {
     let pid: u32 = contents.trim().parse().ok()?;
     (pid > 0).then_some(pid)
@@ -607,6 +680,28 @@ mod pid_tests {
             daemon_pid_path(sock),
             Path::new("/tmp/oktin/oktin.sock.pid")
         );
+        assert_eq!(
+            daemon_device_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.device")
+        );
+        assert_eq!(normalize_device_label("cuda"), Some("gpu"));
+        assert_eq!(normalize_device_label("GPU"), Some("gpu"));
+        assert_eq!(normalize_device_label(" cpu "), Some("cpu"));
+        assert_eq!(normalize_device_label("hybrid"), Some("hybrid"));
+        assert_eq!(normalize_device_label("AUTO"), Some("auto"));
+        assert_eq!(normalize_device_label("cuda:0"), None);
+        assert_eq!(normalize_device_label("mps"), None);
+        assert_eq!(normalize_device_label(""), None);
+    }
+
+    #[test]
+    fn test_sidecar_write_and_bounded_read() {
+        let path = std::env::temp_dir().join(format!("oktin_sidecar_{}.test", std::process::id()));
+        write_sidecar_private(&path, "cpu").expect("write sidecar");
+        assert_eq!(read_sidecar_bounded(&path, 64).as_deref(), Some("cpu"));
+        assert_eq!(read_sidecar_bounded(&path, 2), None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_sidecar_bounded(&path, 64), None);
     }
 
     #[test]

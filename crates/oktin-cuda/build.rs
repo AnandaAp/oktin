@@ -172,7 +172,7 @@ fn main() {
         .filter(|s| !s.trim().is_empty())
     {
         Some(val) if val.trim().eq_ignore_ascii_case("all") => {
-            ["sm_61", "sm_75", "sm_80", "sm_86", "sm_89"]
+            ["sm_50", "sm_61", "sm_75", "sm_80", "sm_86", "sm_89"]
                 .into_iter()
                 .map(str::to_string)
                 .collect()

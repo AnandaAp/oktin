@@ -29,7 +29,7 @@ use cli::zdr::cmd_zdr;
 use cli::doctor::{cmd_doctor, cmd_profile, parse_zdr_policy};
 use cli::models::{
     cmd_calibrate, cmd_eval_kl, cmd_inspect, cmd_list, cmd_ps, cmd_pull, cmd_rm, cmd_show,
-    cmd_stop, cmd_trim, cmd_tune, is_safe_hf_repo,
+    cmd_stop, cmd_trim, cmd_tune, is_safe_hf_repo, stop_daemon_at_socket,
 };
 
 fn cmd_up(args: &[String]) {
@@ -42,9 +42,26 @@ fn cmd_up(args: &[String]) {
         unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
     }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
-    let device_mode = parse_flag_value(args, "--device")
-        .map(|s| DeviceMode::parse(&s))
-        .unwrap_or(DeviceMode::Cpu);
+    #[cfg_attr(not(feature = "cuda"), allow(unused_assignments))]
+    let mut device_mode = match parse_flag_value(args, "--device") {
+        Some(raw) => match oktin_daemon::normalize_device_label(&raw) {
+            Some(_) => DeviceMode::parse(&raw),
+            None => {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "invalid_device",
+                    "Unsupported --device value {raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+                );
+                process::exit(1);
+            }
+        },
+        None => DeviceMode::Cpu,
+    };
+    #[cfg(not(feature = "cuda"))]
+    {
+        device_mode = DeviceMode::Cpu;
+    }
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
     let Some(mut quant_policy) = oktin_core::cpu_engine::CpuQuantPolicy::parse(&quant_mode) else {
         oktin_log!(
@@ -367,6 +384,7 @@ fn cmd_up(args: &[String]) {
                 None
             } else {
                 if device_mode == DeviceMode::Gpu {
+                    device_mode = DeviceMode::Hybrid;
                     println!(
                         "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {auto_gpu}/{total_layers} layers to GPU and {} to CPU.",
                         vram.usable_vram_mb,
@@ -466,6 +484,7 @@ fn cmd_up(args: &[String]) {
                 }
             }
             Err(err) => {
+                device_mode = DeviceMode::Cpu;
                 oktin_log!(
                     LogLevel::Warn,
                     "oktin-daemon",
@@ -491,7 +510,14 @@ fn cmd_up(args: &[String]) {
     };
 
     let pid_path = oktin_daemon::daemon_pid_path(server.path());
-    let _ = fs::write(&pid_path, process::id().to_string());
+    let device_path = oktin_daemon::daemon_device_path(server.path());
+    let device_label = match device_mode {
+        DeviceMode::Cpu => "cpu",
+        DeviceMode::Gpu => "gpu",
+        DeviceMode::Hybrid => "hybrid",
+    };
+    let _ = oktin_daemon::write_sidecar_private(&pid_path, &process::id().to_string());
+    let _ = oktin_daemon::write_sidecar_private(&device_path, device_label);
 
     println!(
         "Oktin daemon listening on UDS {} (mode 0600, no TCP ports)",
@@ -500,6 +526,7 @@ fn cmd_up(args: &[String]) {
 
     if let Err(err) = serve_server(server, state) {
         let _ = fs::remove_file(&pid_path);
+        let _ = fs::remove_file(&device_path);
         oktin_log!(
             LogLevel::Error,
             "oktin-daemon",
@@ -509,6 +536,7 @@ fn cmd_up(args: &[String]) {
         process::exit(1);
     }
     let _ = fs::remove_file(&pid_path);
+    let _ = fs::remove_file(&device_path);
 }
 
 fn cmd_status(args: &[String]) {
@@ -976,6 +1004,26 @@ fn cmd_run(args: &[String]) {
         process::exit(1);
     }
 
+    // Validate --device before any auto-pull download or daemon reconnect.
+    let dev_flag_early = parse_flag_value(args, "--device");
+    let raw_requested_device = device_override.or(dev_flag_early.as_deref());
+    let normalized_requested_device = match raw_requested_device {
+        Some(raw) => match oktin_daemon::normalize_device_label(raw) {
+            Some(norm) => Some(norm),
+            None => {
+                oktin_log!(
+                    LogLevel::Error,
+                    "oktin-cli",
+                    "invalid_device",
+                    "Unsupported --device value {raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+                );
+                process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let explicit_device = normalized_requested_device.filter(|&d| d != "auto");
+
     let raw_model = positional[0];
     let pulled_slug: String;
     let model = if raw_model.contains('/')
@@ -1012,8 +1060,8 @@ fn cmd_run(args: &[String]) {
     };
 
     // Fast path: if the daemon is already listening on the UDS socket AND has the requested
-    // model loaded, connect immediately without spawning `nvidia-smi` (~120 ms saved).
-    // If a different model is currently mounted, restart the daemon with the requested model.
+    // model and explicit device loaded, connect immediately without spawning `nvidia-smi` (~120 ms saved).
+    // If a different model or explicitly requested device is active, restart the daemon cleanly.
     let mut existing_client: Option<IpcClient> = None;
     if let Ok(mut c) = IpcClient::connect_at(&socket_path) {
         let mut matches_model = false;
@@ -1038,15 +1086,23 @@ fn cmd_run(args: &[String]) {
                 matches_model = true;
             }
         }
-        if matches_model {
+        let matches_device = match explicit_device {
+            None => true,
+            Some(req_dev) => {
+                let device_path = oktin_daemon::daemon_device_path(&socket_path);
+                oktin_daemon::read_sidecar_bounded(&device_path, 64)
+                    .and_then(|s| oktin_daemon::normalize_device_label(&s))
+                    .map(|active| active == req_dev)
+                    .unwrap_or(false)
+            }
+        };
+        if matches_model && matches_device {
             existing_client = Some(c);
         } else {
             drop(c);
-            cmd_stop(&[
-                "--socket".to_string(),
-                socket_path.to_string_lossy().into_owned(),
-            ]);
-            thread::sleep(Duration::from_millis(150));
+            let _ = stop_daemon_at_socket(&socket_path);
+            #[cfg(windows)]
+            thread::sleep(Duration::from_millis(250));
         }
     }
 
@@ -1054,8 +1110,7 @@ fn cmd_run(args: &[String]) {
         c
     } else {
         let gpu_info = CudaDeviceInfo::detect();
-        let dev_flag = parse_flag_value(args, "--device");
-        let chosen_device = device_override.or(dev_flag.as_deref()).unwrap_or(
+        let chosen_device = normalized_requested_device.unwrap_or(
             if gpu_info.available && cfg!(feature = "cuda") {
                 "gpu"
             } else {
