@@ -302,6 +302,17 @@ impl DaemonState {
     }
 }
 
+pub fn daemon_pid_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".pid");
+    std::path::PathBuf::from(os)
+}
+
+pub fn parse_pid(contents: &str) -> Option<u32> {
+    let pid: u32 = contents.trim().parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
 pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), IpcError> {
     loop {
         let stream = server.accept()?;
@@ -596,5 +607,30 @@ pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle
             Ok((Some(loader), tokenizer, name))
         }
         None => Ok((None, None, "oktin-v0.1".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod pid_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_daemon_pid_path_appends_pid_extension() {
+        let sock = Path::new("/tmp/oktin/oktin.sock");
+        assert_eq!(
+            daemon_pid_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.pid")
+        );
+    }
+
+    #[test]
+    fn test_parse_pid_validates_positive_integers() {
+        assert_eq!(parse_pid("12345"), Some(12345));
+        assert_eq!(parse_pid("  42\r\n"), Some(42));
+        assert_eq!(parse_pid("0"), None);
+        assert_eq!(parse_pid("-5"), None);
+        assert_eq!(parse_pid(""), None);
+        assert_eq!(parse_pid("not-a-pid"), None);
     }
 }
