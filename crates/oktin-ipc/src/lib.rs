@@ -189,11 +189,19 @@ pub fn format_models_list(id: &str, models: &[ModelDescriptor]) -> String {
 }
 
 pub fn format_delta(id: &str, text: &str) -> String {
-    format!(
-        "{{\"id\":\"{}\",\"ok\":true,\"event\":\"delta\",\"text\":\"{}\"}}",
-        escape_json(id),
-        escape_json(text)
-    )
+    let mut buf = Vec::with_capacity(48 + id.len() + text.len());
+    format_delta_into(&mut buf, id, text);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// Formats a delta NDJSON object (without trailing `\n`) into a reusable byte buffer.
+pub fn format_delta_into(buf: &mut Vec<u8>, id: &str, text: &str) {
+    buf.clear();
+    buf.extend_from_slice(b"{\"id\":\"");
+    escape_json_into(buf, id);
+    buf.extend_from_slice(b"\",\"ok\":true,\"event\":\"delta\",\"text\":\"");
+    escape_json_into(buf, text);
+    buf.extend_from_slice(b"\"}");
 }
 
 pub fn format_done(id: &str, usage: TokenUsage) -> String {
@@ -811,22 +819,46 @@ fn read_bounded_ipc_line<R: BufRead>(
     Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
 }
 
-pub fn escape_json(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+pub fn escape_json_into(out: &mut Vec<u8>, input: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if start < i {
+            out.extend_from_slice(&bytes[start..i]);
         }
+        if let Some(seq) = esc {
+            out.extend_from_slice(seq);
+        } else {
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0x0F) as usize],
+            ]);
+        }
+        start = i + 1;
     }
-    out
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+pub fn escape_json(input: &str) -> String {
+    let mut out = Vec::with_capacity(input.len());
+    escape_json_into(&mut out, input);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 pub fn extract_json_string(json: &str, key: &str) -> Option<String> {

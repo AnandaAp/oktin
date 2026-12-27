@@ -225,7 +225,11 @@ impl CpuResidentEngine {
     }
 
     pub fn set_governor_hints(&mut self, prefill_chunk: usize, yield_ms: u64) {
-        self.prefill_chunk = prefill_chunk.clamp(8, 256);
+        self.prefill_chunk = if prefill_chunk == 0 {
+            PREFILL_CHUNK
+        } else {
+            prefill_chunk.clamp(8, 256)
+        };
         self.yield_ms = yield_ms.min(10);
     }
 
@@ -252,10 +256,14 @@ impl CpuResidentEngine {
     }
 
     pub fn clear_kv(&mut self) {
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();
         for l in &mut self.layers {
             l.clear();
         }
+        self.decode_scratch.zeroize_and_clear();
+        oktin_protocol::zeroize_f32(&mut self.logits_scratch);
+        self.logits_scratch.clear();
     }
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
@@ -410,13 +418,27 @@ impl CpuResidentEngine {
         } else {
             1.0
         };
-        let mut hidden = Vec::with_capacity(tokens.len() * h);
-        for &tok in tokens {
-            let row = self.embed.row_f32(tok as usize % self.cfg.vocab);
+        let mut hidden = std::mem::take(&mut self.decode_scratch.hidden_buf);
+        hidden.clear();
+        hidden.reserve(tokens.len() * h);
+        if tokens.len() == 1 {
+            self.embed
+                .row_f32_into(tokens[0] as usize % self.cfg.vocab, &mut hidden);
             if embed_scale != 1.0 {
-                hidden.extend(row.into_iter().map(|v| v * embed_scale));
-            } else {
-                hidden.extend(row);
+                for v in &mut hidden {
+                    *v *= embed_scale;
+                }
+            }
+        } else {
+            let mut row_tmp = Vec::with_capacity(h);
+            for &tok in tokens {
+                self.embed
+                    .row_f32_into(tok as usize % self.cfg.vocab, &mut row_tmp);
+                if embed_scale != 1.0 {
+                    hidden.extend(row_tmp.iter().map(|&v| v * embed_scale));
+                } else {
+                    hidden.extend_from_slice(&row_tmp);
+                }
             }
         }
         forward_layers_with_scratch(
@@ -428,19 +450,27 @@ impl CpuResidentEngine {
             &mut self.decode_scratch,
         );
         if !compute_logits {
+            self.decode_scratch.hidden_buf = hidden;
             return 0;
         }
 
         let last = &hidden[(tokens.len() - 1) * h..];
         let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
-        let normed = [PreparedInput::new_for(
-            rmsnorm(last, &self.final_norm, self.cfg.rms_eps),
-            lm_w.needs_q4_prep(),
-        )];
+        rmsnorm_into(
+            last,
+            &self.final_norm,
+            self.cfg.rms_eps,
+            &mut self.decode_scratch.normed_buf,
+        );
+        let normed_ref = self
+            .decode_scratch
+            .prep
+            .prepare(&self.decode_scratch.normed_buf, lm_w.needs_q4_prep());
         if self.logits_scratch.len() != self.cfg.vocab {
             self.logits_scratch.resize(self.cfg.vocab, 0.0);
         }
-        lm_w.matmul(&normed, &mut self.logits_scratch);
+        lm_w.matmul_single(normed_ref, &mut self.logits_scratch);
+        self.decode_scratch.hidden_buf = hidden;
         if let Some(cap) = self.cfg.final_logit_softcapping
             && cap > 0.0
         {
@@ -451,10 +481,11 @@ impl CpuResidentEngine {
         if self.repetition_penalty > 1.0 {
             let win = self.repetition_window;
             let start = self.cached_tokens.len().saturating_sub(win);
-            apply_repetition_penalty(
+            apply_repetition_penalty_with_scratch(
                 &mut self.logits_scratch,
                 &self.cached_tokens[start..],
                 self.repetition_penalty,
+                &mut self.decode_scratch.seen_buf,
             );
         }
         sample_logits(&self.logits_scratch, &self.sampling, &mut self.rng_state)
@@ -518,7 +549,11 @@ impl CpuResidentEngine {
             next = self.forward_tokens(&prompt[pos..end], pos, is_last_chunk);
             pos = end;
             if !is_last_chunk && self.yield_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(self.yield_ms));
+                if self.yield_ms == 1 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(self.yield_ms));
+                }
             }
         }
 
@@ -692,7 +727,7 @@ mod tests {
         for r in 0..od {
             let row = w.row_f32(r);
             let expect: f32 = row.iter().zip(&x.x).map(|(a, b)| a * b).sum();
-            let got = w.dot_row(r, &x);
+            let got = w.dot_row(r, x.as_ref());
             assert!(
                 (got - expect).abs() < 5e-2,
                 "row {r}: got={got} expect={expect}"
@@ -703,7 +738,8 @@ mod tests {
     #[test]
     fn repetition_penalty_matches_cuda_semantics() {
         let mut logits = vec![2.0, -2.0, 1.0];
-        apply_repetition_penalty(&mut logits, &[0, 1, 0], 2.0);
+        let mut seen = Vec::new();
+        apply_repetition_penalty_with_scratch(&mut logits, &[0, 1, 0], 2.0, &mut seen);
         assert_eq!(logits, vec![1.0, -4.0, 1.0]);
     }
 

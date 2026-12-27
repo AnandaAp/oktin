@@ -222,6 +222,16 @@ pub fn detect_core_topology(logical_cores: usize) -> CoreTopology {
     }
 }
 
+/// Evaluates memory-only `TRIM` escalation (ignores thermal readings so thermal
+/// backoff paces prefill/yield without wiping active KV caches).
+pub fn evaluate_memory_trim_level(
+    mode: GovernorMode,
+    avail_ram_mb: u64,
+    psi_mem: PsiSample,
+) -> TrimLevel {
+    evaluate_trim_level(mode, avail_ram_mb, psi_mem, None)
+}
+
 /// Evaluates the deterministic `TRIM` escalation level from memory, PSI, and thermal inputs.
 pub fn evaluate_trim_level(
     mode: GovernorMode,
@@ -285,6 +295,7 @@ fn is_host_idle_and_cool(psi_mem: PsiSample, psi_cpu: PsiSample, thermal_c: Opti
 }
 
 /// Target POSIX `nice` value for the given governor mode and contention state.
+#[cfg(any(target_os = "linux", test))]
 fn target_nice(mode: GovernorMode, pressured: bool) -> i32 {
     match mode {
         GovernorMode::Shared => 5,
@@ -298,6 +309,10 @@ fn target_nice(mode: GovernorMode, pressured: bool) -> i32 {
 pub struct GovernorPlan {
     pub mode: GovernorMode,
     pub trim_level: TrimLevel,
+    /// Memory-only trim level driven strictly by `avail_ram_mb` and `psi_mem` (never thermal).
+    pub memory_trim_level: TrimLevel,
+    /// True when live CPU/memory PSI or thermal readings indicate desktop contention.
+    pub desktop_pressured: bool,
     pub prefill_chunk: usize,
     pub yield_ms: u64,
     pub recommended_kv_quant: &'static str,
@@ -333,12 +348,14 @@ pub fn compute_governor_plan_with_cpu(
     thermal_c: Option<f32>,
 ) -> GovernorPlan {
     let trim_level = evaluate_trim_level(mode, avail_ram_mb, psi_mem, thermal_c);
+    let memory_trim_level = evaluate_memory_trim_level(mode, avail_ram_mb, psi_mem);
+    let desktop_pressured = is_desktop_pressured(psi_mem, psi_cpu, thermal_c);
     let (prefill_chunk, yield_ms) = match mode {
         GovernorMode::Dedicated => {
             if thermal_c.is_some_and(|t| t >= DEDICATED_CRITICAL_THERMAL_C) {
                 // Keep chunk >= 32 so GPU stays on the SMEM INT8 DP4A path (4x less DRAM energy/token)
-                // while yielding 2ms between chunks for thermal relief.
-                (32, 2)
+                // while sleeping 4ms between chunks for real thermal relief.
+                (32, 4)
             } else {
                 // Full silicon throughput: unrestricted chunk (0) and zero voluntary yield.
                 (0, 0)
@@ -392,6 +409,8 @@ pub fn compute_governor_plan_with_cpu(
     GovernorPlan {
         mode,
         trim_level,
+        memory_trim_level,
+        desktop_pressured,
         prefill_chunk,
         yield_ms,
         recommended_kv_quant,
@@ -413,17 +432,29 @@ pub fn apply_os_qos(mode: GovernorMode) {
 
 /// Applies best-effort OS-native scheduling priority / QoS for an explicit contention state.
 pub fn apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) {
+    let _ = try_apply_os_qos_with_pressure(mode, pressured);
+}
+
+/// Applies OS-native scheduling priority / QoS and returns `true` when the OS accepted the change.
+pub fn try_apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) -> bool {
+    #[cfg(not(target_os = "linux"))]
     let soften = matches!(mode, GovernorMode::Shared) || (mode == GovernorMode::Auto && pressured);
 
     #[cfg(target_os = "linux")]
     {
         unsafe extern "C" {
             fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+            fn geteuid() -> u32;
         }
         const PRIO_PROCESS: i32 = 0;
         let prio = target_nice(mode, pressured);
+        // Unprivileged Linux processes cannot lower nice back from +5 to 0 (EACCES).
+        // Avoid one-way nice escalation in Auto mode unless running as root.
+        if mode == GovernorMode::Auto && prio > 0 && unsafe { geteuid() } != 0 {
+            return true;
+        }
         // SAFETY: Standard POSIX setpriority syscall on current process (who=0).
-        let _ = unsafe { setpriority(PRIO_PROCESS, 0, prio) };
+        unsafe { setpriority(PRIO_PROCESS, 0, prio) == 0 }
     }
 
     #[cfg(target_os = "macos")]
@@ -442,7 +473,7 @@ pub fn apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) {
             QOS_CLASS_DEFAULT
         };
         // SAFETY: Standard Apple libpthread QoS hint for the current thread.
-        let _ = unsafe { pthread_set_qos_class_self_np(cls, 0) };
+        unsafe { pthread_set_qos_class_self_np(cls, 0) == 0 }
     }
 
     #[cfg(target_os = "windows")]
@@ -476,17 +507,21 @@ pub fn apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) {
             },
         };
         // SAFETY: Valid repr(C) PROCESS_POWER_THROTTLING_STATE for current process handle.
-        let _ = unsafe {
+        unsafe {
             SetProcessInformation(
                 GetCurrentProcess(),
                 PROCESS_POWER_THROTTLING,
                 (&state as *const ProcessPowerThrottlingState).cast(),
                 core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
-            )
-        };
+            ) != 0
+        }
     }
 
-    let _ = soften;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = soften;
+        true
+    }
 }
 
 /// Convenience helper sampling live host metrics and computing the active plan.
@@ -547,6 +582,13 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
             evaluate_trim_level(GovernorMode::Dedicated, 200, calm, Some(60.0)),
             TrimLevel::L4RejectNew
         );
+        // Thermal >= 82 C escalates overall trim_level for pacing, but memory_trim_level stays L0
+        // so active KV caches are not wiped on thermal spikes when RAM is plentiful.
+        let hot_plan = compute_governor_plan(GovernorMode::Auto, 16384, 8192, calm, Some(85.0));
+        assert_eq!(hot_plan.trim_level, TrimLevel::L3DowngradeOrUnload);
+        assert_eq!(hot_plan.memory_trim_level, TrimLevel::L0Normal);
+        assert!(hot_plan.desktop_pressured);
+        assert!(hot_plan.prefill_chunk > 0);
     }
 
     #[test]

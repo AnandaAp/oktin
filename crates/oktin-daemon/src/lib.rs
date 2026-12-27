@@ -5,7 +5,7 @@ use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
     IpcError, IpcServer, IpcStream, Method, ModelDescriptor, Request, TokenUsage, format_cancelled,
-    format_delta, format_done, format_error, format_models_list, format_pong,
+    format_delta_into, format_done, format_error, format_models_list, format_pong,
     format_preflight_rejected,
 };
 use oktin_loader::{MappedModel, ModelFormatLoader, open_model_auto};
@@ -93,6 +93,9 @@ impl DaemonState {
             .filter(|a| *a != oktin_loader::arch::ModelArch::Unknown)
             .map(|a| a.descriptor())
             .unwrap_or_else(|| Self::detect_arch(&model_name));
+        let initial_mode = oktin_hw::governor::GovernorMode::Auto;
+        let initial_plan =
+            oktin_hw::governor::sample_live_plan(initial_mode, profile.memory.total_mb);
         Self {
             profile,
             model,
@@ -104,10 +107,10 @@ impl DaemonState {
             #[cfg(feature = "cuda")]
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
-            governor_mode: Mutex::new(oktin_hw::governor::GovernorMode::Auto),
-            live_prefill_chunk: AtomicUsize::new(32),
-            live_yield_ms: AtomicU64::new(0),
-            live_trim_level: AtomicU8::new(0),
+            governor_mode: Mutex::new(initial_mode),
+            live_prefill_chunk: AtomicUsize::new(initial_plan.prefill_chunk),
+            live_yield_ms: AtomicU64::new(initial_plan.yield_ms),
+            live_trim_level: AtomicU8::new(initial_plan.trim_level.as_u8()),
             active_requests: Mutex::new(HashMap::new()),
             batch_scheduler: BatchScheduler::new(1, 32),
             arch_desc,
@@ -173,6 +176,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         thread::spawn(move || {
             let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
+            let mut last_qos: Option<(oktin_hw::governor::GovernorMode, bool)> = None;
             loop {
                 thread::sleep(Duration::from_millis(500));
                 let mode = state
@@ -190,22 +194,45 @@ impl DaemonState {
                     .live_trim_level
                     .store(plan.trim_level.as_u8(), Ordering::Relaxed);
 
-                if plan.trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
+                // Re-apply OS QoS on mode or desktop-pressure transitions so EcoQoS never
+                // stays stuck after startup load clears or mode switches to Dedicated.
+                let qos_key = (mode, plan.desktop_pressured);
+                if last_qos != Some(qos_key)
+                    && oktin_hw::governor::try_apply_os_qos_with_pressure(
+                        mode,
+                        plan.desktop_pressured,
+                    )
+                {
+                    last_qos = Some(qos_key);
+                }
+
+                // Auto-trim host RAM scratch/KV strictly on host memory pressure (`memory_trim_level`),
+                // preserving GPU VRAM KV caches and captured CUDA graphs (VRAM trim is reserved
+                // for explicit `Method::Trim`).
+                if plan.memory_trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
                 {
                     last_auto_trim = Instant::now();
                     #[cfg(feature = "cuda")]
-                    if let Ok(mut cg) = state.cuda.engine.try_lock()
-                        && let Some(ref mut ce) = *cg
                     {
-                        let freed = ce.trim_memory();
+                        let mut freed = 0usize;
+                        if let Ok(mut cg) = state.cuda.engine.try_lock()
+                            && let Some(ref mut ce) = *cg
+                        {
+                            freed += ce.trim_host_ram();
+                        }
+                        if let Ok(mut dg) = state.cuda.draft_engine.try_lock()
+                            && let Some(ref mut de) = *dg
+                        {
+                            freed += de.trim_host_ram();
+                        }
                         if freed > 0 {
                             oktin_log!(
                                 LogLevel::Info,
                                 "oktin-daemon",
                                 "governor_auto_trim",
-                                "level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
-                                plan.trim_level.as_str(),
+                                "level={} auto-trimmed {:.1} MiB host scratch (psi_some={:.1}%, thermal={:?})",
+                                plan.memory_trim_level.as_str(),
                                 freed as f64 / (1024.0 * 1024.0),
                                 plan.psi_mem_some,
                                 plan.thermal_c
@@ -465,37 +492,194 @@ pub(crate) fn append_daemon_run_receipt(zdr: ZdrPolicy, receipt: RunReceipt) {
     let _ = oktin_protocol::append_run_receipt(&path, &receipt);
 }
 
-pub(crate) fn emit_delta_checked(
-    writer: &Arc<Mutex<IpcStream>>,
-    req_id: &str,
-    piece: &str,
-    json_constraint: &mut Option<oktin_core::grammar::JsonConstraint>,
-) -> bool {
-    if let Some(jc) = json_constraint {
-        if !jc.advance_str(piece) {
-            return false;
+/// Incremental UTF-8 decoder holding up to 3 trailing bytes across byte-level BPE tokens
+/// so multi-token emojis, CJK characters, and accented glyphs stream intact.
+#[derive(Default)]
+pub(crate) struct Utf8StreamDecoder {
+    carry: [u8; 4],
+    len: u8,
+}
+
+impl Utf8StreamDecoder {
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8], out: &mut String) {
+        out.clear();
+        if self.len == 0 && bytes.is_empty() {
+            return;
         }
-        if write_ndjson_line(writer, &format_delta(req_id, piece)).is_err() {
-            return false;
+        if self.len == 0
+            && let Ok(valid) = std::str::from_utf8(bytes)
+        {
+            out.push_str(valid);
+            return;
         }
-        return !jc.is_complete();
+        let carry_len = self.len as usize;
+        let total = carry_len + bytes.len();
+        let mut stack_buf = [0u8; 128];
+        let heap_buf: Vec<u8>;
+        let combined: &[u8] = if total <= stack_buf.len() {
+            stack_buf[..carry_len].copy_from_slice(&self.carry[..carry_len]);
+            stack_buf[carry_len..total].copy_from_slice(bytes);
+            &stack_buf[..total]
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.extend_from_slice(&self.carry[..carry_len]);
+            v.extend_from_slice(bytes);
+            heap_buf = v;
+            &heap_buf
+        };
+        self.len = 0;
+
+        let mut pos = 0usize;
+        while pos < combined.len() {
+            match std::str::from_utf8(&combined[pos..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8 by `std::str::from_utf8`.
+                        let prefix = unsafe {
+                            std::str::from_utf8_unchecked(&combined[pos..pos + valid_up_to])
+                        };
+                        out.push_str(prefix);
+                    }
+                    pos += valid_up_to;
+                    if let Some(err_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        pos += err_len;
+                    } else {
+                        let rem = &combined[pos..];
+                        let n = rem.len().min(3);
+                        self.carry[..n].copy_from_slice(&rem[..n]);
+                        self.len = n as u8;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    write_ndjson_line(writer, &format_delta(req_id, piece)).is_ok()
+
+    pub(crate) fn flush_lossy(&mut self, out: &mut String) {
+        out.clear();
+        if self.len > 0 {
+            out.push('\u{FFFD}');
+            self.len = 0;
+        }
+    }
+}
+
+/// Reusable per-stream token detokenizer, incremental UTF-8 decoder, JSON constraint checker,
+/// and NDJSON byte framer (zero steady-state heap allocations per token).
+pub(crate) struct StreamEmitter {
+    utf8_dec: Utf8StreamDecoder,
+    text_buf: String,
+    delta_buf: Vec<u8>,
+    json_constraint: Option<oktin_core::grammar::JsonConstraint>,
+}
+
+impl StreamEmitter {
+    pub(crate) fn new(json_constraint: Option<oktin_core::grammar::JsonConstraint>) -> Self {
+        Self {
+            utf8_dec: Utf8StreamDecoder::default(),
+            text_buf: String::with_capacity(64),
+            delta_buf: Vec::with_capacity(128),
+            json_constraint,
+        }
+    }
+
+    fn emit_str(&mut self, writer: &Arc<Mutex<IpcStream>>, req_id: &str, piece: &str) -> bool {
+        if piece.is_empty() {
+            return true;
+        }
+        if let Some(jc) = &mut self.json_constraint {
+            if !jc.advance_str(piece) {
+                return false;
+            }
+            format_delta_into(&mut self.delta_buf, req_id, piece);
+            self.delta_buf.push(b'\n');
+            if write_ndjson_bytes(writer, &self.delta_buf).is_err() {
+                return false;
+            }
+            return !jc.is_complete();
+        }
+        format_delta_into(&mut self.delta_buf, req_id, piece);
+        self.delta_buf.push(b'\n');
+        write_ndjson_bytes(writer, &self.delta_buf).is_ok()
+    }
+
+    pub(crate) fn emit_token(
+        &mut self,
+        writer: &Arc<Mutex<IpcStream>>,
+        req_id: &str,
+        tokenizer: Option<&BpeTokenizer>,
+        tok_id: u32,
+    ) -> bool {
+        if let Some(tok) = tokenizer {
+            let Some((raw_bytes, flags)) = tok.token_raw_bytes(tok_id) else {
+                return true;
+            };
+            if (flags & (oktin_tokenizer::TOKEN_FLAG_EOS | oktin_tokenizer::TOKEN_FLAG_SPECIAL))
+                != 0
+            {
+                // Flush any trailing incomplete UTF-8 sequence before skipping a special token
+                // so carry bytes cannot bleed across special-token boundaries.
+                if !self.flush(writer, req_id) {
+                    return false;
+                }
+                return true;
+            }
+            self.utf8_dec.push_bytes(raw_bytes, &mut self.text_buf);
+            let mut text = std::mem::take(&mut self.text_buf);
+            let ok = self.emit_str(writer, req_id, &text);
+            text.clear();
+            self.text_buf = text;
+            ok
+        } else {
+            let mut text = std::mem::take(&mut self.text_buf);
+            text.clear();
+            let _ = std::fmt::Write::write_fmt(&mut text, format_args!("<tok{tok_id}> "));
+            let ok = self.emit_str(writer, req_id, &text);
+            text.clear();
+            self.text_buf = text;
+            ok
+        }
+    }
+
+    pub(crate) fn flush(&mut self, writer: &Arc<Mutex<IpcStream>>, req_id: &str) -> bool {
+        self.utf8_dec.flush_lossy(&mut self.text_buf);
+        if self.text_buf.is_empty() {
+            return true;
+        }
+        let mut text = std::mem::take(&mut self.text_buf);
+        let ok = self.emit_str(writer, req_id, &text);
+        text.clear();
+        self.text_buf = text;
+        ok
+    }
 }
 
 mod dispatch;
 pub(crate) use dispatch::dispatch_request;
 
-pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
+pub(crate) fn write_ndjson_bytes(
+    writer: &Arc<Mutex<IpcStream>>,
+    buf: &[u8],
+) -> std::io::Result<()> {
     let mut guard = writer
         .lock()
         .map_err(|_| std::io::Error::other("writer mutex poisoned"))?;
+    guard.write_all(buf)?;
+    guard.flush()?;
+    Ok(())
+}
+
+pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(line.len() + 1);
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
-    guard.write_all(&buf)?;
-    guard.flush()?;
-    Ok(())
+    write_ndjson_bytes(writer, &buf)
 }
 
 pub type LoadedModelBundle = (
@@ -712,5 +896,36 @@ mod pid_tests {
         assert_eq!(parse_pid("-5"), None);
         assert_eq!(parse_pid(""), None);
         assert_eq!(parse_pid("not-a-pid"), None);
+    }
+
+    #[test]
+    fn test_utf8_stream_decoder_split_emoji_cjk_invalid_and_eof() {
+        let mut dec = Utf8StreamDecoder::default();
+        let mut out = String::new();
+
+        // Rocket emoji 🚀 = [0xF0, 0x9F, 0x9A, 0x80] split across two tokens
+        dec.push_bytes(&[0xF0, 0x9F], &mut out);
+        assert_eq!(out, "");
+        dec.push_bytes(&[0x9A, 0x80], &mut out);
+        assert_eq!(out, "🚀");
+
+        // CJK "中" = [0xE4, 0xB8, 0xAD] split 1 + 2 bytes with trailing ASCII
+        dec.push_bytes(&[0xE4], &mut out);
+        assert_eq!(out, "");
+        dec.push_bytes(&[0xB8, 0xAD, b'!'], &mut out);
+        assert_eq!(out, "中!");
+
+        // Invalid mid-chunk byte 0xFF surrounded by valid ASCII
+        dec.push_bytes(b"a\xFFb", &mut out);
+        assert_eq!(out, "a\u{FFFD}b");
+
+        // Incomplete trailing sequence flushed lossily at EOF
+        dec.push_bytes(&[b'x', 0xF0, 0x9F], &mut out);
+        assert_eq!(out, "x");
+        dec.flush_lossy(&mut out);
+        assert_eq!(out, "\u{FFFD}");
+        // Second flush is empty
+        dec.flush_lossy(&mut out);
+        assert_eq!(out, "");
     }
 }

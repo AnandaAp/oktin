@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -161,6 +162,17 @@ int oktin_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* 
 
 int oktin_cuda_graph_begin_capture(void* stream) {
     return (int)cudaStreamBeginCapture((cudaStream_t)stream, cudaStreamCaptureModeThreadLocal);
+}
+
+int oktin_cuda_graph_abort_capture(void* stream) {
+    if (!stream) return 0;
+    cudaGraph_t graph = 0;
+    cudaStreamEndCapture((cudaStream_t)stream, &graph);
+    if (graph) {
+        cudaGraphDestroy(graph);
+    }
+    cudaGetLastError();
+    return 0;
 }
 
 int oktin_cuda_graph_end_and_instantiate(void* stream, void** out_graph, void** out_exec) {
@@ -2519,6 +2531,40 @@ __global__ void kernel_residual_add_rmsnorm_q8(
     }
 }
 
+static constexpr int MAX_TRACKED_CUDA_DEVS = 64;
+static std::atomic<size_t> g_rmsnorm_q8_smem_configured[MAX_TRACKED_CUDA_DEVS];
+
+int oktin_prepare_residual_rmsnorm_q8_smem(int hidden) {
+    if (hidden <= 0 || (hidden & 63) != 0) return -1;
+    size_t smem_bytes = (size_t)(32 + hidden) * sizeof(float);
+    if (smem_bytes <= 48 * 1024) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    if (dev >= 0 && dev < MAX_TRACKED_CUDA_DEVS) {
+        size_t configured = g_rmsnorm_q8_smem_configured[dev].load(std::memory_order_acquire);
+        if (smem_bytes <= configured) return 0;
+    }
+    cudaError_t attr_rc = cudaFuncSetAttribute(
+        kernel_residual_add_rmsnorm_q8,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (int)smem_bytes
+    );
+    if (attr_rc != cudaSuccess) {
+        cudaGetLastError();
+        return (int)attr_rc;
+    }
+    if (dev >= 0 && dev < MAX_TRACKED_CUDA_DEVS) {
+        size_t prev = g_rmsnorm_q8_smem_configured[dev].load(std::memory_order_relaxed);
+        while (prev < smem_bytes
+               && !g_rmsnorm_q8_smem_configured[dev].compare_exchange_weak(
+                   prev, smem_bytes, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    return 0;
+}
+
 int oktin_residual_add_rmsnorm_q8(
     float* d_hidden,
     const float* d_proj,
@@ -2533,11 +2579,14 @@ int oktin_residual_add_rmsnorm_q8(
     size_t smem_bytes = (size_t)(32 + hidden) * sizeof(float);
     if (smem_bytes > 48 * 1024) {
         int dev = 0;
-        int max_optin = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        if (max_optin > 0 && smem_bytes > (size_t)max_optin) {
-            // Pascal (sm_61) caps shared memory at 48 KiB: fall back to unfused path cleanly.
+        bool already_ok = false;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < MAX_TRACKED_CUDA_DEVS) {
+            already_ok = smem_bytes <= g_rmsnorm_q8_smem_configured[dev].load(std::memory_order_acquire);
+        } else {
+            cudaGetLastError();
+        }
+        if (!already_ok && oktin_prepare_residual_rmsnorm_q8_smem(hidden) != 0) {
+            // Device cannot opt in to required dynamic SMEM: fall back to unfused path outside capture.
             float* d_tmp = nullptr;
             cudaError_t mr = cudaMalloc(&d_tmp, (size_t)hidden * sizeof(float));
             if (mr != cudaSuccess) return (int)mr;
@@ -2548,12 +2597,6 @@ int oktin_residual_add_rmsnorm_q8(
             cudaFree(d_tmp);
             return rc;
         }
-        cudaError_t attr_rc = cudaFuncSetAttribute(
-            kernel_residual_add_rmsnorm_q8,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            (int)smem_bytes
-        );
-        if (attr_rc != cudaSuccess) return (int)attr_rc;
     }
     kernel_residual_add_rmsnorm_q8<<<1, 256, smem_bytes, decode_stream()>>>(
         d_hidden, d_proj, (const __nv_bfloat16*)d_weight_bf16,

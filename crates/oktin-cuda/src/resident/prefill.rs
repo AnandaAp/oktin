@@ -104,7 +104,11 @@ impl ResidentCudaEngine {
                 return Ok(None);
             }
             if offset > 0 && yield_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(yield_ms));
+                if yield_ms == 1 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(yield_ms));
+                }
             }
             let m = (total - offset).min(chunk_size);
             let cur_pos = start_pos + offset;

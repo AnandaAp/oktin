@@ -6,6 +6,7 @@ use crate::CudaError;
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
     pub fn clear_kv(&mut self) {
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();
         if let Some(overflow) = &mut self.cpu_overflow {
             overflow.clear_kv();
@@ -51,10 +52,42 @@ impl ResidentCudaEngine {
         Ok(())
     }
 
-    /// Reclaims ALL temporary working-set VRAM (prefill scratch, speculative verify logits,
+    /// Reclaims host-side scratch RAM (and hybrid CPU overflow KV if present) without evicting
+    /// GPU VRAM KV caches or captured CUDA Graphs.
+    pub fn trim_host_ram(&mut self) -> usize {
+        let mut reclaimed = 0usize;
+        let before_logits = self.host_logits_scratch.capacity();
+        self.host_logits_scratch.clear();
+        self.host_logits_scratch.shrink_to_fit();
+        reclaimed += before_logits.saturating_sub(self.host_logits_scratch.capacity())
+            * std::mem::size_of::<f32>();
+
+        let before_hidden = self.host_hidden_scratch.capacity();
+        self.host_hidden_scratch.clear();
+        self.host_hidden_scratch.shrink_to_fit();
+        reclaimed += before_hidden.saturating_sub(self.host_hidden_scratch.capacity())
+            * std::mem::size_of::<f32>();
+
+        let before_recent = self.recent_unique_scratch.capacity();
+        self.recent_unique_scratch.clear();
+        self.recent_unique_scratch.shrink_to_fit();
+        reclaimed += before_recent.saturating_sub(self.recent_unique_scratch.capacity())
+            * std::mem::size_of::<u32>();
+
+        if let Some(overflow) = &mut self.cpu_overflow {
+            overflow.clear_kv();
+            // Keep GPU prefix cache cursor in sync with the cleared CPU overflow KV cache
+            // so the next hybrid request re-prefills from pos 0 instead of panicking OOB.
+            oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+            self.cached_tokens.clear();
+        }
+        reclaimed
+    }
+
+    /// Reclaims temporary working-set VRAM (prefill scratch, speculative verify logits,
     /// captured CUDA graphs, and GPU KV caches) without unloading model weights or exiting.
     /// Next request transparently re-allocates KV buffers and re-captures graphs.
-    pub fn trim_memory(&mut self) -> usize {
+    pub fn trim_vram(&mut self) -> usize {
         let mut reclaimed = 0usize;
         if let Some(sc) = self.prefill_scratch.take() {
             reclaimed += sc.b_tokens.bytes()
@@ -98,6 +131,11 @@ impl ResidentCudaEngine {
         self.v_scales.clear();
         self.clear_kv();
         reclaimed
+    }
+
+    /// Reclaims both host-side scratch RAM and temporary working-set VRAM.
+    pub fn trim_memory(&mut self) -> usize {
+        self.trim_host_ram() + self.trim_vram()
     }
 
     pub fn total_vram_bytes(&self) -> usize {

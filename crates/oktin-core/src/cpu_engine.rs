@@ -23,8 +23,25 @@ mod cpu_pool;
 pub(crate) use cpu_pool::*;
 pub use cpu_pool::{SamplingConfig, cpu_threads, f32_to_bf16_bits, sample_logits};
 
-pub struct PreparedInput {
-    pub x: Vec<f32>,
+/// Zero-allocation borrowed view over prepared matmul inputs.
+#[derive(Clone, Copy)]
+pub struct PreparedInputRef<'a> {
+    pub x: &'a [f32],
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    even: &'a [f32],
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    odd: &'a [f32],
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    q8_eo: &'a [i8],
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    q8_scales: &'a [f32],
+    #[cfg(target_arch = "x86_64")]
+    q8_bias: &'a [f32],
+}
+
+/// Reusable backing buffers for zero-allocation single-token input preparation.
+#[derive(Default)]
+pub(crate) struct PreparedScratch {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     even: Vec<f32>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -33,45 +50,79 @@ pub struct PreparedInput {
     q8_eo: Vec<i8>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     q8_scales: Vec<f32>,
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     q8_bias: Vec<f32>,
 }
 
-impl PreparedInput {
-    /// Lightweight wrapper for BF16/Ladder weights: skips even/odd split & Q8 quantization.
-    #[inline]
-    pub fn new_plain(x: Vec<f32>) -> Self {
-        Self {
-            x,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            even: Vec::new(),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            odd: Vec::new(),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            q8_eo: Vec::new(),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            q8_scales: Vec::new(),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            q8_bias: Vec::new(),
+impl PreparedScratch {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        let bias_bytes = self.q8_bias.capacity() * 4;
+        #[cfg(not(target_arch = "x86_64"))]
+        let bias_bytes = 0;
+        (self.even.capacity() + self.odd.capacity() + self.q8_scales.capacity()) * 4
+            + bias_bytes
+            + self.q8_eo.capacity()
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn zeroize_and_clear(&mut self) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            zeroize_vec_f32(&mut self.even);
+            zeroize_vec_f32(&mut self.odd);
+            self.q8_eo.resize(self.q8_eo.capacity(), 0);
+            for slot in &mut self.q8_eo {
+                // SAFETY: `slot` is a valid mutable reference to an initialized `i8`.
+                unsafe { std::ptr::write_volatile(slot, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            self.q8_eo.clear();
+            zeroize_vec_f32(&mut self.q8_scales);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            zeroize_vec_f32(&mut self.q8_bias);
         }
     }
 
     #[inline]
-    pub fn new_for(x: Vec<f32>, need_q4_prep: bool) -> Self {
-        if need_q4_prep {
-            Self::new(x)
-        } else {
-            Self::new_plain(x)
+    pub(crate) fn as_ref<'a>(&'a self, x: &'a [f32]) -> PreparedInputRef<'a> {
+        PreparedInputRef {
+            x,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            even: &self.even,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            odd: &self.odd,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            q8_eo: &self.q8_eo,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            q8_scales: &self.q8_scales,
+            #[cfg(target_arch = "x86_64")]
+            q8_bias: &self.q8_bias,
         }
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub fn new(x: Vec<f32>) -> Self {
-        Self { x }
-    }
+    pub(crate) fn fill(&mut self, _x: &[f32], _need_q4_prep: bool) {}
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub fn new(x: Vec<f32>) -> Self {
+    pub(crate) fn fill(&mut self, x: &[f32], need_q4_prep: bool) {
+        if !need_q4_prep {
+            self.even.clear();
+            self.odd.clear();
+            self.q8_eo.clear();
+            self.q8_scales.clear();
+            #[cfg(target_arch = "x86_64")]
+            self.q8_bias.clear();
+            return;
+        }
+
         #[cfg(target_arch = "x86_64")]
         let use_q8 = has_avx512_vnni();
         #[cfg(target_arch = "aarch64")]
@@ -82,24 +133,24 @@ impl PreparedInput {
         #[cfg(target_arch = "aarch64")]
         let use_eo = !use_q8 && has_aarch64_neon();
 
-        let (even, odd) = if use_eo {
+        self.even.clear();
+        self.odd.clear();
+        if use_eo {
             let half = x.len() / 2;
-            let mut even = Vec::with_capacity(half);
-            let mut odd = Vec::with_capacity(half);
+            self.even.reserve(half);
+            self.odd.reserve(half);
             for pair in x.as_chunks::<2>().0 {
-                even.push(pair[0]);
-                odd.push(pair[1]);
+                self.even.push(pair[0]);
+                self.odd.push(pair[1]);
             }
-            (even, odd)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        }
 
-        let (q8_eo, q8_scales, q8_bias) = if use_q8 {
+        if use_q8 {
             let n_groups = x.len() / Q4_GROUP_SIZE;
-            let mut q8_eo = vec![0i8; n_groups * Q4_GROUP_SIZE];
-            let mut q8_scales = vec![0.0f32; n_groups];
-            let mut q8_bias = vec![0.0f32; n_groups];
+            self.q8_eo.resize(n_groups * Q4_GROUP_SIZE, 0);
+            self.q8_scales.resize(n_groups, 0.0);
+            #[cfg(target_arch = "x86_64")]
+            self.q8_bias.resize(n_groups, 0.0);
             for g in 0..n_groups {
                 let base = g * Q4_GROUP_SIZE;
                 let mut max_abs = 0.0f32;
@@ -111,8 +162,9 @@ impl PreparedInput {
                 }
                 let scale = max_abs * (1.0 / 127.0);
                 let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+                #[cfg(target_arch = "x86_64")]
                 let mut sum_q = 0i32;
-                let dst = &mut q8_eo[base..base + Q4_GROUP_SIZE];
+                let dst = &mut self.q8_eo[base..base + Q4_GROUP_SIZE];
                 for k in 0..32 {
                     let qe = (x[base + 2 * k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
                     let qo = (x[base + 2 * k + 1] * inv_scale)
@@ -120,23 +172,68 @@ impl PreparedInput {
                         .clamp(-127.0, 127.0) as i8;
                     dst[k] = qe;
                     dst[32 + k] = qo;
-                    sum_q += (qe as i32) + (qo as i32);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        sum_q += (qe as i32) + (qo as i32);
+                    }
                 }
-                q8_scales[g] = scale;
-                q8_bias[g] = -8.0 * (sum_q as f32) * scale;
+                self.q8_scales[g] = scale;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.q8_bias[g] = -8.0 * (sum_q as f32) * scale;
+                }
             }
-            (q8_eo, q8_scales, q8_bias)
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
+            self.q8_eo.clear();
+            self.q8_scales.clear();
+            #[cfg(target_arch = "x86_64")]
+            self.q8_bias.clear();
+        }
+    }
+
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        x: &'a [f32],
+        need_q4_prep: bool,
+    ) -> PreparedInputRef<'a> {
+        self.fill(x, need_q4_prep);
+        self.as_ref(x)
+    }
+}
+
+pub struct PreparedInput {
+    pub x: Vec<f32>,
+    prep: PreparedScratch,
+}
+
+impl PreparedInput {
+    /// Lightweight wrapper for BF16/Ladder weights: skips even/odd split & Q8 quantization.
+    #[inline]
+    pub fn new_plain(x: Vec<f32>) -> Self {
         Self {
             x,
-            even,
-            odd,
-            q8_eo,
-            q8_scales,
-            q8_bias,
+            prep: PreparedScratch::default(),
         }
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> PreparedInputRef<'_> {
+        self.prep.as_ref(&self.x)
+    }
+
+    #[inline]
+    pub fn new_for(x: Vec<f32>, need_q4_prep: bool) -> Self {
+        if need_q4_prep {
+            Self::new(x)
+        } else {
+            Self::new_plain(x)
+        }
+    }
+
+    pub fn new(x: Vec<f32>) -> Self {
+        let mut prep = PreparedScratch::default();
+        prep.fill(&x, true);
+        Self { x, prep }
     }
 }
 
@@ -301,7 +398,12 @@ unsafe fn dot_q4_g64_vnni(
 /// Processes 4 output rows simultaneously in AVX-512 VNNI so `x64` is loaded once per 4 rows.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dot_q4_g64_vnni_4rows(m: &Q4Matrix, r0: usize, x: &PreparedInput, out4: &mut [f32; 4]) {
+unsafe fn dot_q4_g64_vnni_4rows(
+    m: &Q4Matrix,
+    r0: usize,
+    x: PreparedInputRef<'_>,
+    out4: &mut [f32; 4],
+) {
     // SAFETY: Caller guarantees AVX-512 VNNI support, `r0 + 3 < m.out_dim`, and `x` prepared for `m.in_dim`.
     unsafe {
         use std::arch::x86_64::*;
@@ -541,7 +643,7 @@ impl HostWeight {
     }
 
     #[inline]
-    fn dot_row(&self, r: usize, x: &PreparedInput) -> f32 {
+    fn dot_row(&self, r: usize, x: PreparedInputRef<'_>) -> f32 {
         match self {
             Self::Q4(m) => {
                 let ppr = m.in_dim / 2;
@@ -557,16 +659,16 @@ impl HostWeight {
                     {
                         // SAFETY: AVX-512 VNNI availability and slice lengths verified.
                         return unsafe {
-                            dot_q4_g64_vnni(packed, scales, &x.q8_eo, &x.q8_scales, &x.q8_bias)
+                            dot_q4_g64_vnni(packed, scales, x.q8_eo, x.q8_scales, x.q8_bias)
                         };
                     }
                     if has_avx512f() && x.even.len() >= ppr && x.odd.len() >= ppr {
                         // SAFETY: AVX-512F availability and slice lengths verified.
-                        return unsafe { dot_q4_g64_avx512(packed, scales, &x.even, &x.odd) };
+                        return unsafe { dot_q4_g64_avx512(packed, scales, x.even, x.odd) };
                     }
                     if has_avx2_fma() && x.even.len() >= ppr && x.odd.len() >= ppr {
                         // SAFETY: AVX2+FMA availability and slice lengths verified.
-                        return unsafe { dot_q4_g64_avx2(packed, scales, &x.even, &x.odd) };
+                        return unsafe { dot_q4_g64_avx2(packed, scales, x.even, x.odd) };
                     }
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -577,25 +679,25 @@ impl HostWeight {
                     {
                         // SAFETY: ARM64 dotprod availability and slice lengths verified.
                         return unsafe {
-                            dot_q4_g64_aarch64_dotprod(packed, scales, &x.q8_eo, &x.q8_scales)
+                            dot_q4_g64_aarch64_dotprod(packed, scales, x.q8_eo, x.q8_scales)
                         };
                     }
                     if has_aarch64_neon() && x.even.len() >= ppr && x.odd.len() >= ppr {
                         // SAFETY: ARM64 NEON availability and slice lengths verified.
-                        return unsafe { dot_q4_g64_aarch64_neon(packed, scales, &x.even, &x.odd) };
+                        return unsafe { dot_q4_g64_aarch64_neon(packed, scales, x.even, x.odd) };
                     }
                 }
-                dot_q4_g64_row(packed, scales, &x.x)
+                dot_q4_g64_row(packed, scales, x.x)
             }
-            Self::Ladder(m) => m.dot_row(r, &x.x),
+            Self::Ladder(m) => m.dot_row(r, x.x),
             Self::Bf16 { data, in_dim, .. } => {
-                crate::dot_bf16_row(&data[r * in_dim * 2..(r + 1) * in_dim * 2], &x.x)
+                crate::dot_bf16_row(&data[r * in_dim * 2..(r + 1) * in_dim * 2], x.x)
             }
         }
     }
 
     #[inline]
-    fn dot_chunk_1(&self, r0: usize, x: &PreparedInput, chunk: &mut [f32]) {
+    fn dot_chunk_1(&self, r0: usize, x: PreparedInputRef<'_>, chunk: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if let Self::Q4(m) = self
             && has_avx512_vnni()
@@ -624,7 +726,7 @@ impl HostWeight {
             let n = chunk.len();
             while i + 4 <= n {
                 let mut tmp = [0.0f32; 4];
-                crate::dot_bf16_4rows(data, r0 + i, *in_dim, &x.x, &mut tmp);
+                crate::dot_bf16_4rows(data, r0 + i, *in_dim, x.x, &mut tmp);
                 chunk[i..i + 4].copy_from_slice(&tmp);
                 i += 4;
             }
@@ -639,35 +741,62 @@ impl HostWeight {
         }
     }
 
-    /// Dequantizes one row (used for embedding lookups).
-    pub fn row_f32(&self, r: usize) -> Vec<f32> {
+    /// Dequantizes one row into a caller-provided buffer (zero allocation on steady-state decode).
+    pub fn row_f32_into(&self, r: usize, out: &mut Vec<f32>) {
+        out.clear();
         match self {
             Self::Q4(m) => {
                 let ppr = m.in_dim / 2;
                 let gpr = m.in_dim / Q4_GROUP_SIZE;
                 let packed = &m.packed[r * ppr..(r + 1) * ppr];
                 let scales = &m.scales[r * gpr..(r + 1) * gpr];
-                let mut out = Vec::with_capacity(m.in_dim);
+                out.reserve(m.in_dim);
                 for (g, &s) in scales.iter().enumerate() {
                     for &b in &packed[g * 32..(g + 1) * 32] {
                         out.push(((b & 0x0F) as i32 - 8) as f32 * s);
                         out.push((((b >> 4) & 0x0F) as i32 - 8) as f32 * s);
                     }
                 }
-                out
             }
             Self::Ladder(m) => {
-                let mut out = vec![0.0f32; m.in_dim];
-                m.dequant_row(r, &mut out);
-                out
+                out.resize(m.in_dim, 0.0);
+                m.dequant_row(r, out);
             }
-            Self::Bf16 { data, in_dim, .. } => data[r * in_dim * 2..(r + 1) * in_dim * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
-                .collect(),
+            Self::Bf16 { data, in_dim, .. } => {
+                out.reserve(*in_dim);
+                for c in data[r * in_dim * 2..(r + 1) * in_dim * 2]
+                    .as_chunks::<2>()
+                    .0
+                {
+                    out.push(f32::from_bits(
+                        (u16::from_le_bytes([c[0], c[1]]) as u32) << 16,
+                    ));
+                }
+            }
         }
+    }
+
+    /// Dequantizes one row (used for embedding lookups).
+    pub fn row_f32(&self, r: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.row_f32_into(r, &mut out);
+        out
+    }
+
+    /// Zero-allocation single-token matvec: `out[r] = W[r] · x`.
+    pub fn matmul_single(&self, x: PreparedInputRef<'_>, out: &mut [f32]) {
+        let od = self.out_dim();
+        assert_eq!(out.len(), od);
+        let threads = cpu_threads().max(1);
+        let rows_per_task = (od / (threads * 4)).max(MIN_ROWS_PER_TASK);
+        run_in_cpu_pool(|| {
+            out.par_chunks_mut(rows_per_task)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let r0 = ci * rows_per_task;
+                    self.dot_chunk_1(r0, x, chunk);
+                });
+        });
     }
 
     /// Computes `out[t * out_dim + r] = W[r] · xs[t]` for every token `t`.
@@ -682,15 +811,7 @@ impl HostWeight {
         let rows_per_task = (od / (threads * 4)).max(MIN_ROWS_PER_TASK);
 
         if t == 1 {
-            let x = &xs[0];
-            run_in_cpu_pool(|| {
-                out.par_chunks_mut(rows_per_task)
-                    .enumerate()
-                    .for_each(|(ci, chunk)| {
-                        let r0 = ci * rows_per_task;
-                        self.dot_chunk_1(r0, x, chunk);
-                    });
-            });
+            self.matmul_single(xs[0].as_ref(), out);
             return;
         }
 
@@ -711,7 +832,7 @@ impl HostWeight {
                             for (j, x) in xs.iter().enumerate() {
                                 let mut tmp4 = [0.0f32; 4];
                                 // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
-                                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp4) };
+                                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x.as_ref(), &mut tmp4) };
                                 for (k, &v) in tmp4.iter().enumerate() {
                                     chunk[(i + k) * t + j] = v;
                                 }
@@ -722,7 +843,7 @@ impl HostWeight {
                     while i < rows_in_chunk {
                         let row_out = &mut chunk[i * t..(i + 1) * t];
                         for (dst, x) in row_out.iter_mut().zip(xs.iter()) {
-                            *dst = self.dot_row(r0 + i, x);
+                            *dst = self.dot_row(r0 + i, x.as_ref());
                         }
                         i += 1;
                     }
@@ -963,9 +1084,19 @@ impl Rope {
 }
 
 pub(crate) fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    rmsnorm_into(x, w, eps, &mut out);
+    out
+}
+
+pub(crate) fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, dst: &mut Vec<f32>) {
     let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (x.len().max(1) as f64);
     let inv = (1.0 / (mean_sq + eps as f64).sqrt()) as f32;
-    x.iter().zip(w).map(|(&a, &b)| a * inv * b).collect()
+    dst.clear();
+    dst.reserve(x.len());
+    for (&a, &b) in x.iter().zip(w) {
+        dst.push(a * inv * b);
+    }
 }
 
 pub(crate) fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
@@ -1491,10 +1622,6 @@ impl CpuLayer {
 
         let need_qkv_prep =
             self.q_w.needs_q4_prep() || self.k_w.needs_q4_prep() || self.v_w.needs_q4_prep();
-        let normed: Vec<PreparedInput> = hidden
-            .chunks_exact(h)
-            .map(|x| PreparedInput::new_for(rmsnorm(x, &self.in_norm, cfg.rms_eps), need_qkv_prep))
-            .collect();
         let mut q = std::mem::take(&mut scratch.q);
         q.resize(t * qd, 0.0);
         let mut k = std::mem::take(&mut scratch.k);
@@ -1502,7 +1629,8 @@ impl CpuLayer {
         let mut v = std::mem::take(&mut scratch.v);
         v.resize(t * kvd, 0.0);
         if t == 1 {
-            let x = &normed[0];
+            rmsnorm_into(hidden, &self.in_norm, cfg.rms_eps, &mut scratch.normed_buf);
+            let x = scratch.prep.prepare(&scratch.normed_buf, need_qkv_prep);
             let threads = cpu_threads().max(1);
             let rpt_q = (qd / (threads * 4)).max(MIN_ROWS_PER_TASK);
             let rpt_kv = (kvd / (threads * 4)).max(MIN_ROWS_PER_TASK);
@@ -1534,6 +1662,12 @@ impl CpuLayer {
                 );
             });
         } else {
+            let normed: Vec<PreparedInput> = hidden
+                .chunks_exact(h)
+                .map(|x| {
+                    PreparedInput::new_for(rmsnorm(x, &self.in_norm, cfg.rms_eps), need_qkv_prep)
+                })
+                .collect();
             self.q_w.matmul(&normed, &mut q);
             self.k_w.matmul(&normed, &mut k);
             self.v_w.matmul(&normed, &mut v);
@@ -1647,13 +1781,18 @@ impl CpuLayer {
         });
 
         let need_o_prep = self.o_w.needs_q4_prep();
-        let attn_in: Vec<PreparedInput> = attn
-            .chunks_exact(qd)
-            .map(|a| PreparedInput::new_for(a.to_vec(), need_o_prep))
-            .collect();
         let mut proj = std::mem::take(&mut scratch.proj);
         proj.resize(t * h, 0.0);
-        self.o_w.matmul(&attn_in, &mut proj);
+        if t == 1 {
+            let attn_ref = scratch.prep.prepare(&attn, need_o_prep);
+            self.o_w.matmul_single(attn_ref, &mut proj);
+        } else {
+            let attn_in: Vec<PreparedInput> = attn
+                .chunks_exact(qd)
+                .map(|a| PreparedInput::new_for(a.to_vec(), need_o_prep))
+                .collect();
+            self.o_w.matmul(&attn_in, &mut proj);
+        }
         // Gemma 2/3 sandwich norm: normalize attention output with post_attention_layernorm
         // before adding to residual, then use pre_feedforward_layernorm before MLP.
         if self.pre_ffn_norm.is_some() {
@@ -1684,14 +1823,11 @@ impl CpuLayer {
 
         let need_ffn_prep = self.gate_w.needs_q4_prep() || self.up_w.needs_q4_prep();
         let need_down_prep = self.down_w.needs_q4_prep();
-        let post: Vec<PreparedInput> = hidden
-            .chunks_exact(h)
-            .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
-            .collect();
         let id = cfg.inter_dim;
         let use_gelu = cfg.use_gelu_tanh;
-        let act: Vec<PreparedInput> = if t == 1 {
-            let x = &post[0];
+        if t == 1 {
+            rmsnorm_into(hidden, mlp_norm, cfg.rms_eps, &mut scratch.normed_buf);
+            let x = scratch.prep.prepare(&scratch.normed_buf, need_ffn_prep);
             let threads = cpu_threads().max(1);
             let rpt = (id / (threads * 4)).max(MIN_ROWS_PER_TASK);
             let mut fused = std::mem::take(&mut scratch.fused);
@@ -1719,13 +1855,20 @@ impl CpuLayer {
                         }
                     });
             });
-            vec![PreparedInput::new_for(fused, need_down_prep)]
+            let act_ref = scratch.prep.prepare(&fused, need_down_prep);
+            self.down_w.matmul_single(act_ref, &mut proj);
+            scratch.fused = fused;
         } else {
+            let post: Vec<PreparedInput> = hidden
+                .chunks_exact(h)
+                .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
+                .collect();
             let mut gate = vec![0.0f32; t * id];
             let mut up = vec![0.0f32; t * id];
             self.gate_w.matmul(&post, &mut gate);
             self.up_w.matmul(&post, &mut up);
-            gate.chunks_exact(id)
+            let act: Vec<PreparedInput> = gate
+                .chunks_exact(id)
                 .zip(up.chunks_exact(id))
                 .map(|(g, u)| {
                     PreparedInput::new_for(
@@ -1743,13 +1886,8 @@ impl CpuLayer {
                         need_down_prep,
                     )
                 })
-                .collect()
-        };
-        self.down_w.matmul(&act, &mut proj);
-        if t == 1
-            && let Some(first) = act.into_iter().next()
-        {
-            scratch.fused = first.x;
+                .collect();
+            self.down_w.matmul(&act, &mut proj);
         }
         if let Some(ref pfn) = self.post_ffn_norm {
             for row in proj.chunks_exact_mut(h) {
@@ -1795,8 +1933,9 @@ impl oktin_backend::HybridCpuOverflow for CpuOverflowRunner {
 
     fn clear_kv(&mut self) {
         for l in &mut self.layers {
-            l.clear();
+            l.clear_and_shrink();
         }
+        self.scratch.zeroize_and_clear();
     }
 
     fn truncate_kv(&mut self, new_len: usize, kv_dim: usize) {
@@ -1815,17 +1954,61 @@ pub struct CpuDecodeScratch {
     attn: Vec<f32>,
     proj: Vec<f32>,
     fused: Vec<f32>,
+    pub(crate) hidden_buf: Vec<f32>,
+    pub(crate) normed_buf: Vec<f32>,
+    pub(crate) prep: PreparedScratch,
+    pub(crate) seen_buf: Vec<u32>,
+}
+
+fn zeroize_vec_f32(buf: &mut Vec<f32>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0.0);
+        oktin_protocol::zeroize_f32(buf);
+    }
+    buf.clear();
+}
+
+fn zeroize_vec_u32(buf: &mut Vec<u32>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0);
+        oktin_protocol::zeroize_u32(buf);
+    }
+    buf.clear();
 }
 
 impl CpuDecodeScratch {
+    pub fn zeroize_and_clear(&mut self) {
+        for buf in [
+            &mut self.q,
+            &mut self.k,
+            &mut self.v,
+            &mut self.attn,
+            &mut self.proj,
+            &mut self.fused,
+            &mut self.hidden_buf,
+            &mut self.normed_buf,
+        ] {
+            zeroize_vec_f32(buf);
+        }
+        self.hidden_buf.shrink_to_fit();
+        zeroize_vec_u32(&mut self.seen_buf);
+        self.prep.zeroize_and_clear();
+    }
+
     pub fn memory_bytes(&self) -> usize {
         (self.q.capacity()
             + self.k.capacity()
             + self.v.capacity()
             + self.attn.capacity()
             + self.proj.capacity()
-            + self.fused.capacity())
+            + self.fused.capacity()
+            + self.hidden_buf.capacity()
+            + self.normed_buf.capacity()
+            + self.seen_buf.capacity())
             * 4
+            + self.prep.memory_bytes()
     }
 }
 
@@ -2004,14 +2187,18 @@ mod v014_arch_tests {
     }
 }
 
-/// Applies the same CTRL-style repetition penalty as the CUDA kernel.
-pub(crate) fn apply_repetition_penalty(logits: &mut [f32], recent: &[u32], penalty: f32) {
-    let mut seen: Vec<u32> = Vec::with_capacity(recent.len());
-    for &tok in recent {
-        if seen.contains(&tok) {
-            continue;
-        }
-        seen.push(tok);
+/// Applies the same CTRL-style repetition penalty as the CUDA kernel using a reusable buffer.
+pub(crate) fn apply_repetition_penalty_with_scratch(
+    logits: &mut [f32],
+    recent: &[u32],
+    penalty: f32,
+    seen_buf: &mut Vec<u32>,
+) {
+    seen_buf.clear();
+    seen_buf.extend_from_slice(recent);
+    seen_buf.sort_unstable();
+    seen_buf.dedup();
+    for &tok in seen_buf.iter() {
         if let Some(v) = logits.get_mut(tok as usize) {
             *v = if *v > 0.0 { *v / penalty } else { *v * penalty };
         }

@@ -311,13 +311,24 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let token_ids: &[u32] = &_token_ids_guard;
 
             if let Some(loader) = &state.model {
+                // On macOS, pthread QoS is per-thread; apply active governor QoS on this
+                // request-serving thread as well as on startup.
+                #[cfg(target_os = "macos")]
+                {
+                    let mode = state
+                        .governor_mode
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
+                    oktin_hw::governor::apply_os_qos(mode);
+                }
                 // Consume json_mode once per InferStream across both CPU and CUDA paths
                 // so a CPU-only build never leaves the flag stuck on.
-                #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
-                let mut json_constraint = state
+                let json_constraint = state
                     .json_mode
                     .swap(false, Ordering::SeqCst)
                     .then(oktin_core::grammar::JsonConstraint::object);
+                let mut emitter = StreamEmitter::new(json_constraint);
                 let role_end = state.arch_desc.chat_role_end;
                 let eos_id = state
                     .tokenizer
@@ -341,12 +352,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             ce.clear_kv();
                         }
                         if avail_ram_mb < 512 {
-                            let freed = ce.trim_memory();
+                            let freed = ce.trim_host_ram();
                             oktin_log!(
                                 LogLevel::Warn,
                                 "oktin-daemon",
                                 "pressure_auto_trim",
-                                "low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
+                                "low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB host scratch (preserved CUDA graphs & VRAM KV)",
                                 freed as f64 / (1024.0 * 1024.0)
                             );
                         }
@@ -387,16 +398,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                         ttft_ms = started.elapsed().as_millis() as u64;
                                         first = false;
                                     }
-                                    let piece = if let Some(tok) = &state.tokenizer {
-                                        tok.decode(&[tok_id])
-                                    } else {
-                                        format!("<tok{tok_id}> ")
-                                    };
-                                    emit_delta_checked(
+                                    emitter.emit_token(
                                         writer,
                                         &req.id,
-                                        &piece,
-                                        &mut json_constraint,
+                                        state.tokenizer.as_ref(),
+                                        tok_id,
                                     )
                                 },
                             )
@@ -431,16 +437,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                             ttft_ms = started.elapsed().as_millis() as u64;
                                             first = false;
                                         }
-                                        let piece = if let Some(tok) = &state.tokenizer {
-                                            tok.decode(&[tok_id])
-                                        } else {
-                                            format!("<tok{tok_id}> ")
-                                        };
-                                        emit_delta_checked(
+                                        emitter.emit_token(
                                             writer,
                                             &req.id,
-                                            &piece,
-                                            &mut json_constraint,
+                                            state.tokenizer.as_ref(),
+                                            tok_id,
                                         )
                                     },
                                 )
@@ -455,6 +456,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         }
                         match gpu_res {
                             Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                let _ = emitter.flush(writer, &req.id);
                                 let total_s = started.elapsed().as_secs_f32();
                                 let total_ms = (total_s * 1000.0) as f64;
                                 let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
@@ -542,29 +544,18 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                     cancelled = true;
                                     break;
                                 }
-                                let next_id = logits
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, v)| v.is_finite())
-                                    .max_by(|a, b| a.1.total_cmp(b.1))
-                                    .map(|(i, _)| i as u32)
-                                    .unwrap_or(0);
-                                output_tokens += 1;
-                                let piece = if let Some(tok) = &state.tokenizer {
-                                    tok.decode(&[next_id])
-                                } else {
-                                    format!("<tok{next_id}> ")
-                                };
-                                if !emit_delta_checked(
-                                    writer,
-                                    &req.id,
-                                    &piece,
-                                    &mut json_constraint,
-                                ) {
-                                    cancelled = true;
+                                let next_id = oktin_backend::math::argmax_f32(&logits);
+                                if eos_id == Some(next_id) {
                                     break;
                                 }
-                                if eos_id == Some(next_id) {
+                                output_tokens += 1;
+                                if !emitter.emit_token(
+                                    writer,
+                                    &req.id,
+                                    state.tokenizer.as_ref(),
+                                    next_id,
+                                ) {
+                                    cancelled = true;
                                     break;
                                 }
                                 match be.decode_step(next_id, pos) {
@@ -587,6 +578,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 let _ =
                                     write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                             } else {
+                                let _ = emitter.flush(writer, &req.id);
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_done(
@@ -636,17 +628,16 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 ttft_ms = started.elapsed().as_millis() as u64;
                                 first = false;
                             }
-                            let piece = if let Some(tok) = &state.tokenizer {
-                                tok.decode(&[tok_id])
-                            } else {
-                                format!("<tok{tok_id}> ")
-                            };
-                            emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
+                            emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
                         });
                     state.unregister_request(&req.id);
                     if cancelled {
+                        if !state.zdr.allow_prefix_cache {
+                            ce.clear_kv();
+                        }
                         let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                     } else {
+                        let _ = emitter.flush(writer, &req.id);
                         let total_s = started.elapsed().as_secs_f32();
                         let total_ms = (total_s * 1000.0) as f64;
                         let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
@@ -742,12 +733,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             ttft_ms = started.elapsed().as_millis() as u64;
                             first = false;
                         }
-                        let piece = if let Some(tok) = &state.tokenizer {
-                            tok.decode(&[tok_id])
-                        } else {
-                            format!("<tok{tok_id}> ")
-                        };
-                        emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
+                        emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
                     },
                 );
 
@@ -760,6 +746,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
                 match stream_res {
                     Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                        let _ = emitter.flush(writer, &req.id);
                         let _ = write_ndjson_line(
                             writer,
                             &format_done(

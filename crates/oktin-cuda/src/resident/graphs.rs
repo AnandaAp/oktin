@@ -8,7 +8,90 @@ use crate::CudaError;
 use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
+struct CaptureAbortGuard {
+    stream: *mut c_void,
+    active: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl CaptureAbortGuard {
+    fn new(stream: *mut c_void) -> Self {
+        Self {
+            stream,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CaptureAbortGuard {
+    fn drop(&mut self) {
+        if self.active && !self.stream.is_null() {
+            unsafe {
+                let _ = oktin_cuda_graph_abort_capture(self.stream);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
+    /// Captures fused `residual_add + rmsnorm + q8_quant` when dynamic SMEM was pre-configured
+    /// outside capture, or falls back cleanly to unfused `residual_add_rmsnorm` + `quantize_q8_g64`.
+    unsafe fn capture_residual_rmsnorm_q8(
+        &self,
+        proj_ptr: *const f32,
+        norm_w: *const c_void,
+        can_fused: bool,
+    ) -> Result<(), CudaError> {
+        let chk = |rc: i32| {
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(CudaError::KernelError(rc))
+            }
+        };
+        if can_fused {
+            chk(unsafe {
+                oktin_residual_add_rmsnorm_q8(
+                    self.d_hidden.as_f32_ptr(),
+                    proj_ptr,
+                    norm_w,
+                    self.d_x_pairs.as_ptr(),
+                    self.d_x_scales.as_f32_ptr(),
+                    self.d_x_bias.as_f32_ptr(),
+                    self.cfg.hidden as i32,
+                    self.cfg.rms_eps,
+                )
+            })
+        } else {
+            chk(unsafe {
+                oktin_residual_add_rmsnorm(
+                    self.d_hidden.as_f32_ptr(),
+                    proj_ptr,
+                    norm_w,
+                    self.d_normed.as_f32_ptr(),
+                    1,
+                    self.cfg.hidden as i32,
+                    self.cfg.rms_eps,
+                )
+            })?;
+            chk(unsafe {
+                oktin_quantize_q8_g64(
+                    self.d_normed.as_f32_ptr(),
+                    self.d_x_pairs.as_ptr(),
+                    self.d_x_scales.as_f32_ptr(),
+                    self.d_x_bias.as_f32_ptr(),
+                    self.cfg.hidden as i32,
+                )
+            })
+        }
+    }
+
     /// Pre-captures CUDA Graphs at model load time so the very first user request incurs zero
     /// graph-instantiation latency.
     pub fn warmup_graphs(&mut self) -> Result<(), CudaError> {
@@ -46,6 +129,10 @@ impl ResidentCudaEngine {
         let can_dp4a_hidden = cfg.hidden.is_multiple_of(64);
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
+        // Pre-configure dynamic SMEM opt-in ONCE before cudaStreamBeginCapture so neither
+        // cudaFuncSetAttribute nor cudaMalloc is ever invoked inside an active stream capture.
+        let can_fused_norm_q8 = can_dp4a_hidden
+            && unsafe { oktin_prepare_residual_rmsnorm_q8_smem(cfg.hidden as i32) == 0 };
 
         unsafe {
             if self.decode_stream.is_null() {
@@ -53,6 +140,7 @@ impl ResidentCudaEngine {
             }
             oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
+            let mut capture_guard = CaptureAbortGuard::new(self.decode_stream);
 
             match self.embed_w {
                 DeviceWeight::Bf16(ref b) => chk(oktin_embed_lookup_bf16_g(
@@ -87,16 +175,11 @@ impl ResidentCudaEngine {
                         layer.k_w.q4_ptrs(),
                         layer.v_w.q4_ptrs(),
                     ) {
-                        chk(oktin_residual_add_rmsnorm_q8(
-                            self.d_hidden.as_f32_ptr(),
+                        self.capture_residual_rmsnorm_q8(
                             prev_proj,
                             layer.in_norm.as_ptr(),
-                            self.d_x_pairs.as_ptr(),
-                            self.d_x_scales.as_f32_ptr(),
-                            self.d_x_bias.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.rms_eps,
-                        ))?;
+                            can_fused_norm_q8,
+                        )?;
                         let qb = layer
                             .q_b
                             .as_ref()
@@ -498,16 +581,11 @@ impl ResidentCudaEngine {
                     if let (Some((gw, gs)), Some((uw, us))) =
                         (layer.gate_w.q4_ptrs(), layer.up_w.q4_ptrs())
                     {
-                        chk(oktin_residual_add_rmsnorm_q8(
-                            self.d_hidden.as_f32_ptr(),
+                        self.capture_residual_rmsnorm_q8(
                             self.d_proj.as_f32_ptr(),
                             layer.post_norm.as_ptr(),
-                            self.d_x_pairs.as_ptr(),
-                            self.d_x_scales.as_f32_ptr(),
-                            self.d_x_bias.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.rms_eps,
-                        ))?;
+                            can_fused_norm_q8,
+                        )?;
                         chk(oktin_q4_gemv_swiglu_dp4a(
                             gw,
                             gs,
@@ -626,16 +704,11 @@ impl ResidentCudaEngine {
                 let lm_weight = self.lm_head_w.as_ref().unwrap_or(&self.embed_w);
                 if can_dp4a_hidden {
                     if let Some((lw, ls)) = lm_weight.q4_ptrs() {
-                        chk(oktin_residual_add_rmsnorm_q8(
-                            self.d_hidden.as_f32_ptr(),
+                        self.capture_residual_rmsnorm_q8(
                             last_proj,
                             self.final_norm_w.as_ptr(),
-                            self.d_x_pairs.as_ptr(),
-                            self.d_x_scales.as_f32_ptr(),
-                            self.d_x_bias.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.rms_eps,
-                        ))?;
+                            can_fused_norm_q8,
+                        )?;
                         chk(oktin_q4_gemv_dp4a(
                             lw,
                             ls,
@@ -697,6 +770,7 @@ impl ResidentCudaEngine {
                     self.d_argmax_idxs.as_ptr() as *mut u32,
                     self.d_tok_out.as_ptr() as *mut u32,
                 ))?;
+                capture_guard.disarm();
                 chk(oktin_cuda_graph_end_and_instantiate(
                     self.decode_stream,
                     &mut self.cuda_graph,
@@ -710,6 +784,7 @@ impl ResidentCudaEngine {
                         cfg.hidden as i32,
                     ))?;
                 }
+                capture_guard.disarm();
                 chk(oktin_cuda_graph_end_and_instantiate(
                     self.decode_stream,
                     &mut self.cuda_graph_kv,
@@ -738,6 +813,7 @@ impl ResidentCudaEngine {
             }
             oktin_cuda_set_active_stream(self.decode_stream);
             chk(oktin_cuda_graph_begin_capture(self.decode_stream))?;
+            let mut capture_guard = CaptureAbortGuard::new(self.decode_stream);
             chk(oktin_residual_add_rmsnorm(
                 self.d_hidden.as_f32_ptr(),
                 std::ptr::null(),
@@ -800,6 +876,7 @@ impl ResidentCudaEngine {
                 self.d_argmax_idxs.as_ptr() as *mut u32,
                 self.d_tok_out.as_ptr() as *mut u32,
             ))?;
+            capture_guard.disarm();
             chk(oktin_cuda_graph_end_and_instantiate(
                 self.decode_stream,
                 &mut self.cuda_graph_head,

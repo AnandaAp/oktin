@@ -25,6 +25,7 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     pub(super) fn oktin_cuda_graph_begin_capture(stream: *mut c_void) -> i32;
+    pub(super) fn oktin_cuda_graph_abort_capture(stream: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_graph_end_and_instantiate(
         stream: *mut c_void,
         out_graph: *mut *mut c_void,
@@ -149,6 +150,7 @@ unsafe extern "C" {
     ) -> i32;
     pub(super) fn oktin_cuda_host_alloc(host_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_host_free(host_ptr: *mut c_void) -> i32;
+    pub(super) fn oktin_prepare_residual_rmsnorm_q8_smem(hidden: i32) -> i32;
     pub(super) fn oktin_quantize_q8_g64(
         d_x: *const f32,
         d_out_pairs: *mut c_void,

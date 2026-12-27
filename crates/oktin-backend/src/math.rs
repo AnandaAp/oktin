@@ -149,8 +149,66 @@ pub fn next_rand_f32(state: &mut u64) -> f32 {
     ((v >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
-/// Greedy argmax over `logits`, ignoring non-finite values.
-pub fn argmax_f32(logits: &[f32]) -> u32 {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn argmax_f32_avx2(logits: &[f32]) -> (usize, f32) {
+    use std::arch::x86_64::*;
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut best_v = neg_inf;
+    let mut best_i = _mm256_setzero_si256();
+    let mut cur_i = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let step_i = _mm256_set1_epi32(8);
+
+    let simd_len = (logits.len() & !7).min(i32::MAX as usize & !7);
+    let ptr = logits.as_ptr();
+    let mut i = 0usize;
+    while i < simd_len {
+        let v = unsafe { _mm256_loadu_ps(ptr.add(i)) };
+        let abs_v = _mm256_andnot_ps(sign_mask, v);
+        // `_CMP_LT_OQ` is true iff `v` is finite (false for NaN and ±Inf).
+        let is_fin = _mm256_cmp_ps(abs_v, pos_inf, _CMP_LT_OQ);
+        let clean = _mm256_blendv_ps(neg_inf, v, is_fin);
+        let gt = _mm256_cmp_ps(clean, best_v, _CMP_GT_OQ);
+        best_v = _mm256_blendv_ps(best_v, clean, gt);
+        best_i = _mm256_blendv_epi8(best_i, cur_i, _mm256_castps_si256(gt));
+        cur_i = _mm256_add_epi32(cur_i, step_i);
+        i += 8;
+    }
+
+    let mut vals = [0.0f32; 8];
+    let mut idxs = [0i32; 8];
+    unsafe {
+        _mm256_storeu_ps(vals.as_mut_ptr(), best_v);
+        _mm256_storeu_si256(idxs.as_mut_ptr() as *mut __m256i, best_i);
+    }
+
+    let mut out_i = 0usize;
+    let mut out_v = f32::NEG_INFINITY;
+    for lane in 0..8 {
+        let v = vals[lane];
+        let idx = idxs[lane] as usize;
+        if v.is_finite() && (v > out_v || (v == out_v && idx < out_i)) {
+            out_v = v;
+            out_i = idx;
+        }
+    }
+    for (idx, &v) in logits.iter().enumerate().skip(simd_len) {
+        if v.is_finite() && v > out_v {
+            out_v = v;
+            out_i = idx;
+        }
+    }
+    (out_i, out_v)
+}
+
+fn argmax_with_max_f32(logits: &[f32]) -> (usize, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if logits.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above.
+        return unsafe { argmax_f32_avx2(logits) };
+    }
     let mut best_i = 0usize;
     let mut best_v = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -159,7 +217,12 @@ pub fn argmax_f32(logits: &[f32]) -> u32 {
             best_i = i;
         }
     }
-    best_i as u32
+    (best_i, best_v)
+}
+
+/// Greedy argmax over `logits`, ignoring non-finite values and breaking ties by lowest index.
+pub fn argmax_f32(logits: &[f32]) -> u32 {
+    argmax_with_max_f32(logits).0 as u32
 }
 
 /// Samples a token ID from `logits` using greedy argmax (`temperature <= 0.0`)
@@ -171,9 +234,35 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
     if cfg.temperature <= 0.0 {
         return argmax_f32(logits);
     }
-    let inv_t = 1.0 / cfg.temperature.max(1e-5);
+    let temp = cfg.temperature.max(1e-5);
+    let inv_t = 1.0 / temp;
     let disable_topk = cfg.top_k == 0 || cfg.top_k >= logits.len();
+    let cmp_desc =
+        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let mut top: Vec<(usize, f32)> = if disable_topk {
+        // Single pass for max finite logit (AVX2 on x86_64), then keep logits within -20.0
+        // scaled log-prob (worst-case omitted mass on 151,936 vocab: 151,936 * exp(-20) < 0.00032).
+        let (_, max_l) = argmax_with_max_f32(logits);
+        if !max_l.is_finite() {
+            return 0;
+        }
+        let min_keep = max_l - 20.0 * temp;
+        let mut kept: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &val)| (val.is_finite() && val >= min_keep).then_some((i, val)))
+            .collect();
+        if kept.is_empty() {
+            return 0;
+        }
+        if kept.len() == 1 {
+            let _ = next_rand_f32(rng_state);
+            return kept[0].0 as u32;
+        }
+        kept.sort_unstable_by(cmp_desc);
+        kept
+    } else if cfg.top_k > 256 {
+        let k = cfg.top_k.min(logits.len());
         let mut all: Vec<(usize, f32)> = logits
             .iter()
             .enumerate()
@@ -182,7 +271,11 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
         if all.is_empty() {
             return 0;
         }
-        all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        if all.len() > k {
+            all.select_nth_unstable_by(k - 1, cmp_desc);
+            all.truncate(k);
+        }
+        all.sort_unstable_by(cmp_desc);
         all
     } else {
         let k = cfg.top_k.min(logits.len());
@@ -195,7 +288,7 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
             if buf.len() < k {
                 buf.push((i, val));
                 if buf.len() == k {
-                    buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    buf.sort_unstable_by(cmp_desc);
                     min_in_top = buf[k - 1].1;
                 }
             } else if val > min_in_top {
@@ -212,7 +305,7 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
             return 0;
         }
         if buf.len() < k {
-            buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            buf.sort_unstable_by(cmp_desc);
         }
         buf
     };
@@ -464,6 +557,76 @@ mod tests {
         let out = gqa_attention(&q, &k, &v, 1, 1, 4, 1);
         for (a, b) in out.iter().zip(v.iter()) {
             assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_argmax_f32_finite_and_lowest_index_tie_breaking() {
+        // Length >= 32 exercises AVX2 path on x86_64 with cross-lane ties + non-finite values.
+        let mut logits = vec![-1.0f32; 45];
+        logits[3] = f32::NAN;
+        logits[11] = f32::INFINITY;
+        logits[19] = f32::NEG_INFINITY;
+        logits[13] = 4.25;
+        logits[29] = 4.25; // tie in a different lane (lane 5 vs lane 5, and add lane 1 below)
+        logits[33] = 4.25; // lane 1 > index 13
+        assert_eq!(argmax_f32(&logits), 13);
+
+        logits[1] = 4.25; // lane 1 < index 13 -> must pick lowest index 1
+        assert_eq!(argmax_f32(&logits), 1);
+
+        // Tail element beats SIMD region
+        logits[44] = 9.5;
+        assert_eq!(argmax_f32(&logits), 44);
+
+        // All non-finite -> returns 0 deterministically
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].repeat(16);
+        assert_eq!(argmax_f32(&bad), 0);
+    }
+
+    #[test]
+    fn test_sample_logits_topk_zero_small_and_large() {
+        let mut logits = vec![-50.0f32; 600];
+        logits[10] = 5.0;
+        logits[200] = 4.9;
+        logits[500] = 4.8;
+        logits[599] = f32::NAN;
+
+        // top_k == 0 (unbounded, -20.0 cutoff)
+        let cfg0 = SamplingConfig {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            ..Default::default()
+        };
+        let mut rng = 12345u64;
+        for _ in 0..32 {
+            let tok = sample_logits(&logits, &cfg0, &mut rng);
+            assert!(matches!(tok, 10 | 200 | 500), "unexpected tok {tok}");
+        }
+
+        // 1 <= top_k <= 256 (bounded small buffer)
+        let cfg40 = SamplingConfig {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 40,
+            ..Default::default()
+        };
+        for _ in 0..32 {
+            let tok = sample_logits(&logits, &cfg40, &mut rng);
+            assert!(matches!(tok, 10 | 200 | 500), "unexpected tok {tok}");
+        }
+
+        // top_k > 256 (linear select_nth_unstable_by path)
+        let cfg300 = SamplingConfig {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 300,
+            ..Default::default()
+        };
+        for _ in 0..32 {
+            let tok = sample_logits(&logits, &cfg300, &mut rng);
+            assert!(matches!(tok, 10 | 200 | 500), "unexpected tok {tok}");
         }
     }
 }

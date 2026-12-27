@@ -2,27 +2,36 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+pub const TOKEN_FLAG_SPECIAL: u8 = 1 << 0;
+pub const TOKEN_FLAG_EOS: u8 = 1 << 1;
+
+const EMPTY_SPAN: (u32, u16, u8) = (u32::MAX, 0, 0);
+
 #[derive(Debug, Clone)]
 pub struct BpeTokenizer {
     vocab_to_id: HashMap<String, u32>,
-    id_to_vocab: HashMap<u32, String>,
     merges: HashMap<String, u32>,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     pad_token_id: Option<u32>,
     uses_gpt2_space: bool,
+    piece_bytes: Vec<u8>,
+    piece_spans: Vec<(u32, u16, u8)>,
+    piece_spans_sparse: Vec<(u32, (u32, u16, u8))>,
 }
 
 impl BpeTokenizer {
     pub fn empty() -> Self {
         Self {
             vocab_to_id: HashMap::new(),
-            id_to_vocab: HashMap::new(),
             merges: HashMap::new(),
             bos_token_id: None,
             eos_token_id: None,
             pad_token_id: None,
             uses_gpt2_space: false,
+            piece_bytes: Vec::new(),
+            piece_spans: Vec::new(),
+            piece_spans_sparse: Vec::new(),
         }
     }
 
@@ -44,19 +53,14 @@ impl BpeTokenizer {
             .and_then(|v| v.as_object())
             .ok_or_else(|| "missing 'model' in tokenizer.json".to_string())?;
 
-        let vocab_cap = model_obj
-            .get("vocab")
-            .and_then(|v| v.as_object())
-            .map_or(0, |v| v.len());
+        let vocab_obj_opt = model_obj.get("vocab").and_then(|v| v.as_object());
+        let vocab_cap = vocab_obj_opt.map_or(0, |v| v.len());
         let mut vocab_to_id = HashMap::with_capacity(vocab_cap);
-        let mut id_to_vocab = HashMap::with_capacity(vocab_cap);
 
-        if let Some(vocab_obj) = model_obj.get("vocab").and_then(|v| v.as_object()) {
+        if let Some(vocab_obj) = vocab_obj_opt {
             for (token, id_val) in vocab_obj {
                 if let Some(id) = id_val.as_u64() {
-                    let id_u32 = id as u32;
-                    vocab_to_id.insert(token.clone(), id_u32);
-                    id_to_vocab.insert(id_u32, token.clone());
+                    vocab_to_id.insert(token.clone(), id as u32);
                 }
             }
         }
@@ -93,14 +97,14 @@ impl BpeTokenizer {
         let mut eos_token_id = None;
         let mut pad_token_id = None;
 
-        if let Some(added) = root_obj.get("added_tokens").and_then(|v| v.as_array()) {
+        let added_arr_opt = root_obj.get("added_tokens").and_then(|v| v.as_array());
+        if let Some(added) = added_arr_opt {
             for tok in added {
                 if let Some(obj) = tok.as_object() {
                     let id = obj.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
                     let content = obj.get("content").and_then(|v| v.as_str());
                     if let (Some(id), Some(content)) = (id, content) {
                         vocab_to_id.insert(content.to_string(), id);
-                        id_to_vocab.insert(id, content.to_string());
                         match content {
                             "<|im_start|>" | "<s>" | "<|begin_of_text|>" => bos_token_id = Some(id),
                             "<|im_end|>" | "<|endoftext|>" | "</s>" | "<|end_of_text|>"
@@ -115,14 +119,117 @@ impl BpeTokenizer {
 
         let uses_gpt2_space = vocab_to_id.keys().any(|k| k.starts_with('Ġ'));
 
+        // Precompute a flat raw byte arena + O(1) dense lookup table (with sorted-Vec fallback
+        // for out-of-range added_tokens IDs). Pieces are stored as raw pre-decoded bytes so
+        // multi-token UTF-8 sequences (emojis, CJK, accented characters) never corrupt into U+FFFD.
+        let dense_len = vocab_to_id.len();
+        let mut piece_bytes = Vec::with_capacity(dense_len.saturating_mul(6));
+        let mut piece_spans = vec![EMPTY_SPAN; dense_len];
+        let mut piece_spans_sparse: Vec<(u32, (u32, u16, u8))> = Vec::new();
+        let mut scratch = Vec::with_capacity(32);
+
+        let mut insert_piece = |id: u32, piece: &str, extra_flags: u8| -> Result<(), String> {
+            let mut flags = extra_flags;
+            if piece.starts_with("<|") && piece.ends_with("|>") {
+                flags |= TOKEN_FLAG_SPECIAL;
+            }
+            if Some(id) == eos_token_id {
+                flags |= TOKEN_FLAG_EOS;
+            }
+            scratch.clear();
+            for ch in piece.chars() {
+                if uses_gpt2_space && let Some(b) = gpt2_char_to_byte(ch) {
+                    scratch.push(b);
+                    continue;
+                }
+                let mut buf = [0u8; 4];
+                scratch.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            let off = piece_bytes.len();
+            if off >= u32::MAX as usize {
+                return Err(format!(
+                    "tokenizer piece byte arena overflow at token id {id} ({off} bytes)"
+                ));
+            }
+            if scratch.len() > u16::MAX as usize {
+                return Err(format!(
+                    "tokenizer piece for id {id} exceeds u16::MAX bytes ({})",
+                    scratch.len()
+                ));
+            }
+            piece_bytes.extend_from_slice(&scratch);
+            let span = (off as u32, scratch.len() as u16, flags);
+            if (id as usize) < piece_spans.len() {
+                piece_spans[id as usize] = span;
+            } else {
+                piece_spans_sparse.push((id, span));
+            }
+            Ok(())
+        };
+
+        if let Some(vocab_obj) = vocab_obj_opt {
+            for (piece, id_val) in vocab_obj {
+                if let Some(id) = id_val.as_u64() {
+                    insert_piece(id as u32, piece, 0)?;
+                }
+            }
+        }
+        if let Some(added) = added_arr_opt {
+            for tok in added {
+                if let Some(obj) = tok.as_object() {
+                    let id = obj.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let content = obj.get("content").and_then(|v| v.as_str());
+                    if let (Some(id), Some(content)) = (id, content) {
+                        let mut extra = 0u8;
+                        if obj
+                            .get("special")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            extra |= TOKEN_FLAG_SPECIAL;
+                        }
+                        if matches!(
+                            content,
+                            "<|im_end|>"
+                                | "<|endoftext|>"
+                                | "</s>"
+                                | "<|end_of_text|>"
+                                | "<eos>"
+                                | "<end_of_turn>"
+                                | "<|eot_id|>"
+                        ) {
+                            extra |= TOKEN_FLAG_EOS;
+                        }
+                        insert_piece(id, content, extra)?;
+                    }
+                }
+            }
+        }
+        // Keep last-inserted entry on duplicate sparse IDs (matching added_tokens override order).
+        piece_spans_sparse.sort_by_key(|&(id, _)| id);
+        let mut dedup_sparse: Vec<(u32, (u32, u16, u8))> =
+            Vec::with_capacity(piece_spans_sparse.len());
+        for entry in piece_spans_sparse {
+            if let Some(last) = dedup_sparse.last_mut()
+                && last.0 == entry.0
+            {
+                *last = entry;
+            } else {
+                dedup_sparse.push(entry);
+            }
+        }
+        let piece_spans_sparse = dedup_sparse;
+
         Ok(Self {
             vocab_to_id,
-            id_to_vocab,
             merges,
             bos_token_id,
             eos_token_id,
             pad_token_id,
             uses_gpt2_space,
+            piece_bytes,
+            piece_spans,
+            piece_spans_sparse,
         })
     }
 
@@ -224,28 +331,45 @@ impl BpeTokenizer {
         tokens
     }
 
+    /// O(1) lookup returning pre-decoded raw piece bytes and flags (`TOKEN_FLAG_SPECIAL | TOKEN_FLAG_EOS`).
+    #[inline]
+    pub fn token_raw_bytes(&self, tok: u32) -> Option<(&[u8], u8)> {
+        let lookup_sparse = || {
+            self.piece_spans_sparse
+                .binary_search_by_key(&tok, |&(id, _)| id)
+                .ok()
+                .map(|idx| self.piece_spans_sparse[idx].1)
+        };
+        let span = if (tok as usize) < self.piece_spans.len() {
+            let s = self.piece_spans[tok as usize];
+            if s.0 != u32::MAX {
+                Some(s)
+            } else {
+                lookup_sparse()
+            }
+        } else {
+            lookup_sparse()
+        }?;
+        let start = span.0 as usize;
+        let end = start + span.1 as usize;
+        Some((&self.piece_bytes[start..end], span.2))
+    }
+
     pub fn decode(&self, tokens: &[u32]) -> String {
         let uses_gpt2_space = self.uses_gpt2_space;
-        let mut raw_bytes = Vec::new();
+        let mut raw_bytes = Vec::with_capacity(tokens.len().saturating_mul(6));
         for (i, &tok) in tokens.iter().enumerate() {
             if Some(tok) == self.eos_token_id {
                 break;
             }
-            if let Some(piece) = self.id_to_vocab.get(&tok) {
-                if piece.starts_with("<|") && piece.ends_with("|>") {
+            if let Some((bytes, flags)) = self.token_raw_bytes(tok) {
+                if (flags & (TOKEN_FLAG_SPECIAL | TOKEN_FLAG_EOS)) != 0 {
                     continue;
                 }
                 if !uses_gpt2_space && i > 0 {
                     raw_bytes.push(b' ');
                 }
-                for ch in piece.chars() {
-                    if uses_gpt2_space && let Some(b) = gpt2_char_to_byte(ch) {
-                        raw_bytes.push(b);
-                        continue;
-                    }
-                    let mut buf = [0u8; 4];
-                    raw_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
+                raw_bytes.extend_from_slice(bytes);
             }
         }
         String::from_utf8_lossy(&raw_bytes).into_owned()
@@ -431,5 +555,45 @@ mod tests {
         let enc = tok.encode("abc a");
         assert_eq!(enc, vec![5, 6]);
         assert_eq!(tok.decode(&enc), "abc a");
+    }
+
+    #[test]
+    fn test_token_raw_bytes_split_utf8_and_sparse_added() {
+        // Rocket emoji U+1F680 = UTF-8 bytes [0xF0, 0x9F, 0x9A, 0x80]
+        // Split across two GPT-2 byte-level tokens to verify raw bytes stay intact.
+        let p0: String = [0xF0u8, 0x9F].into_iter().map(byte_to_gpt2_char).collect();
+        let p1: String = [0x9Au8, 0x80].into_iter().map(byte_to_gpt2_char).collect();
+        let json_data = format!(
+            r#"{{
+            "model": {{
+                "vocab": {{
+                    "Ġ": 0,
+                    "{p0}": 1,
+                    "{p1}": 2
+                }},
+                "merges": []
+            }},
+            "added_tokens": [
+                {{"id": 99999, "content": "<|im_end|>"}},
+                {{"id": 100000, "content": "ok"}}
+            ]
+        }}"#
+        );
+        let tok = BpeTokenizer::from_json_str(&json_data).expect("parse");
+        let (b0, f0) = tok.token_raw_bytes(1).expect("tok 1");
+        let (b1, f1) = tok.token_raw_bytes(2).expect("tok 2");
+        assert_eq!(b0, &[0xF0, 0x9F]);
+        assert_eq!(b1, &[0x9A, 0x80]);
+        assert_eq!(f0, 0);
+        assert_eq!(f1, 0);
+        assert_eq!(tok.decode(&[1, 2]), "🚀");
+
+        let (_eos_b, eos_f) = tok.token_raw_bytes(99999).expect("sparse eos");
+        assert_ne!(eos_f & TOKEN_FLAG_SPECIAL, 0);
+        assert_ne!(eos_f & TOKEN_FLAG_EOS, 0);
+        let (ok_b, ok_f) = tok.token_raw_bytes(100000).expect("sparse regular");
+        assert_eq!(ok_b, b"ok");
+        assert_eq!(ok_f, 0);
+        assert_eq!(tok.decode(&[1, 2, 100000, 99999, 100000]), "🚀ok");
     }
 }
