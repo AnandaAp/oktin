@@ -1,5 +1,6 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use oktin_hw::power::{compute_efficiency, sample_power};
 use oktin_ipc::{
@@ -25,7 +26,14 @@ fn run_once(
     req_id: &str,
     model: &str,
     prompt: &str,
+    run_idx: usize,
+    total_runs: usize,
+    show_progress: bool,
 ) -> Result<BenchRun, String> {
+    if show_progress {
+        eprint!("\r[run {run_idx}/{total_runs}] prefill / waiting for first token...        ");
+        let _ = std::io::stderr().flush();
+    }
     let t_start = Instant::now();
     client
         .send_request(&Request {
@@ -39,18 +47,49 @@ fn run_once(
         .map_err(|e| format!("send_request failed: {e}"))?;
 
     let mut first_token_at: Option<Instant> = None;
+    let mut last_progress_at = t_start;
     let mut tokens: usize = 0;
     loop {
         match client.read_line() {
             Ok(Some(line)) => match extract_json_string(&line, "event").as_deref() {
                 Some("delta") => {
+                    let now = Instant::now();
                     if first_token_at.is_none() {
-                        first_token_at = Some(Instant::now());
+                        first_token_at = Some(now);
+                        if show_progress {
+                            let ttft_ms = now.duration_since(t_start).as_secs_f64() * 1000.0;
+                            eprint!(
+                                "\r[run {run_idx}/{total_runs}] TTFT {ttft_ms:.0} ms | decoding...        "
+                            );
+                            let _ = std::io::stderr().flush();
+                            last_progress_at = now;
+                        }
                     }
                     tokens += 1;
+                    if show_progress
+                        && now.duration_since(last_progress_at) >= Duration::from_millis(250)
+                    {
+                        let decode_s = first_token_at
+                            .map(|t| now.duration_since(t).as_secs_f64())
+                            .unwrap_or(0.0);
+                        let live_tps = if tokens > 1 && decode_s > 0.0 {
+                            (tokens - 1) as f64 / decode_s
+                        } else {
+                            0.0
+                        };
+                        let elapsed_s = now.duration_since(t_start).as_secs_f64();
+                        eprint!(
+                            "\r[run {run_idx}/{total_runs}] {tokens} tok | {live_tps:.1} tok/s | {elapsed_s:.1}s        "
+                        );
+                        let _ = std::io::stderr().flush();
+                        last_progress_at = now;
+                    }
                 }
                 Some("done") => break,
                 Some("error") => {
+                    if show_progress {
+                        eprintln!();
+                    }
                     let msg = extract_json_string(&line, "message")
                         .unwrap_or_else(|| "unknown daemon error".to_string());
                     return Err(msg);
@@ -58,7 +97,12 @@ fn run_once(
                 _ => {}
             },
             Ok(None) => break,
-            Err(e) => return Err(format!("read_line failed: {e}")),
+            Err(e) => {
+                if show_progress {
+                    eprintln!();
+                }
+                return Err(format!("read_line failed: {e}"));
+            }
         }
     }
 
@@ -75,6 +119,13 @@ fn run_once(
     } else {
         0.0
     };
+
+    if show_progress {
+        eprintln!(
+            "\r[run {run_idx}/{total_runs}] done: {tokens} tok | TTFT {ttft_ms:.0} ms | {decode_tps:.2} tok/s | {:.1}s        ",
+            total_ms / 1000.0
+        );
+    }
 
     Ok(BenchRun {
         ttft_ms,
@@ -109,7 +160,18 @@ pub fn cmd_bench(
         );
         std::process::exit(1);
     };
-    let device = parse_flag_value(args, "--device").unwrap_or_else(|| "auto".to_string());
+    let device_raw = parse_flag_value(args, "--device").unwrap_or_else(|| "auto".to_string());
+    let Some(device_norm) = oktin_daemon::normalize_device_label(&device_raw) else {
+        oktin_protocol::oktin_log!(
+            oktin_protocol::LogLevel::Error,
+            "oktin-cli",
+            "invalid_device",
+            "Unsupported --device value {device_raw:?}. Valid options: auto, cpu, gpu, cuda, hybrid."
+        );
+        std::process::exit(1);
+    };
+    let explicit_device = (device_norm != "auto").then_some(device_norm);
+    let device = device_raw;
     let quant = parse_flag_value(args, "--quant").unwrap_or_else(|| "q4".to_string());
     let soak = parse_flag_value(args, "--soak").and_then(|s| s.parse::<usize>().ok());
     let runs: usize = soak
@@ -120,9 +182,65 @@ pub fn cmd_bench(
         parse_flag_value(args, "--prompt").unwrap_or_else(|| DEFAULT_BENCH_PROMPT.to_string());
     let as_json = args.iter().any(|a| a == "--json");
 
-    let mut client = match IpcClient::connect_at(&socket_path) {
-        Ok(c) => c,
-        Err(_) => match ensure_daemon(&socket_path, &model, &device, &quant) {
+    let show_progress = !as_json;
+    let mut existing_client: Option<IpcClient> = None;
+    if let Ok(mut c) = IpcClient::connect_at(&socket_path) {
+        let mut matches_model = false;
+        if c.send_request(&Request {
+            id: "bench-check-model".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            system: None,
+            target_id: None,
+        })
+        .is_ok()
+            && let Ok(Some(line)) = c.read_line()
+        {
+            let models_slice = line
+                .find("\"models\":")
+                .map(|i| &line[i..])
+                .unwrap_or(&line);
+            if let Some(loaded) = extract_json_string(models_slice, "id")
+                && loaded.eq_ignore_ascii_case(&model)
+            {
+                matches_model = true;
+            }
+        }
+        let matches_device = match explicit_device {
+            None => true,
+            Some(req_dev) => {
+                let device_path = oktin_daemon::daemon_device_path(&socket_path);
+                oktin_daemon::read_sidecar_bounded(&device_path, 64)
+                    .and_then(|s| oktin_daemon::normalize_device_label(&s))
+                    .map(|active| active == req_dev)
+                    .unwrap_or(false)
+            }
+        };
+        if matches_model && matches_device {
+            existing_client = Some(c);
+        } else {
+            if show_progress {
+                eprintln!(
+                    "Benchmarking {model} ({device}, {quant}, {runs} run(s)) — restarting daemon for requested model/device..."
+                );
+            }
+            drop(c);
+            let _ = super::models::stop_daemon_at_socket(&socket_path);
+            #[cfg(windows)]
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    let mut client = if let Some(c) = existing_client {
+        c
+    } else {
+        if show_progress {
+            eprintln!(
+                "Benchmarking {model} ({device}, {quant}, {runs} run(s)) — starting daemon..."
+            );
+        }
+        match ensure_daemon(&socket_path, &model, device_norm, &quant) {
             Ok(c) => c,
             Err(err) => {
                 oktin_protocol::oktin_log!(
@@ -133,14 +251,22 @@ pub fn cmd_bench(
                 );
                 std::process::exit(1);
             }
-        },
+        }
     };
 
     let p_before = sample_power();
     let mut results = Vec::with_capacity(runs);
     for i in 0..runs {
         let req_id = format!("bench-{}", i + 1);
-        match run_once(&mut client, &req_id, &model, &prompt) {
+        match run_once(
+            &mut client,
+            &req_id,
+            &model,
+            &prompt,
+            i + 1,
+            runs,
+            show_progress,
+        ) {
             Ok(r) => results.push(r),
             Err(err) => {
                 oktin_protocol::oktin_log!(

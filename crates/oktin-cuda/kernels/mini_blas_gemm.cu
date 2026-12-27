@@ -18,6 +18,22 @@ static __device__ __forceinline__ float mini_blas_bf16_to_f32(mini_bf16_t v) {
 #endif
 }
 
+// Portable signed INT8x4 dot-product helper: hardware __dp4a on Pascal+ (sm_61+),
+// exact software fallback on Maxwell (sm_50/sm_52) and Pascal GP100 (sm_60).
+static __device__ __forceinline__ int mini_blas_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    uint32_t ua = (uint32_t)a;
+    uint32_t ub = (uint32_t)b;
+    int p0 = (int)(int8_t)ua * (int)(int8_t)ub;
+    int p1 = (int)(int8_t)(ua >> 8) * (int)(int8_t)(ub >> 8);
+    int p2 = (int)(int8_t)(ua >> 16) * (int)(int8_t)(ub >> 16);
+    int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
+    return (int)((uint32_t)c + (uint32_t)p0 + (uint32_t)p1 + (uint32_t)p2 + (uint32_t)p3);
+#endif
+}
+
 // ============================================================================
 // Oktin Mini-LLM-BLAS (Clean-Room, Zero cuBLAS)
 //
@@ -321,10 +337,10 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
                 int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    int d = __dp4a(w_lo0, xv[i].x, idot[i][j]);
-                    d = __dp4a(w_hi0, xv[i].y, d);
-                    d = __dp4a(w_lo1, xv[i].z, d);
-                    d = __dp4a(w_hi1, xv[i].w, d);
+                    int d = mini_blas_dp4a(w_lo0, xv[i].x, idot[i][j]);
+                    d = mini_blas_dp4a(w_hi0, xv[i].y, d);
+                    d = mini_blas_dp4a(w_lo1, xv[i].z, d);
+                    d = mini_blas_dp4a(w_hi1, xv[i].w, d);
                     idot[i][j] = d;
                 }
             }

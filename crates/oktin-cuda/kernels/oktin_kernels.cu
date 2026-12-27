@@ -41,6 +41,22 @@ __device__ __forceinline__ float2 oktin_bf162_to_f32x2(__nv_bfloat162 v) {
 #endif
 }
 
+// Portable signed INT8x4 dot-product helper: hardware __dp4a on Pascal+ (sm_61+),
+// exact software fallback on Maxwell (sm_50/sm_52) and Pascal GP100 (sm_60).
+static __device__ __forceinline__ int oktin_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    uint32_t ua = (uint32_t)a;
+    uint32_t ub = (uint32_t)b;
+    int p0 = (int)(int8_t)ua * (int)(int8_t)ub;
+    int p1 = (int)(int8_t)(ua >> 8) * (int)(int8_t)(ub >> 8);
+    int p2 = (int)(int8_t)(ua >> 16) * (int)(int8_t)(ub >> 16);
+    int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
+    return (int)((uint32_t)c + (uint32_t)p0 + (uint32_t)p1 + (uint32_t)p2 + (uint32_t)p3);
+#endif
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void oktin_cp_async_u128(void* smem_ptr, const void* gmem_ptr) {
     uint32_t smem_addr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
@@ -1123,10 +1139,10 @@ __global__ void kernel_q4_gemm_dp4a_prefill(
 
         for (int t = 0; t < m_cnt; ++t) {
             int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
-            int dot = __dp4a(w_lo0, xv.x, 0);
-            dot = __dp4a(w_hi0, xv.y, dot);
-            dot = __dp4a(w_lo1, xv.z, dot);
-            dot = __dp4a(w_hi1, xv.w, dot);
+            int dot = oktin_dp4a(w_lo0, xv.x, 0);
+            dot = oktin_dp4a(w_hi0, xv.y, dot);
+            dot = oktin_dp4a(w_lo1, xv.z, dot);
+            dot = oktin_dp4a(w_hi1, xv.w, dot);
             size_t xg = (size_t)(m0 + t) * groups_per_row + g;
             float xs = __ldg(&x_scales[xg]);
             float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
@@ -1211,10 +1227,10 @@ __global__ void kernel_q4_gemm_dp4a_prefill_async(
 
             for (int t = 0; t < m_cnt; ++t) {
                 int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
-                int dot = __dp4a(w_lo0, xv.x, 0);
-                dot = __dp4a(w_hi0, xv.y, dot);
-                dot = __dp4a(w_lo1, xv.z, dot);
-                dot = __dp4a(w_hi1, xv.w, dot);
+                int dot = oktin_dp4a(w_lo0, xv.x, 0);
+                dot = oktin_dp4a(w_hi0, xv.y, dot);
+                dot = oktin_dp4a(w_lo1, xv.z, dot);
+                dot = oktin_dp4a(w_hi1, xv.w, dot);
                 size_t xg = (size_t)(m0 + t) * groups_per_row + g;
                 float xs = __ldg(&x_scales[xg]);
                 float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
@@ -1236,10 +1252,10 @@ __global__ void kernel_q4_gemm_dp4a_prefill_async(
 
         for (int t = 0; t < m_cnt; ++t) {
             int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
-            int dot = __dp4a(w_lo0, xv.x, 0);
-            dot = __dp4a(w_hi0, xv.y, dot);
-            dot = __dp4a(w_lo1, xv.z, dot);
-            dot = __dp4a(w_hi1, xv.w, dot);
+            int dot = oktin_dp4a(w_lo0, xv.x, 0);
+            dot = oktin_dp4a(w_hi0, xv.y, dot);
+            dot = oktin_dp4a(w_lo1, xv.z, dot);
+            dot = oktin_dp4a(w_hi1, xv.w, dot);
             size_t xg = (size_t)(m0 + t) * groups_per_row + g;
             float xs = __ldg(&x_scales[xg]);
             float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
@@ -2002,19 +2018,19 @@ __global__ void kernel_q4_gemv_dp4a(
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
 
         uint2 p0 = __ldg(&w0[col8]);
-        int dot0 = __dp4a((int)(p0.x & 0x0F0F0F0Fu), xv.x, 0);
-        dot0 = __dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
-        dot0 = __dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
-        dot0 = __dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
+        int dot0 = oktin_dp4a((int)(p0.x & 0x0F0F0F0Fu), xv.x, 0);
+        dot0 = oktin_dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
+        dot0 = oktin_dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
+        dot0 = oktin_dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
         float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
 
         if (has_row1) {
             uint2 p1 = __ldg(&w1[col8]);
-            int dot1 = __dp4a((int)(p1.x & 0x0F0F0F0Fu), xv.x, 0);
-            dot1 = __dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
-            dot1 = __dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
-            dot1 = __dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
+            int dot1 = oktin_dp4a((int)(p1.x & 0x0F0F0F0Fu), xv.x, 0);
+            dot1 = oktin_dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
+            dot1 = oktin_dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
+            dot1 = oktin_dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
             float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
             sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
@@ -2075,27 +2091,27 @@ __global__ void kernel_q4_gemv_dp4a_u128(
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
 
         uint4 p0 = __ldg(&w0[col16]);
-        int dot0 = __dp4a((int)(p0.x & 0x0F0F0F0Fu), xva.x, 0);
-        dot0 = __dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xva.y, dot0);
-        dot0 = __dp4a((int)(p0.y & 0x0F0F0F0Fu), xva.z, dot0);
-        dot0 = __dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xva.w, dot0);
-        dot0 = __dp4a((int)(p0.z & 0x0F0F0F0Fu), xvb.x, dot0);
-        dot0 = __dp4a((int)((p0.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot0);
-        dot0 = __dp4a((int)(p0.w & 0x0F0F0F0Fu), xvb.z, dot0);
-        dot0 = __dp4a((int)((p0.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot0);
+        int dot0 = oktin_dp4a((int)(p0.x & 0x0F0F0F0Fu), xva.x, 0);
+        dot0 = oktin_dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xva.y, dot0);
+        dot0 = oktin_dp4a((int)(p0.y & 0x0F0F0F0Fu), xva.z, dot0);
+        dot0 = oktin_dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xva.w, dot0);
+        dot0 = oktin_dp4a((int)(p0.z & 0x0F0F0F0Fu), xvb.x, dot0);
+        dot0 = oktin_dp4a((int)((p0.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot0);
+        dot0 = oktin_dp4a((int)(p0.w & 0x0F0F0F0Fu), xvb.z, dot0);
+        dot0 = oktin_dp4a((int)((p0.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot0);
         float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
 
         if (has_row1) {
             uint4 p1 = __ldg(&w1[col16]);
-            int dot1 = __dp4a((int)(p1.x & 0x0F0F0F0Fu), xva.x, 0);
-            dot1 = __dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xva.y, dot1);
-            dot1 = __dp4a((int)(p1.y & 0x0F0F0F0Fu), xva.z, dot1);
-            dot1 = __dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xva.w, dot1);
-            dot1 = __dp4a((int)(p1.z & 0x0F0F0F0Fu), xvb.x, dot1);
-            dot1 = __dp4a((int)((p1.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot1);
-            dot1 = __dp4a((int)(p1.w & 0x0F0F0F0Fu), xvb.z, dot1);
-            dot1 = __dp4a((int)((p1.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot1);
+            int dot1 = oktin_dp4a((int)(p1.x & 0x0F0F0F0Fu), xva.x, 0);
+            dot1 = oktin_dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xva.y, dot1);
+            dot1 = oktin_dp4a((int)(p1.y & 0x0F0F0F0Fu), xva.z, dot1);
+            dot1 = oktin_dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xva.w, dot1);
+            dot1 = oktin_dp4a((int)(p1.z & 0x0F0F0F0Fu), xvb.x, dot1);
+            dot1 = oktin_dp4a((int)((p1.z >> 4) & 0x0F0F0F0Fu), xvb.y, dot1);
+            dot1 = oktin_dp4a((int)(p1.w & 0x0F0F0F0Fu), xvb.z, dot1);
+            dot1 = oktin_dp4a((int)((p1.w >> 4) & 0x0F0F0F0Fu), xvb.w, dot1);
             float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
             sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
@@ -2219,19 +2235,19 @@ __global__ void kernel_q4_gemv_qkv_dp4a(
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
 
         uint2 p0 = __ldg(&w0[col8]);
-        int dot0 = __dp4a((int)(p0.x & 0x0F0F0F0Fu), xv.x, 0);
-        dot0 = __dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
-        dot0 = __dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
-        dot0 = __dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
+        int dot0 = oktin_dp4a((int)(p0.x & 0x0F0F0F0Fu), xv.x, 0);
+        dot0 = oktin_dp4a((int)((p0.x >> 4) & 0x0F0F0F0Fu), xv.y, dot0);
+        dot0 = oktin_dp4a((int)(p0.y & 0x0F0F0F0Fu), xv.z, dot0);
+        dot0 = oktin_dp4a((int)((p0.y >> 4) & 0x0F0F0F0Fu), xv.w, dot0);
         float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
 
         if (has_row1) {
             uint2 p1 = __ldg(&w1[col8]);
-            int dot1 = __dp4a((int)(p1.x & 0x0F0F0F0Fu), xv.x, 0);
-            dot1 = __dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
-            dot1 = __dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
-            dot1 = __dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
+            int dot1 = oktin_dp4a((int)(p1.x & 0x0F0F0F0Fu), xv.x, 0);
+            dot1 = oktin_dp4a((int)((p1.x >> 4) & 0x0F0F0F0Fu), xv.y, dot1);
+            dot1 = oktin_dp4a((int)(p1.y & 0x0F0F0F0Fu), xv.z, dot1);
+            dot1 = oktin_dp4a((int)((p1.y >> 4) & 0x0F0F0F0Fu), xv.w, dot1);
             float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
             sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
@@ -2310,17 +2326,17 @@ __global__ void kernel_q4_gemv_swiglu_dp4a(
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
 
         uint2 pg = __ldg(&wg[col8]);
-        int dg = __dp4a((int)(pg.x & 0x0F0F0F0Fu), xv.x, 0);
-        dg = __dp4a((int)((pg.x >> 4) & 0x0F0F0F0Fu), xv.y, dg);
-        dg = __dp4a((int)(pg.y & 0x0F0F0F0Fu), xv.z, dg);
-        dg = __dp4a((int)((pg.y >> 4) & 0x0F0F0F0Fu), xv.w, dg);
+        int dg = oktin_dp4a((int)(pg.x & 0x0F0F0F0Fu), xv.x, 0);
+        dg = oktin_dp4a((int)((pg.x >> 4) & 0x0F0F0F0Fu), xv.y, dg);
+        dg = oktin_dp4a((int)(pg.y & 0x0F0F0F0Fu), xv.z, dg);
+        dg = oktin_dp4a((int)((pg.y >> 4) & 0x0F0F0F0Fu), xv.w, dg);
         sum_g = fmaf((float)dg * xs + xb, oktin_bf16_to_f32(__ldg(&sg[g])), sum_g);
 
         uint2 pu = __ldg(&wu[col8]);
-        int du = __dp4a((int)(pu.x & 0x0F0F0F0Fu), xv.x, 0);
-        du = __dp4a((int)((pu.x >> 4) & 0x0F0F0F0Fu), xv.y, du);
-        du = __dp4a((int)(pu.y & 0x0F0F0F0Fu), xv.z, du);
-        du = __dp4a((int)((pu.y >> 4) & 0x0F0F0F0Fu), xv.w, du);
+        int du = oktin_dp4a((int)(pu.x & 0x0F0F0F0Fu), xv.x, 0);
+        du = oktin_dp4a((int)((pu.x >> 4) & 0x0F0F0F0Fu), xv.y, du);
+        du = oktin_dp4a((int)(pu.y & 0x0F0F0F0Fu), xv.z, du);
+        du = oktin_dp4a((int)((pu.y >> 4) & 0x0F0F0F0Fu), xv.w, du);
         sum_u = fmaf((float)du * xs + xb, oktin_bf16_to_f32(__ldg(&su[g])), sum_u);
     }
 
