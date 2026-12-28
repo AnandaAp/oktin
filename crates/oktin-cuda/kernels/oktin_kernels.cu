@@ -4029,6 +4029,146 @@ __global__ void kernel_gqa_attention_kv_hd128_batch_impl(
     }
 }
 
+// Tiled shared-memory Q8 FlashAttention for head_dim == 128:
+// Each block covers TILE_Q=8 consecutive query tokens (1 warp per token) and stages
+// TILE_KV=32 K/V rows (int4 16B cooperative loads, 8.25 KiB smem) per iteration.
+// When IS_GQA2 is true (num_heads == 2 * num_kv_heads), each KV tile feeds 2 query heads (16x reuse).
+template <bool IS_GQA2>
+__global__ void kernel_gqa_attention_kv_q8_flash_hd128_batch(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const int8_t* __restrict__ v_cache_q8,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    float scale
+) {
+    constexpr int TILE_Q = 8;
+    constexpr int TILE_KV = 32;
+    int bx = blockIdx.x;
+    int m_base = blockIdx.y * TILE_Q;
+    if (m_base >= batch_m) return;
+    if constexpr (IS_GQA2) {
+        if (bx >= num_kv_heads) return;
+    } else {
+        if (bx >= num_heads) return;
+    }
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int m = m_base + warp_id;
+    bool q_valid = (m < batch_m);
+    int seq_len = q_valid ? (start_pos + m + 1) : 0;
+    int max_seq_in_tile = start_pos + min(batch_m, m_base + TILE_Q);
+    int q_dim = num_heads * 128;
+    int kv_stride = num_kv_heads * 128;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = IS_GQA2 ? bx : (bx / (kv_group > 0 ? kv_group : 1));
+    int h0 = IS_GQA2 ? (bx * 2) : bx;
+    [[maybe_unused]] int h1 = IS_GQA2 ? (h0 + 1) : bx;
+
+    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    [[maybe_unused]] float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (q_valid) {
+        q0 = __ldg(&((const float4*)(q + (size_t)m * q_dim + (size_t)h0 * 128))[lane]);
+        if constexpr (IS_GQA2) {
+            q1 = __ldg(&((const float4*)(q + (size_t)m * q_dim + (size_t)h1 * 128))[lane]);
+        }
+    }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float max0 = -1e30f, sum0 = 0.0f;
+    [[maybe_unused]] float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    [[maybe_unused]] float max1 = -1e30f, sum1 = 0.0f;
+
+    __shared__ __align__(16) int8_t s_k[TILE_KV][128];
+    __shared__ __align__(16) int8_t s_v[TILE_KV][128];
+    __shared__ float s_ks[TILE_KV];
+    __shared__ float s_vs[TILE_KV];
+
+    for (int t0 = 0; t0 < max_seq_in_tile; t0 += TILE_KV) {
+        int tile_len = min(TILE_KV, max_seq_in_tile - t0);
+        // 32 rows * 8 int4 (16B) = 256 int4 = exactly 1 int4 load per thread.
+        int r_ld = tid >> 3;
+        int c_ld = tid & 7;
+        if (r_ld < tile_len) {
+            const int4* kp = (const int4*)(k_cache_q8 + (size_t)(t0 + r_ld) * kv_stride + (size_t)kv_h * 128);
+            const int4* vp = (const int4*)(v_cache_q8 + (size_t)(t0 + r_ld) * kv_stride + (size_t)kv_h * 128);
+            ((int4*)s_k[r_ld])[c_ld] = __ldg(&kp[c_ld]);
+            ((int4*)s_v[r_ld])[c_ld] = __ldg(&vp[c_ld]);
+        }
+        if (tid < tile_len) {
+            size_t si = (size_t)(t0 + tid) * num_kv_heads + (size_t)kv_h;
+            s_ks[tid] = __ldg(&k_scales[si]);
+            s_vs[tid] = __ldg(&v_scales[si]);
+        }
+        __syncthreads();
+
+        if (q_valid && t0 < seq_len) {
+            int r_end = min(tile_len, seq_len - t0);
+            for (int r = 0; r < r_end; ++r) {
+                char4 k4 = ((const char4*)s_k[r])[lane];
+                float kx = (float)k4.x, ky = (float)k4.y, kz = (float)k4.z, kw = (float)k4.w;
+                float d0 = fmaf(q0.x, kx, fmaf(q0.y, ky, fmaf(q0.z, kz, q0.w * kw)));
+                if constexpr (IS_GQA2) {
+                    float d1 = fmaf(q1.x, kx, fmaf(q1.y, ky, fmaf(q1.z, kz, q1.w * kw)));
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d0 += __shfl_xor_sync(0xffffffff, d0, off);
+                        d1 += __shfl_xor_sync(0xffffffff, d1, off);
+                    }
+                    float ks_s = s_ks[r] * scale;
+                    float vs = s_vs[r];
+                    float s0 = d0 * ks_s, s1 = d1 * ks_s;
+                    float nm0 = fmaxf(max0, s0), nm1 = fmaxf(max1, s1);
+                    float eo0 = (sum0 > 0.0f) ? __expf(max0 - nm0) : 0.0f;
+                    float eo1 = (sum1 > 0.0f) ? __expf(max1 - nm1) : 0.0f;
+                    float ec0 = __expf(s0 - nm0), ec1 = __expf(s1 - nm1);
+                    float ev0 = ec0 * vs, ev1 = ec1 * vs;
+                    char4 v4 = ((const char4*)s_v[r])[lane];
+                    float vx = (float)v4.x, vy = (float)v4.y, vz = (float)v4.z, vw = (float)v4.w;
+                    a0 = fmaf(ev0, vx, a0 * eo0); a1 = fmaf(ev0, vy, a1 * eo0);
+                    a2 = fmaf(ev0, vz, a2 * eo0); a3 = fmaf(ev0, vw, a3 * eo0);
+                    b0 = fmaf(ev1, vx, b0 * eo1); b1 = fmaf(ev1, vy, b1 * eo1);
+                    b2 = fmaf(ev1, vz, b2 * eo1); b3 = fmaf(ev1, vw, b3 * eo1);
+                    sum0 = fmaf(sum0, eo0, ec0); max0 = nm0;
+                    sum1 = fmaf(sum1, eo1, ec1); max1 = nm1;
+                } else {
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d0 += __shfl_xor_sync(0xffffffff, d0, off);
+                    }
+                    float s0 = d0 * (s_ks[r] * scale);
+                    float nm0 = fmaxf(max0, s0);
+                    float eo0 = (sum0 > 0.0f) ? __expf(max0 - nm0) : 0.0f;
+                    float ec0 = __expf(s0 - nm0);
+                    float ev0 = ec0 * s_vs[r];
+                    char4 v4 = ((const char4*)s_v[r])[lane];
+                    a0 = fmaf(ev0, (float)v4.x, a0 * eo0);
+                    a1 = fmaf(ev0, (float)v4.y, a1 * eo0);
+                    a2 = fmaf(ev0, (float)v4.z, a2 * eo0);
+                    a3 = fmaf(ev0, (float)v4.w, a3 * eo0);
+                    sum0 = fmaf(sum0, eo0, ec0);
+                    max0 = nm0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (q_valid) {
+        float i0 = (sum0 > 0.0f) ? (1.0f / sum0) : 0.0f;
+        ((float4*)(out + (size_t)m * q_dim + (size_t)h0 * 128))[lane] =
+            make_float4(a0 * i0, a1 * i0, a2 * i0, a3 * i0);
+        if constexpr (IS_GQA2) {
+            float i1 = (sum1 > 0.0f) ? (1.0f / sum1) : 0.0f;
+            ((float4*)(out + (size_t)m * q_dim + (size_t)h1 * 128))[lane] =
+                make_float4(b0 * i1, b1 * i1, b2 * i1, b3 * i1);
+        }
+    }
+}
+
 extern "C" {
 
 __global__ void kernel_gqa_attention_kv_q8_batch(
@@ -4140,7 +4280,27 @@ int oktin_gqa_attention_kv_q8_batch(
     if (batch_m <= 0) return 0;
     if (head_dim <= 0 || head_dim > 256 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) return -1;
     dim3 grid(num_heads, batch_m);
-    if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
+    bool flash_aligned = (head_dim == 128) &&
+        (((uintptr_t)d_q & 15u) == 0) &&
+        (((uintptr_t)d_k_cache_q8 & 15u) == 0) &&
+        (((uintptr_t)d_v_cache_q8 & 15u) == 0) &&
+        (((uintptr_t)d_out & 15u) == 0);
+    if (flash_aligned && batch_m >= 2) {
+        int q_tiles = (batch_m + 7) >> 3;
+        if (num_heads == num_kv_heads * 2) {
+            dim3 fgrid(num_kv_heads, q_tiles);
+            kernel_gqa_attention_kv_q8_flash_hd128_batch<true><<<fgrid, 256, 0, decode_stream()>>>(
+                d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+                d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
+            );
+        } else {
+            dim3 fgrid(num_heads, q_tiles);
+            kernel_gqa_attention_kv_q8_flash_hd128_batch<false><<<fgrid, 256, 0, decode_stream()>>>(
+                d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+                d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
+            );
+        }
+    } else if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
         kernel_gqa_attention_kv_hd128_batch_impl<false><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
             d_out, batch_m, start_pos, num_heads, num_kv_heads, scale

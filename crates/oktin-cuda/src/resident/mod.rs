@@ -1591,4 +1591,161 @@ mod pr_c_tests {
             }
         }
     }
+
+    #[test]
+    fn test_pr_e3c_q8_flash_batch_parity_vs_generic_and_cpu() {
+        let chk = |rc: i32| assert_eq!(rc, 0, "CUDA error code {rc}");
+        let hd = 128usize;
+        let batch_m = 13usize; // exercises full TILE_Q=8 tile + partial 5-token tail
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        // Exercise both IS_GQA2=true (4,2) and IS_GQA2=false (3,1) across TILE_KV=32 boundaries.
+        for (nh, nkv) in [(4usize, 2usize), (3usize, 1usize)] {
+            let max_seq = 50usize; // start_pos=37 + batch_m=13 -> crosses TILE_KV=32 boundary
+            let mut seed = 0x77c1_9a3du32 ^ (nh as u32);
+            let mut next_f = || -> f32 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as i32 - (1 << 23)) as f32 / (1u32 << 23) as f32
+            };
+            let h_q: Vec<f32> = (0..batch_m * nh * hd).map(|_| next_f()).collect();
+            let h_ks: Vec<f32> = (0..max_seq * nkv)
+                .map(|_| 0.005 + 0.02 * next_f().abs())
+                .collect();
+            let h_vs: Vec<f32> = (0..max_seq * nkv)
+                .map(|_| 0.005 + 0.03 * next_f().abs())
+                .collect();
+            let h_kq: Vec<i8> = (0..max_seq * nkv * hd)
+                .map(|_| (next_f() * 127.0).round() as i8)
+                .collect();
+            let h_vq8: Vec<i8> = (0..max_seq * nkv * hd)
+                .map(|_| (next_f() * 127.0).round() as i8)
+                .collect();
+
+            let d_q = DeviceBuf::alloc(h_q.len() * 4).unwrap();
+            let mut q_shifted = vec![0.0f32; h_q.len() + 1];
+            q_shifted[1..].copy_from_slice(&h_q);
+            let d_q_un_base = DeviceBuf::alloc(q_shifted.len() * 4).unwrap();
+            let d_kq = DeviceBuf::alloc(h_kq.len()).unwrap();
+            let d_vq8 = DeviceBuf::alloc(h_vq8.len()).unwrap();
+            let d_ks = DeviceBuf::alloc(h_ks.len() * 4).unwrap();
+            let d_vs = DeviceBuf::alloc(h_vs.len() * 4).unwrap();
+            let d_of = DeviceBuf::alloc(batch_m * nh * hd * 4).unwrap();
+            let d_og = DeviceBuf::alloc(batch_m * nh * hd * 4).unwrap();
+
+            let upload_bytes = |dst: &DeviceBuf, bytes: &[u8]| {
+                chk(unsafe {
+                    oktin_cuda_memcpy_h2d(
+                        dst.as_ptr(),
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len(),
+                    )
+                });
+            };
+            let upload_f32 = |dst: &DeviceBuf, s: &[f32]| {
+                upload_bytes(dst, unsafe {
+                    std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+                });
+            };
+            upload_f32(&d_q, &h_q);
+            upload_f32(&d_q_un_base, &q_shifted);
+            upload_bytes(&d_kq, unsafe {
+                std::slice::from_raw_parts(h_kq.as_ptr() as *const u8, h_kq.len())
+            });
+            upload_bytes(&d_vq8, unsafe {
+                std::slice::from_raw_parts(h_vq8.as_ptr() as *const u8, h_vq8.len())
+            });
+            upload_f32(&d_ks, &h_ks);
+            upload_f32(&d_vs, &h_vs);
+            let d_q_un = unsafe { d_q_un_base.as_f32_ptr().add(1) };
+
+            let mut of = vec![0.0f32; batch_m * nh * hd];
+            let mut og = vec![0.0f32; batch_m * nh * hd];
+            for start_pos in [0usize, 37] {
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_batch(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_of.as_f32_ptr(),
+                        batch_m as i32,
+                        start_pos as i32,
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_batch(
+                        d_q_un,
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_og.as_f32_ptr(),
+                        batch_m as i32,
+                        start_pos as i32,
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        scale,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        of.as_mut_ptr() as *mut c_void,
+                        d_of.as_ptr(),
+                        of.len() * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        og.as_mut_ptr() as *mut c_void,
+                        d_og.as_ptr(),
+                        og.len() * 4,
+                    )
+                });
+                for m in 0..batch_m {
+                    let s = start_pos + m + 1;
+                    for h in 0..nh {
+                        let kv_h = h / (nh / nkv);
+                        let qb = (m * nh + h) * hd;
+                        let mut scores = vec![0.0f64; s];
+                        let mut mx = f64::NEG_INFINITY;
+                        for t in 0..s {
+                            let kb = (t * nkv + kv_h) * hd;
+                            let dot: f64 = (0..hd)
+                                .map(|d| h_q[qb + d] as f64 * h_kq[kb + d] as f64)
+                                .sum();
+                            scores[t] = dot * h_ks[t * nkv + kv_h] as f64 * scale as f64;
+                            if scores[t] > mx {
+                                mx = scores[t];
+                            }
+                        }
+                        let sum: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
+                        for d in 0..hd {
+                            let mut acc = 0.0f64;
+                            for t in 0..s {
+                                let vb = (t * nkv + kv_h) * hd;
+                                acc += (scores[t] - mx).exp()
+                                    * h_vs[t * nkv + kv_h] as f64
+                                    * h_vq8[vb + d] as f64;
+                            }
+                            let cpu = (acc / sum) as f32;
+                            assert!(
+                                (of[qb + d] - og[qb + d]).abs() < 1e-4,
+                                "q8_flash nh={nh} nkv={nkv} sp={start_pos} m={m} h={h} d={d}"
+                            );
+                            assert!(
+                                (of[qb + d] - cpu).abs() < 1e-4,
+                                "q8_flash cpu nh={nh} nkv={nkv} sp={start_pos} m={m} h={h} d={d}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
