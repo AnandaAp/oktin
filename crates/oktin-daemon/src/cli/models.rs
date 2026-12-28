@@ -473,6 +473,7 @@ fn terminate_daemon_by_pid(pid: u32) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 fn cmdline_matches_socket(cmdline: &str, sock: &str) -> bool {
     let mut rest = cmdline;
     while let Some(idx) = rest.find(sock) {
