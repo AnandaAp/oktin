@@ -242,17 +242,21 @@ fn cmd_up(args: &[String]) {
             oktin_protocol::KvMode::K8V4 => {
                 kv_quant = oktin_protocol::KvMode::K8V4;
                 println!(
-                    "Adaptive KV Guard  : {} MB total / {} MB usable VRAM <= 2560 MB -> auto-selecting --kv-quant k8v4",
-                    total_vram_mb, usable_vram_mb
+                    "Adaptive KV Guard  : {} MB total VRAM (<= {} MB, {} MB usable) -> auto-selecting --kv-quant k8v4",
+                    total_vram_mb,
+                    oktin_daemon::LOW_VRAM_K8V4_THRESHOLD_MB,
+                    usable_vram_mb
                 );
             }
             oktin_protocol::KvMode::Q8 => {
                 kv_quant = oktin_protocol::KvMode::Q8;
                 println!(
-                    "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant q8",
-                    pool_mb
+                    "Adaptive KV Guard  : {} MB usable AI pool < {} MB -> auto-selecting --kv-quant q8",
+                    pool_mb,
+                    oktin_daemon::MEDIUM_POOL_Q8_THRESHOLD_MB
                 );
             }
+            oktin_protocol::KvMode::Bf16 => {}
             _ => {}
         }
     }

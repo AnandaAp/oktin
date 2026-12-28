@@ -1295,21 +1295,29 @@ mod load_progress_tests {
     }
 }
 
+/// Dedicated-VRAM threshold (MiB) below or equal to which `K8V4` is auto-selected
+/// (2048 MiB nominal + driver rounding variance, excluding 3072 MiB 3 GB cards).
+pub const LOW_VRAM_K8V4_THRESHOLD_MB: u64 = 2560;
+
+/// Usable AI pool threshold (MiB) below which `Q8` is auto-selected when not using `K8V4`.
+pub const MEDIUM_POOL_Q8_THRESHOLD_MB: u64 = 6144;
+
 /// Selects the default KV cache quantization mode when the user did not specify
 /// `--kv-quant` / `OKTIN_KV_QUANT`.
 ///
-/// Dedicated-VRAM GPUs with `<= 2560` MB total VRAM (e.g., 2 GB cards like MX130,
-/// allowing for driver rounding variance such as 2049 MiB) default to `K8V4` so
-/// longer contexts fit on GPU without misclassifying 3-4 GB cards under display
-/// memory pressure.
+/// Dedicated-VRAM GPUs with `<= LOW_VRAM_K8V4_THRESHOLD_MB` total VRAM (e.g., 2 GB
+/// cards like MX130, allowing for driver rounding variance such as 2049 MiB) default
+/// to `K8V4` so longer contexts fit on GPU without misclassifying 3-4 GB cards under
+/// display memory pressure. Evaluated before `MEDIUM_POOL_Q8_THRESHOLD_MB` so 2 GB
+/// cards do not fall through to `Q8`.
 pub fn select_adaptive_kv_mode(
     is_gpu: bool,
     total_vram_mb: u64,
     pool_mb: u64,
 ) -> oktin_protocol::KvMode {
-    if is_gpu && total_vram_mb > 0 && total_vram_mb <= 2560 {
+    if is_gpu && total_vram_mb > 0 && total_vram_mb <= LOW_VRAM_K8V4_THRESHOLD_MB {
         oktin_protocol::KvMode::K8V4
-    } else if pool_mb < 6144 {
+    } else if pool_mb < MEDIUM_POOL_Q8_THRESHOLD_MB {
         oktin_protocol::KvMode::Q8
     } else {
         oktin_protocol::KvMode::Bf16
@@ -1341,6 +1349,13 @@ mod adaptive_kv_guard_tests {
         assert_eq!(select_adaptive_kv_mode(false, 0, 1500), KvMode::Q8);
         assert_eq!(select_adaptive_kv_mode(false, 0, 8192), KvMode::Bf16);
         assert_eq!(select_adaptive_kv_mode(true, 0, 1500), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(true, 0, 8192), KvMode::Bf16);
+
+        // Precedence check: <= LOW_VRAM_K8V4_THRESHOLD_MB wins even if pool_mb >= 6144
+        assert_eq!(
+            select_adaptive_kv_mode(true, LOW_VRAM_K8V4_THRESHOLD_MB, 8192),
+            KvMode::K8V4
+        );
 
         // Exact threshold boundaries (2560 vs 2561 MB VRAM, 6143 vs 6144 MB pool)
         assert_eq!(select_adaptive_kv_mode(true, 2560, 1900), KvMode::K8V4);
