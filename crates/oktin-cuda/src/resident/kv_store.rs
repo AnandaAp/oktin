@@ -115,10 +115,23 @@ impl ResidentCudaEngine {
                 self.cuda_graph = std::ptr::null_mut();
                 self.cuda_graph_exec = std::ptr::null_mut();
             }
+            if !self.cuda_graph_long.is_null() || !self.cuda_graph_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph_long, self.cuda_graph_long_exec);
+                self.cuda_graph_long = std::ptr::null_mut();
+                self.cuda_graph_long_exec = std::ptr::null_mut();
+            }
             if !self.cuda_graph_kv.is_null() || !self.cuda_graph_kv_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_kv, self.cuda_graph_kv_exec);
                 self.cuda_graph_kv = std::ptr::null_mut();
                 self.cuda_graph_kv_exec = std::ptr::null_mut();
+            }
+            if !self.cuda_graph_kv_long.is_null() || !self.cuda_graph_kv_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(
+                    self.cuda_graph_kv_long,
+                    self.cuda_graph_kv_long_exec,
+                );
+                self.cuda_graph_kv_long = std::ptr::null_mut();
+                self.cuda_graph_kv_long_exec = std::ptr::null_mut();
             }
             if !self.cuda_graph_head.is_null() || !self.cuda_graph_head_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_head, self.cuda_graph_head_exec);
@@ -230,6 +243,9 @@ impl ResidentCudaEngine {
             + self.d_x_bias.bytes()
             + self.d_argmax_vals.bytes()
             + self.d_argmax_idxs.bytes()
+            + self.d_split_acc.as_ref().map_or(0, |b| b.bytes())
+            + self.d_split_m.as_ref().map_or(0, |b| b.bytes())
+            + self.d_split_l.as_ref().map_or(0, |b| b.bytes())
     }
 
     pub fn truncate_kv(&mut self, new_len: usize) {
