@@ -180,7 +180,11 @@ impl CpuResidentEngine {
         .iter()
         .find_map(|c| {
             let e = entries.iter().find(|e| e.name == *c)?;
-            decode_tensor_to_f32(&e.name, e.dtype, loader.weights_slice(&e.name).ok()?).ok()
+            let t_r = std::time::Instant::now();
+            let raw = loader.weights_slice(&e.name).ok()?;
+            let out = decode_tensor_to_f32(&e.name, e.dtype, raw).ok();
+            timings.borrow_mut().mmap_read += t_r.elapsed();
+            out
         });
         let embed_norm = [
             ("embeddings.LayerNorm.weight", "embeddings.LayerNorm.bias"),
@@ -196,10 +200,16 @@ impl CpuResidentEngine {
         .iter()
         .find_map(|(wn, bn)| {
             let we = entries.iter().find(|e| e.name == *wn)?;
-            let w = decode_tensor_to_f32(&we.name, we.dtype, loader.weights_slice(&we.name).ok()?)
-                .ok()?;
+            let t_w = std::time::Instant::now();
+            let raw_w = loader.weights_slice(&we.name).ok()?;
+            let w = decode_tensor_to_f32(&we.name, we.dtype, raw_w).ok()?;
+            timings.borrow_mut().mmap_read += t_w.elapsed();
             let b = entries.iter().find(|e| e.name == *bn).and_then(|be| {
-                decode_tensor_to_f32(&be.name, be.dtype, loader.weights_slice(&be.name).ok()?).ok()
+                let t_b = std::time::Instant::now();
+                let raw_b = loader.weights_slice(&be.name).ok()?;
+                let out = decode_tensor_to_f32(&be.name, be.dtype, raw_b).ok();
+                timings.borrow_mut().mmap_read += t_b.elapsed();
+                out
             });
             Some((w, b))
         });
@@ -208,13 +218,13 @@ impl CpuResidentEngine {
                 .iter()
                 .find(|e| e.name == norm_name)
                 .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
-            decode_tensor_to_f32(
-                &norm_name,
-                norm_entry.dtype,
-                loader
-                    .weights_slice(&norm_name)
-                    .map_err(|e| format!("read {norm_name}: {e}"))?,
-            )?
+            let t_n = std::time::Instant::now();
+            let raw_n = loader
+                .weights_slice(&norm_name)
+                .map_err(|e| format!("read {norm_name}: {e}"))?;
+            let out = decode_tensor_to_f32(&norm_name, norm_entry.dtype, raw_n)?;
+            timings.borrow_mut().mmap_read += t_n.elapsed();
+            out
         } else if cfg.is_encoder_post_ln {
             Vec::new()
         } else {

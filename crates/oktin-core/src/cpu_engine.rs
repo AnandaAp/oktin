@@ -2769,7 +2769,10 @@ impl CpuLayer {
                 .iter()
                 .find(|e| e.name == name)
                 .ok_or_else(|| format!("missing tensor: {name}"))?;
-            let bf16 = to_bf16_bytes(&name, e.dtype, read(&name)?)?;
+            let raw = read(&name)?;
+            let t_conv = std::time::Instant::now();
+            let bf16 = to_bf16_bytes(&name, e.dtype, raw)?;
+            local_timings.borrow_mut().mmap_read += t_conv.elapsed();
             let hidden = meta.hidden_size as usize;
             let nh = meta.num_attention_heads as usize;
             let nkv = if meta.num_key_value_heads > 0 {
@@ -2866,7 +2869,10 @@ impl CpuLayer {
                 .iter()
                 .find(|e| e.name == name)
                 .ok_or_else(|| format!("missing tensor: {name}"))?;
-            let bf16 = to_bf16_bytes(&name, e.dtype, read(&name)?)?;
+            let raw = read(&name)?;
+            let t_conv = std::time::Instant::now();
+            let bf16 = to_bf16_bytes(&name, e.dtype, raw)?;
+            local_timings.borrow_mut().mmap_read += t_conv.elapsed();
             let (total_rows, in_dim) = match e.shape.as_slice() {
                 [o, i] => (*o, *i),
                 _ => return Err(format!("invalid gate_up_proj shape in {name}")),
@@ -4815,6 +4821,30 @@ mod v014_arch_tests {
         assert_eq!(t_hit.cache_hits, 7);
         assert_eq!(t_hit.cache_misses, 0);
         drop(cache);
+
+        // Partial/empty cache (valid header + fingerprint, missing layer 0 tensors) exercises cache_misses > 0.
+        let miss_cache_path = dir.join("miss.q4cache");
+        let miss_writer = oktin_loader::q4_cache::Q4CacheWriter::create(
+            &miss_cache_path,
+            fp,
+            oktin_loader::q4_cache::Q4CacheMetadata::default(),
+        )
+        .unwrap();
+        miss_writer.finish().unwrap();
+        let miss_cache = oktin_loader::q4_cache::Q4CacheMmap::open(&miss_cache_path, fp).unwrap();
+        let mut t_miss = LoadPhaseTimings::default();
+        let _ = CpuLayer::load_with_cache_timings(
+            &loader,
+            0,
+            true,
+            Some(&miss_cache),
+            None,
+            Some(&mut t_miss),
+        )
+        .expect("miss cache load");
+        assert_eq!(t_miss.cache_hits, 0);
+        assert_eq!(t_miss.cache_misses, 7);
+        drop(miss_cache);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
