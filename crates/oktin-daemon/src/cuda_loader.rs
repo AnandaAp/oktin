@@ -461,14 +461,20 @@ pub fn load_resident_cuda_with_options_and_label(
     });
 
 
-    let layer_tensors = oktin_core::cpu_engine::index_tensors_by_layer(entries, n_layers);
-    if n_layers > 0 {
+    // Only prefetch raw SafeTensors on cold loads; warm `.oktin` cache hits skip raw weights.
+    let advise_safetensors = q4_cache.is_none();
+    let layer_tensors = if advise_safetensors {
+        oktin_core::cpu_engine::index_tensors_by_layer(entries, n_layers)
+    } else {
+        Vec::new()
+    };
+    if advise_safetensors && n_layers > 0 {
         oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[0]);
     }
     let mut gpu_progress = crate::LoadProgress::new(gpu_progress_label, gpu_layers);
     for l in 0..gpu_layers {
         // Overlap OS page-cache readahead for layer l+1 with quantization / H2D upload of layer l.
-        if l + 1 < n_layers {
+        if advise_safetensors && l + 1 < n_layers {
             oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[l + 1]);
         }
         let lp = format!("{layer_prefix}{l}.");
@@ -595,7 +601,7 @@ pub fn load_resident_cuda_with_options_and_label(
         let mut cpu_progress = crate::LoadProgress::new("CPU", cpu_total);
         for l in gpu_layers..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
-            if l + 1 < n_layers {
+            if advise_safetensors && l + 1 < n_layers {
                 oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[l + 1]);
             }
             cpu_layers.push(oktin_core::cpu_engine::CpuLayer::load_with_cache_timings(
