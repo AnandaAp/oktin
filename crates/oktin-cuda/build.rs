@@ -60,6 +60,15 @@ fn find_nvcc() -> Option<PathBuf> {
     None
 }
 
+fn nvcc_supports_compress_mode(nvcc: &Path) -> bool {
+    Command::new(nvcc)
+        .arg("--help")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("--compress-mode"))
+}
+
 fn supported_nvcc_archs(nvcc: &Path) -> Vec<String> {
     let Ok(output) = Command::new(nvcc).arg("--list-gpu-arch").output() else {
         return Vec::new();
@@ -246,6 +255,7 @@ fn main() {
         .and_then(|a| arch_compute_cap(a))
         .is_some_and(|cc| cc >= 61);
 
+    let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
     let sources = [
         ("kernels/oktin_kernels.cu", &obj_path),
         ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
@@ -258,6 +268,9 @@ fn main() {
             "--use_fast_math",
             "-Xfatbin=-compress-all",
         ]);
+        if supports_compress_mode {
+            cmd.args(["--compress-mode", "size"]);
+        }
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");
         }
