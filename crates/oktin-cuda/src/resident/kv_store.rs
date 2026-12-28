@@ -115,10 +115,23 @@ impl ResidentCudaEngine {
                 self.cuda_graph = std::ptr::null_mut();
                 self.cuda_graph_exec = std::ptr::null_mut();
             }
+            if !self.cuda_graph_long.is_null() || !self.cuda_graph_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph_long, self.cuda_graph_long_exec);
+                self.cuda_graph_long = std::ptr::null_mut();
+                self.cuda_graph_long_exec = std::ptr::null_mut();
+            }
             if !self.cuda_graph_kv.is_null() || !self.cuda_graph_kv_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_kv, self.cuda_graph_kv_exec);
                 self.cuda_graph_kv = std::ptr::null_mut();
                 self.cuda_graph_kv_exec = std::ptr::null_mut();
+            }
+            if !self.cuda_graph_kv_long.is_null() || !self.cuda_graph_kv_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(
+                    self.cuda_graph_kv_long,
+                    self.cuda_graph_kv_long_exec,
+                );
+                self.cuda_graph_kv_long = std::ptr::null_mut();
+                self.cuda_graph_kv_long_exec = std::ptr::null_mut();
             }
             if !self.cuda_graph_head.is_null() || !self.cuda_graph_head_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_head, self.cuda_graph_head_exec);

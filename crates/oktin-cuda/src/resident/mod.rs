@@ -37,6 +37,57 @@ use ffi::*;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
+/// Maximum Split-K partitions per query head for FlashDecoding.
+pub const SPLITK_MAX: usize = 16;
+/// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
+pub const SPLITK_MIN_SEQ: usize = 1024;
+
+/// Pure Split-K partition selector: targets ~2 blocks per SM when `num_heads < 2 * sm_count`.
+/// Returns `1` (disabled) for unsupported `head_dim`, short `max_seq`, or `KvMode::Bf16`.
+pub fn choose_split_k_raw(
+    sm_count: usize,
+    num_heads: usize,
+    head_dim: usize,
+    max_seq: usize,
+    kv_quant_supported: bool,
+) -> usize {
+    if !kv_quant_supported
+        || head_dim != 128
+        || max_seq < SPLITK_MIN_SEQ
+        || num_heads == 0
+        || sm_count == 0
+    {
+        return 1;
+    }
+    let target_blocks = sm_count.saturating_mul(2);
+    if num_heads >= target_blocks {
+        return 1;
+    }
+    let raw = target_blocks.div_ceil(num_heads);
+    raw.next_power_of_two().clamp(2, SPLITK_MAX)
+}
+
+#[cfg(feature = "cuda")]
+#[inline]
+pub fn kv_mode_supports_splitk(kv_quant: oktin_protocol::KvMode) -> bool {
+    !matches!(kv_quant, oktin_protocol::KvMode::Bf16)
+}
+
+#[cfg(feature = "cuda")]
+pub fn choose_split_k(cfg: &ResidentConfig, kv_quant: oktin_protocol::KvMode) -> usize {
+    let sm = unsafe { oktin_cuda_sm_count() };
+    if sm <= 0 {
+        return 1;
+    }
+    choose_split_k_raw(
+        sm as usize,
+        cfg.num_heads,
+        cfg.head_dim,
+        cfg.max_seq,
+        kv_mode_supports_splitk(kv_quant),
+    )
+}
+
 /// Persistent full-GPU or Hybrid CPU+GPU BF16/Q4 transformer engine where GPU layers, KV cache,
 /// and scratch buffers live inside VRAM. Only `u32` token ID crosses PCIe in full-GPU mode.
 #[cfg(feature = "cuda")]
@@ -84,10 +135,18 @@ pub struct ResidentCudaEngine {
     pinned_tok_out: *mut u32,
     pinned_logits: *mut f32,
     decode_stream: *mut c_void,
+    split_k_long: usize,
+    d_split_acc: Option<DeviceBuf>,
+    d_split_m: Option<DeviceBuf>,
+    d_split_l: Option<DeviceBuf>,
     cuda_graph: *mut c_void,
     cuda_graph_exec: *mut c_void,
+    cuda_graph_long: *mut c_void,
+    cuda_graph_long_exec: *mut c_void,
     cuda_graph_kv: *mut c_void,
     cuda_graph_kv_exec: *mut c_void,
+    cuda_graph_kv_long: *mut c_void,
+    cuda_graph_kv_long_exec: *mut c_void,
     cuda_graph_head: *mut c_void,
     cuda_graph_head_exec: *mut c_void,
     use_cuda_graph: bool,
@@ -119,10 +178,23 @@ impl Drop for ResidentCudaEngine {
                 self.cuda_graph = std::ptr::null_mut();
                 self.cuda_graph_exec = std::ptr::null_mut();
             }
+            if !self.cuda_graph_long.is_null() || !self.cuda_graph_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph_long, self.cuda_graph_long_exec);
+                self.cuda_graph_long = std::ptr::null_mut();
+                self.cuda_graph_long_exec = std::ptr::null_mut();
+            }
             if !self.cuda_graph_kv.is_null() || !self.cuda_graph_kv_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_kv, self.cuda_graph_kv_exec);
                 self.cuda_graph_kv = std::ptr::null_mut();
                 self.cuda_graph_kv_exec = std::ptr::null_mut();
+            }
+            if !self.cuda_graph_kv_long.is_null() || !self.cuda_graph_kv_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(
+                    self.cuda_graph_kv_long,
+                    self.cuda_graph_kv_long_exec,
+                );
+                self.cuda_graph_kv_long = std::ptr::null_mut();
+                self.cuda_graph_kv_long_exec = std::ptr::null_mut();
             }
             if !self.cuda_graph_head.is_null() || !self.cuda_graph_head_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_head, self.cuda_graph_head_exec);
@@ -266,6 +338,19 @@ impl ResidentCudaEngine {
             .saturating_add(scale_bytes.saturating_mul(2));
         let max_slots = 8;
 
+        let split_k_long = choose_split_k(&cfg, kv_quant);
+        let (d_split_acc, d_split_m, d_split_l) = if split_k_long > 1 {
+            let acc_bytes = cfg.num_heads * split_k_long * cfg.head_dim * 4;
+            let ml_bytes = cfg.num_heads * split_k_long * 4;
+            (
+                Some(DeviceBuf::alloc(acc_bytes)?),
+                Some(DeviceBuf::alloc(ml_bytes)?),
+                Some(DeviceBuf::alloc(ml_bytes)?),
+            )
+        } else {
+            (None, None, None)
+        };
+
         Ok(Self {
             d_hidden: DeviceBuf::alloc(cfg.hidden * 4)?,
             d_normed: DeviceBuf::alloc(cfg.hidden * 4)?,
@@ -294,10 +379,18 @@ impl ResidentCudaEngine {
             pinned_tok_out,
             pinned_logits: std::ptr::null_mut(),
             decode_stream: std::ptr::null_mut(),
+            split_k_long,
+            d_split_acc,
+            d_split_m,
+            d_split_l,
             cuda_graph: std::ptr::null_mut(),
             cuda_graph_exec: std::ptr::null_mut(),
+            cuda_graph_long: std::ptr::null_mut(),
+            cuda_graph_long_exec: std::ptr::null_mut(),
             cuda_graph_kv: std::ptr::null_mut(),
             cuda_graph_kv_exec: std::ptr::null_mut(),
+            cuda_graph_kv_long: std::ptr::null_mut(),
+            cuda_graph_kv_long_exec: std::ptr::null_mut(),
             cuda_graph_head: std::ptr::null_mut(),
             cuda_graph_head_exec: std::ptr::null_mut(),
             use_cuda_graph: std::env::var_os("OKTIN_NO_CUDA_GRAPH").is_none(),
@@ -351,6 +444,12 @@ impl ResidentCudaEngine {
                     let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
                     self.cuda_graph = std::ptr::null_mut();
                     self.cuda_graph_exec = std::ptr::null_mut();
+                }
+                if !self.cuda_graph_long_exec.is_null() || !self.cuda_graph_long.is_null() {
+                    let _ =
+                        oktin_cuda_graph_destroy(self.cuda_graph_long, self.cuda_graph_long_exec);
+                    self.cuda_graph_long = std::ptr::null_mut();
+                    self.cuda_graph_long_exec = std::ptr::null_mut();
                 }
                 if !self.cuda_graph_head_exec.is_null() || !self.cuda_graph_head.is_null() {
                     let _ =
@@ -2104,5 +2203,530 @@ mod pr_c_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_pr1_flashdecoding_splitk_parity_and_guards() {
+        let chk = |rc: i32| assert_eq!(rc, 0, "CUDA error code {rc}");
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let max_seq = 1537usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let h_q: Vec<f32> = (0..nh * hd)
+            .map(|i| ((i as f32) * 0.13 + 0.2).sin() * 0.7)
+            .collect();
+        let h_kq: Vec<i8> = (0..max_seq * nkv * hd)
+            .map(|i| (((i * 31 + 17) % 241) as i32 - 120) as i8)
+            .collect();
+        let h_vq8: Vec<i8> = (0..max_seq * nkv * hd)
+            .map(|i| (((i * 29 + 11) % 241) as i32 - 120) as i8)
+            .collect();
+        let h_vq4: Vec<u8> = (0..max_seq * nkv * (hd / 2))
+            .map(|i| {
+                let lo = ((i * 7 + 3) % 15) as u8;
+                let hi = ((i * 11 + 5) % 15) as u8;
+                (lo & 0x0F) | ((hi & 0x0F) << 4)
+            })
+            .collect();
+        let h_ks: Vec<f32> = (0..max_seq * nkv)
+            .map(|i| 0.015 + ((i % 13) as f32) * 0.002)
+            .collect();
+        let h_vs: Vec<f32> = (0..max_seq * nkv)
+            .map(|i| 0.02 + ((i % 11) as f32) * 0.003)
+            .collect();
+
+        let d_q = DeviceBuf::upload_bytes(f32_bytes(&h_q)).unwrap();
+        let d_kq = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(h_kq.as_ptr() as *const u8, h_kq.len())
+        })
+        .unwrap();
+        let d_vq8 = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(h_vq8.as_ptr() as *const u8, h_vq8.len())
+        })
+        .unwrap();
+        let d_vq4 = DeviceBuf::upload_bytes(&h_vq4).unwrap();
+        let d_ks = DeviceBuf::upload_bytes(f32_bytes(&h_ks)).unwrap();
+        let d_vs = DeviceBuf::upload_bytes(f32_bytes(&h_vs)).unwrap();
+
+        let d_out_ref = DeviceBuf::alloc(nh * hd * 4).unwrap();
+        let d_out_sk = DeviceBuf::alloc(nh * hd * 4).unwrap();
+        let d_split_acc = DeviceBuf::alloc(nh * SPLITK_MAX * hd * 4).unwrap();
+        let d_split_m = DeviceBuf::alloc(nh * SPLITK_MAX * 4).unwrap();
+        let d_split_l = DeviceBuf::alloc(nh * SPLITK_MAX * 4).unwrap();
+
+        let groups = (nh * hd) / 64;
+        let d_pairs_ref = DeviceBuf::alloc(groups * 8 * 8).unwrap();
+        let d_scales_ref = DeviceBuf::alloc(groups * 4).unwrap();
+        let d_bias_ref = DeviceBuf::alloc(groups * 4).unwrap();
+        let d_pairs_sk = DeviceBuf::alloc(groups * 8 * 8).unwrap();
+        let d_scales_sk = DeviceBuf::alloc(groups * 4).unwrap();
+        let d_bias_sk = DeviceBuf::alloc(groups * 4).unwrap();
+
+        // 1. Parity across short (empty splits!), medium, and long seq_len for all 4 Split-K kernels.
+        for &seq_len in &[1usize, 7, 15, 64, 1024, 1537] {
+            let params = [0i32, (seq_len - 1) as i32, seq_len as i32];
+            let d_params = DeviceBuf::upload_bytes(unsafe {
+                std::slice::from_raw_parts(params.as_ptr() as *const u8, 12)
+            })
+            .unwrap();
+
+            for &sk in &[2i32, 4, 8, 16] {
+                // k8v4 f32
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_out_ref.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_splitk_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_out_sk.as_f32_ptr(),
+                        d_split_acc.as_f32_ptr(),
+                        d_split_m.as_f32_ptr(),
+                        d_split_l.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                        sk,
+                    )
+                });
+                let mut h_ref = vec![0.0f32; nh * hd];
+                let mut h_sk = vec![0.0f32; nh * hd];
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        h_ref.as_mut_ptr() as *mut c_void,
+                        d_out_ref.as_ptr(),
+                        h_ref.len() * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        h_sk.as_mut_ptr() as *mut c_void,
+                        d_out_sk.as_ptr(),
+                        h_sk.len() * 4,
+                    )
+                });
+                for (i, (&r, &s)) in h_ref.iter().zip(h_sk.iter()).enumerate() {
+                    assert!(
+                        s.is_finite() && (r - s).abs() < 1e-4 * (1.0 + r.abs()),
+                        "k8v4 splitk seq={seq_len} sk={sk} i={i}: ref={r} got={s}"
+                    );
+                }
+
+                // q8 f32
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_out_ref.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_splitk_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_out_sk.as_f32_ptr(),
+                        d_split_acc.as_f32_ptr(),
+                        d_split_m.as_f32_ptr(),
+                        d_split_l.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                        sk,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        h_ref.as_mut_ptr() as *mut c_void,
+                        d_out_ref.as_ptr(),
+                        h_ref.len() * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        h_sk.as_mut_ptr() as *mut c_void,
+                        d_out_sk.as_ptr(),
+                        h_sk.len() * 4,
+                    )
+                });
+                for (i, (&r, &s)) in h_ref.iter().zip(h_sk.iter()).enumerate() {
+                    assert!(
+                        s.is_finite() && (r - s).abs() < 1e-4 * (1.0 + r.abs()),
+                        "q8 splitk seq={seq_len} sk={sk} i={i}: ref={r} got={s}"
+                    );
+                }
+
+                // Fused k8v4_q8_splitk_g parity
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_q8_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_pairs_ref.as_ptr(),
+                        d_scales_ref.as_f32_ptr(),
+                        d_bias_ref.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_q8_splitk_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_pairs_sk.as_ptr(),
+                        d_scales_sk.as_f32_ptr(),
+                        d_bias_sk.as_f32_ptr(),
+                        d_split_acc.as_f32_ptr(),
+                        d_split_m.as_f32_ptr(),
+                        d_split_l.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                        sk,
+                    )
+                });
+                let mut sc_ref = vec![0.0f32; groups];
+                let mut sc_sk = vec![0.0f32; groups];
+                let mut bi_ref = vec![0.0f32; groups];
+                let mut bi_sk = vec![0.0f32; groups];
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        sc_ref.as_mut_ptr() as *mut c_void,
+                        d_scales_ref.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        sc_sk.as_mut_ptr() as *mut c_void,
+                        d_scales_sk.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        bi_ref.as_mut_ptr() as *mut c_void,
+                        d_bias_ref.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        bi_sk.as_mut_ptr() as *mut c_void,
+                        d_bias_sk.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                for g in 0..groups {
+                    assert!(
+                        (sc_ref[g] - sc_sk[g]).abs() < 1e-4 * (1.0 + sc_ref[g].abs()),
+                        "k8v4_q8_splitk scale seq={seq_len} sk={sk} g={g}: ref={} got={}",
+                        sc_ref[g],
+                        sc_sk[g]
+                    );
+                    assert!(
+                        (bi_ref[g] - bi_sk[g]).abs() < 2e-2 * (1.0 + bi_ref[g].abs()),
+                        "k8v4_q8_splitk bias seq={seq_len} sk={sk} g={g}: ref={} got={}",
+                        bi_ref[g],
+                        bi_sk[g]
+                    );
+                }
+
+                // Fused q8_q8_splitk_g parity
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_q8_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_pairs_ref.as_ptr(),
+                        d_scales_ref.as_f32_ptr(),
+                        d_bias_ref.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_q8_splitk_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_pairs_sk.as_ptr(),
+                        d_scales_sk.as_f32_ptr(),
+                        d_bias_sk.as_f32_ptr(),
+                        d_split_acc.as_f32_ptr(),
+                        d_split_m.as_f32_ptr(),
+                        d_split_l.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                        sk,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        sc_ref.as_mut_ptr() as *mut c_void,
+                        d_scales_ref.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        sc_sk.as_mut_ptr() as *mut c_void,
+                        d_scales_sk.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        bi_ref.as_mut_ptr() as *mut c_void,
+                        d_bias_ref.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        bi_sk.as_mut_ptr() as *mut c_void,
+                        d_bias_sk.as_ptr(),
+                        groups * 4,
+                    )
+                });
+                for g in 0..groups {
+                    assert!(
+                        (sc_ref[g] - sc_sk[g]).abs() < 1e-4 * (1.0 + sc_ref[g].abs()),
+                        "q8_q8_splitk scale seq={seq_len} sk={sk} g={g}: ref={} got={}",
+                        sc_ref[g],
+                        sc_sk[g]
+                    );
+                    assert!(
+                        (bi_ref[g] - bi_sk[g]).abs() < 2e-2 * (1.0 + bi_ref[g].abs()),
+                        "q8_q8_splitk bias seq={seq_len} sk={sk} g={g}: ref={} got={}",
+                        bi_ref[g],
+                        bi_sk[g]
+                    );
+                }
+            }
+        }
+
+        // 2. seq_len == 0 guard: returns 0 and produces finite zeros (no NaN from g_sum == 0).
+        let zero_params = [0i32, 0, 0];
+        let d_zero_params = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(zero_params.as_ptr() as *const u8, 12)
+        })
+        .unwrap();
+        chk(unsafe {
+            oktin_gqa_attention_kv_k8v4_splitk_g(
+                d_q.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq4.as_ptr() as *const u8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_out_sk.as_f32_ptr(),
+                d_split_acc.as_f32_ptr(),
+                d_split_m.as_f32_ptr(),
+                d_split_l.as_f32_ptr(),
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                d_zero_params.as_ptr() as *const i32,
+                scale,
+                4,
+            )
+        });
+        let mut h_zero = vec![1.0f32; nh * hd];
+        chk(unsafe { oktin_cuda_synchronize() });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                h_zero.as_mut_ptr() as *mut c_void,
+                d_out_sk.as_ptr(),
+                h_zero.len() * 4,
+            )
+        });
+        assert!(h_zero.iter().all(|&v| v == 0.0), "seq_len=0 must output 0.0");
+
+        // 3. Invalid bounds (split_k=0/1/17, head_dim!=128, null d_k_scales/d_v_scales).
+        for &bad_sk in &[0i32, 1, 17] {
+            assert_ne!(
+                unsafe {
+                    oktin_gqa_attention_kv_k8v4_splitk_g(
+                        d_q.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_out_sk.as_f32_ptr(),
+                        d_split_acc.as_f32_ptr(),
+                        d_split_m.as_f32_ptr(),
+                        d_split_l.as_f32_ptr(),
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        d_zero_params.as_ptr() as *const i32,
+                        scale,
+                        bad_sk,
+                    )
+                },
+                0
+            );
+        }
+        assert_ne!(
+            unsafe {
+                oktin_gqa_attention_kv_q8_splitk_g(
+                    d_q.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq8.as_ptr() as *const i8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_out_sk.as_f32_ptr(),
+                    d_split_acc.as_f32_ptr(),
+                    d_split_m.as_f32_ptr(),
+                    d_split_l.as_f32_ptr(),
+                    nh as i32,
+                    nkv as i32,
+                    64,
+                    d_zero_params.as_ptr() as *const i32,
+                    scale,
+                    4,
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                oktin_gqa_attention_kv_k8v4_q8_splitk_g(
+                    d_q.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq4.as_ptr() as *const u8,
+                    std::ptr::null(),
+                    d_vs.as_f32_ptr(),
+                    d_pairs_sk.as_ptr(),
+                    d_scales_sk.as_f32_ptr(),
+                    d_bias_sk.as_f32_ptr(),
+                    d_split_acc.as_f32_ptr(),
+                    d_split_m.as_f32_ptr(),
+                    d_split_l.as_f32_ptr(),
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    d_zero_params.as_ptr() as *const i32,
+                    scale,
+                    4,
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                oktin_gqa_attention_kv_q8_q8_splitk_g(
+                    d_q.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq8.as_ptr() as *const i8,
+                    d_ks.as_f32_ptr(),
+                    std::ptr::null(),
+                    d_pairs_sk.as_ptr(),
+                    d_scales_sk.as_f32_ptr(),
+                    d_bias_sk.as_f32_ptr(),
+                    d_split_acc.as_f32_ptr(),
+                    d_split_m.as_f32_ptr(),
+                    d_split_l.as_f32_ptr(),
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    d_zero_params.as_ptr() as *const i32,
+                    scale,
+                    4,
+                )
+            },
+            0
+        );
+    }
+}
+
+#[cfg(test)]
+mod splitk_policy_tests {
+    use super::*;
+
+    #[test]
+    fn test_choose_split_k_raw_policy() {
+        // A100 (108 SMs), Qwen3-14B (40 heads, hd=128): ceil(216/40)=6 -> next_pow2=8
+        assert_eq!(choose_split_k_raw(108, 40, 128, 20480, true), 8);
+        // Unsupported KV mode (Bf16) is excluded
+        assert_eq!(choose_split_k_raw(108, 40, 128, 20480, false), 1);
+        // Tesla T4 (40 SMs), Qwen3-14B (40 heads): ceil(80/40)=2
+        assert_eq!(choose_split_k_raw(40, 40, 128, 20480, true), 2);
+        // Small head count clamps to SPLITK_MAX (16)
+        assert_eq!(choose_split_k_raw(108, 8, 128, 4096, true), SPLITK_MAX);
+        // Already saturated (num_heads >= 2 * sm_count) -> 1
+        assert_eq!(choose_split_k_raw(16, 32, 128, 4096, true), 1);
+        // Guards: head_dim != 128, max_seq < SPLITK_MIN_SEQ, zero heads/SMs
+        assert_eq!(choose_split_k_raw(108, 40, 64, 4096, true), 1);
+        assert_eq!(choose_split_k_raw(108, 40, 128, 1023, true), 1);
+        assert_eq!(choose_split_k_raw(108, 0, 128, 4096, true), 1);
+        assert_eq!(choose_split_k_raw(0, 40, 128, 4096, true), 1);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_kv_mode_supports_splitk_variants() {
+        use oktin_protocol::KvMode;
+        assert!(kv_mode_supports_splitk(KvMode::K8V4));
+        assert!(kv_mode_supports_splitk(KvMode::Q8));
+        assert!(kv_mode_supports_splitk(KvMode::Turbo));
+        assert!(kv_mode_supports_splitk(KvMode::Affine4));
+        assert!(kv_mode_supports_splitk(KvMode::Affine8));
+        assert!(!kv_mode_supports_splitk(KvMode::Bf16));
     }
 }

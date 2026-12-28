@@ -4890,6 +4890,364 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
     return (int)cudaGetLastError();
 }
 
+// ============================================================================
+// FlashDecoding Split-K single-token decode attention (head_dim == 128, k8v4 & q8)
+// ============================================================================
+
+static constexpr int OKTIN_SPLITK_MAX = 16;
+
+// Stage 1: Each CTA (blockIdx.x = head h, blockIdx.y = split s) scans a tile-aligned
+// KV slice [t_begin, t_end) using 8 warps and writes partial (acc, m, l).
+// For k8v4, the hoisted -8.0f zero-point bias is folded into acc before storing so
+// Stage 2 needs no extra sum_wv buffer. Empty splits unconditionally zero d_split_l.
+template <bool IS_K8V4>
+__global__ void kernel_gqa_attention_kv_splitk_hd128(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const void* __restrict__ v_cache,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ d_split_acc,
+    float* __restrict__ d_split_m,
+    float* __restrict__ d_split_l,
+    int num_heads,
+    int num_kv_heads,
+    const int* __restrict__ d_params, // [token_id, pos, seq_len]
+    float scale,
+    int split_k
+) {
+    constexpr int NUM_WARPS = 8;
+    int h = blockIdx.x;
+    int s = blockIdx.y;
+    int seq_len = d_params[2];
+    size_t ms_idx = (size_t)h * (size_t)split_k + (size_t)s;
+
+    int raw_chunk = (seq_len > 0) ? ((seq_len + split_k - 1) / split_k) : 0;
+    int chunk = ((raw_chunk + 31) / 32) * 32;
+    if (chunk < 32) chunk = 32;
+    int t_begin = s * chunk;
+    if (seq_len <= 0 || t_begin >= seq_len) {
+        if (threadIdx.x == 0) {
+            d_split_m[ms_idx] = -1e30f;
+            d_split_l[ms_idx] = 0.0f;
+        }
+        return;
+    }
+    int t_end = t_begin + chunk;
+    if (t_end > seq_len) t_end = seq_len;
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int kv_stride = num_kv_heads * 128;
+    const float* q_head = q + (size_t)h * 128;
+
+    float4 qv = __ldg(&((const float4*)q_head)[lane]);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float max_w = -1e30f;
+    float sum_w = 0.0f;
+    [[maybe_unused]] float sum_wv = 0.0f;
+    [[maybe_unused]] int v_shift = (lane >> 4) << 2;
+    [[maybe_unused]] int v_lane = lane & 15;
+
+    for (int t = t_begin + warp_id; t < t_end; t += NUM_WARPS) {
+        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * 128;
+        size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
+        float ks = __ldg(&k_scales[s_idx]);
+        float vs = __ldg(&v_scales[s_idx]);
+        char4 k4 = __ldg(&((const char4*)k_head)[lane]);
+        float dot = fmaf(qv.x, (float)k4.x, 0.0f);
+        dot = fmaf(qv.y, (float)k4.y, dot);
+        dot = fmaf(qv.z, (float)k4.z, dot);
+        dot = fmaf(qv.w, (float)k4.w, dot);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * (ks * scale);
+        float new_max = fmaxf(max_w, score);
+        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
+        float exp_cur = __expf(score - new_max);
+        float ev = exp_cur * vs;
+        if constexpr (IS_K8V4) {
+            int v_stride = num_kv_heads * 64;
+            const uint8_t* v_head = ((const uint8_t*)v_cache) + (size_t)t * v_stride + (size_t)kv_h * 64;
+            uint32_t pk = __ldg(&((const uint32_t*)v_head)[v_lane]) >> v_shift;
+            a0 = fmaf(ev, (float)(pk & 0x0Fu), a0 * exp_old);
+            a1 = fmaf(ev, (float)((pk >> 8) & 0x0Fu), a1 * exp_old);
+            a2 = fmaf(ev, (float)((pk >> 16) & 0x0Fu), a2 * exp_old);
+            a3 = fmaf(ev, (float)((pk >> 24) & 0x0Fu), a3 * exp_old);
+            sum_wv = fmaf(sum_wv, exp_old, ev);
+        } else {
+            const int8_t* v_head = ((const int8_t*)v_cache) + (size_t)t * kv_stride + (size_t)kv_h * 128;
+            char4 v4 = __ldg(&((const char4*)v_head)[lane]);
+            a0 = fmaf(ev, (float)v4.x, a0 * exp_old);
+            a1 = fmaf(ev, (float)v4.y, a1 * exp_old);
+            a2 = fmaf(ev, (float)v4.z, a2 * exp_old);
+            a3 = fmaf(ev, (float)v4.w, a3 * exp_old);
+        }
+        sum_w = fmaf(sum_w, exp_old, exp_cur);
+        max_w = new_max;
+    }
+
+    __shared__ float s_max[NUM_WARPS];
+    __shared__ float s_sum[NUM_WARPS];
+    [[maybe_unused]] __shared__ float s_sum_wv[NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][128];
+    if (lane == 0) {
+        s_max[warp_id] = max_w;
+        s_sum[warp_id] = sum_w;
+        if constexpr (IS_K8V4) {
+            s_sum_wv[warp_id] = sum_wv;
+        }
+    }
+    int base_d = lane << 2;
+    s_acc[warp_id][base_d] = a0;
+    s_acc[warp_id][base_d + 1] = a1;
+    s_acc[warp_id][base_d + 2] = a2;
+    s_acc[warp_id][base_d + 3] = a3;
+    __syncthreads();
+
+    if (tid < 128) {
+        float g_max = -1e30f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        [[maybe_unused]] float g_sum_wv = 0.0f;
+        float g_acc = 0.0f;
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                float alpha = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * alpha;
+                if constexpr (IS_K8V4) {
+                    g_sum_wv += s_sum_wv[w] * alpha;
+                }
+                g_acc += s_acc[w][tid] * alpha;
+            }
+        }
+        if constexpr (IS_K8V4) {
+            g_acc -= 8.0f * g_sum_wv;
+        }
+        d_split_acc[ms_idx * 128 + tid] = g_acc;
+        if (tid == 0) {
+            d_split_m[ms_idx] = g_max;
+            d_split_l[ms_idx] = g_sum;
+        }
+    }
+}
+
+// Stage 2: Reduces across split_k partial results per head (128 threads = 4 warps).
+// Shared by both q8 and k8v4; optionally fuses Q8_G64 output packing via oktin_attn_pack_q8_g64.
+template <bool FUSE_Q8>
+__global__ void kernel_gqa_attention_kv_splitk_reduce_hd128(
+    const float* __restrict__ d_split_acc,
+    const float* __restrict__ d_split_m,
+    const float* __restrict__ d_split_l,
+    float* __restrict__ out,
+    int2* __restrict__ out_pairs,
+    float* __restrict__ out_scales,
+    float* __restrict__ out_bias,
+    int split_k
+) {
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    size_t base_idx = (size_t)h * (size_t)split_k;
+
+    float g_max = -1e30f;
+    for (int s = 0; s < split_k; ++s) {
+        float ls = __ldg(&d_split_l[base_idx + s]);
+        float ms = __ldg(&d_split_m[base_idx + s]);
+        if (ls > 0.0f && ms > g_max) g_max = ms;
+    }
+    float g_sum = 0.0f;
+    float g_acc = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        float ls = __ldg(&d_split_l[base_idx + s]);
+        if (ls > 0.0f) {
+            float alpha = __expf(__ldg(&d_split_m[base_idx + s]) - g_max);
+            g_sum += ls * alpha;
+            g_acc += __ldg(&d_split_acc[(base_idx + s) * 128 + tid]) * alpha;
+        }
+    }
+    float out_val = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+    if constexpr (!FUSE_Q8) {
+        out[(size_t)h * 128 + tid] = out_val;
+    } else {
+        __shared__ float s_out[128];
+        oktin_attn_pack_q8_g64(
+            out_val, s_out, out_pairs, out_scales, out_bias, h, tid, tid >> 5, tid & 31, 128
+        );
+    }
+}
+
+int oktin_cuda_sm_count(void) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    int sm_count = 0;
+    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
+    return sm_count;
+}
+
+int oktin_gqa_attention_kv_k8v4_splitk_g(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const uint8_t* d_v_cache_q4,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    float* d_out,
+    float* d_split_acc,
+    float* d_split_m,
+    float* d_split_l,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale, int split_k
+) {
+    if (head_dim != 128 || split_k < 1 || split_k > OKTIN_SPLITK_MAX ||
+        !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params) ||
+        !oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4) ||
+        d_k_scales == nullptr || d_v_scales == nullptr ||
+        d_out == nullptr || d_split_acc == nullptr || d_split_m == nullptr || d_split_l == nullptr) {
+        return -1;
+    }
+    if (split_k == 1) {
+        return oktin_gqa_attention_kv_k8v4_g(
+            d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+            d_out, num_heads, num_kv_heads, head_dim, d_params, scale
+        );
+    }
+    dim3 grid((unsigned)num_heads, (unsigned)split_k);
+    kernel_gqa_attention_kv_splitk_hd128<true><<<grid, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+        d_split_acc, d_split_m, d_split_l,
+        num_heads, num_kv_heads, d_params, scale, split_k
+    );
+    kernel_gqa_attention_kv_splitk_reduce_hd128<false><<<num_heads, 128, 0, decode_stream()>>>(
+        d_split_acc, d_split_m, d_split_l,
+        d_out, nullptr, nullptr, nullptr, split_k
+    );
+    return (int)cudaGetLastError();
+}
+
+int oktin_gqa_attention_kv_k8v4_q8_splitk_g(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const uint8_t* d_v_cache_q4,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    void* d_out_pairs,
+    float* d_out_scales,
+    float* d_out_bias,
+    float* d_split_acc,
+    float* d_split_m,
+    float* d_split_l,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale, int split_k
+) {
+    if (head_dim != 128 || split_k < 1 || split_k > OKTIN_SPLITK_MAX ||
+        !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params) ||
+        !oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4) ||
+        d_k_scales == nullptr || d_v_scales == nullptr ||
+        d_out_pairs == nullptr || d_out_scales == nullptr || d_out_bias == nullptr ||
+        d_split_acc == nullptr || d_split_m == nullptr || d_split_l == nullptr) {
+        return -1;
+    }
+    if (split_k == 1) {
+        return oktin_gqa_attention_kv_k8v4_q8_g(
+            d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+            d_out_pairs, d_out_scales, d_out_bias, num_heads, num_kv_heads, head_dim, d_params, scale
+        );
+    }
+    dim3 grid((unsigned)num_heads, (unsigned)split_k);
+    kernel_gqa_attention_kv_splitk_hd128<true><<<grid, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+        d_split_acc, d_split_m, d_split_l,
+        num_heads, num_kv_heads, d_params, scale, split_k
+    );
+    kernel_gqa_attention_kv_splitk_reduce_hd128<true><<<num_heads, 128, 0, decode_stream()>>>(
+        d_split_acc, d_split_m, d_split_l,
+        nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias, split_k
+    );
+    return (int)cudaGetLastError();
+}
+
+int oktin_gqa_attention_kv_q8_splitk_g(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const int8_t* d_v_cache_q8,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    float* d_out,
+    float* d_split_acc,
+    float* d_split_m,
+    float* d_split_l,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale, int split_k
+) {
+    if (head_dim != 128 || split_k < 1 || split_k > OKTIN_SPLITK_MAX ||
+        !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params) ||
+        !oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8) ||
+        d_k_scales == nullptr || d_v_scales == nullptr ||
+        d_out == nullptr || d_split_acc == nullptr || d_split_m == nullptr || d_split_l == nullptr) {
+        return -1;
+    }
+    if (split_k == 1) {
+        return oktin_gqa_attention_kv_q8_g(
+            d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+            d_out, num_heads, num_kv_heads, head_dim, d_params, scale
+        );
+    }
+    dim3 grid((unsigned)num_heads, (unsigned)split_k);
+    kernel_gqa_attention_kv_splitk_hd128<false><<<grid, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+        d_split_acc, d_split_m, d_split_l,
+        num_heads, num_kv_heads, d_params, scale, split_k
+    );
+    kernel_gqa_attention_kv_splitk_reduce_hd128<false><<<num_heads, 128, 0, decode_stream()>>>(
+        d_split_acc, d_split_m, d_split_l,
+        d_out, nullptr, nullptr, nullptr, split_k
+    );
+    return (int)cudaGetLastError();
+}
+
+int oktin_gqa_attention_kv_q8_q8_splitk_g(
+    const float* d_q,
+    const int8_t* d_k_cache_q8,
+    const int8_t* d_v_cache_q8,
+    const float* d_k_scales,
+    const float* d_v_scales,
+    void* d_out_pairs,
+    float* d_out_scales,
+    float* d_out_bias,
+    float* d_split_acc,
+    float* d_split_m,
+    float* d_split_l,
+    int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale, int split_k
+) {
+    if (head_dim != 128 || split_k < 1 || split_k > OKTIN_SPLITK_MAX ||
+        !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params) ||
+        !oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8) ||
+        d_k_scales == nullptr || d_v_scales == nullptr ||
+        d_out_pairs == nullptr || d_out_scales == nullptr || d_out_bias == nullptr ||
+        d_split_acc == nullptr || d_split_m == nullptr || d_split_l == nullptr) {
+        return -1;
+    }
+    if (split_k == 1) {
+        return oktin_gqa_attention_kv_q8_q8_g(
+            d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+            d_out_pairs, d_out_scales, d_out_bias, num_heads, num_kv_heads, head_dim, d_params, scale
+        );
+    }
+    dim3 grid((unsigned)num_heads, (unsigned)split_k);
+    kernel_gqa_attention_kv_splitk_hd128<false><<<grid, 256, 0, decode_stream()>>>(
+        d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+        d_split_acc, d_split_m, d_split_l,
+        num_heads, num_kv_heads, d_params, scale, split_k
+    );
+    kernel_gqa_attention_kv_splitk_reduce_hd128<true><<<num_heads, 128, 0, decode_stream()>>>(
+        d_split_acc, d_split_m, d_split_l,
+        nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias, split_k
+    );
+    return (int)cudaGetLastError();
+}
+
 } // extern "C"
 
 // Tiled shared-memory k8v4 FlashAttention for head_dim == 128:
