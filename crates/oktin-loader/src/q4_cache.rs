@@ -192,23 +192,24 @@ pub fn parse_q4_cache_bytes_with_options(
                 io::Error::new(io::ErrorKind::InvalidData, "Truncated scales payload")
             })?;
 
-        if entries.contains_key(&name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Duplicate Q4 cache entry name",
-            ));
+        match entries.entry(name) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Duplicate Q4 cache entry name",
+                ));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(EntrySpan {
+                    out_dim,
+                    in_dim,
+                    q4_offset,
+                    q4_len,
+                    scales_offset,
+                    scales_len,
+                });
+            }
         }
-        entries.insert(
-            name,
-            EntrySpan {
-                out_dim,
-                in_dim,
-                q4_offset,
-                q4_len,
-                scales_offset,
-                scales_len,
-            },
-        );
     }
 
     Ok((version, metadata, entries))

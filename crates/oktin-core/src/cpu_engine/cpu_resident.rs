@@ -85,12 +85,20 @@ pub fn advise_layer_slice_willneed(
     layer_tensors: &[&str],
 ) -> usize {
     let avail_mb = oktin_hw::available_ram_mb();
+    if avail_mb < WILLNEED_MIN_AVAIL_RAM_MB {
+        return 0;
+    }
+    let entry_sizes: std::collections::HashMap<&str, u64> = loader
+        .tensor_entries()
+        .iter()
+        .map(|e| (e.name.as_str(), e.byte_len as u64))
+        .collect();
     let layer_bytes: u64 = layer_tensors
         .iter()
-        .filter_map(|&name| loader.tensor_entries().iter().find(|e| e.name == name))
-        .map(|e| e.byte_len as u64)
+        .filter_map(|&name| entry_sizes.get(name).copied())
         .sum();
-    let required_mb = WILLNEED_MIN_AVAIL_RAM_MB.max((layer_bytes / (1024 * 1024)).saturating_mul(2));
+    let required_mb = WILLNEED_MIN_AVAIL_RAM_MB
+        .max(layer_bytes.div_ceil(1024 * 1024).saturating_mul(2));
     if avail_mb < required_mb {
         return 0;
     }

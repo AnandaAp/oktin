@@ -340,8 +340,10 @@ impl ResidentCudaEngine {
 
         let split_k_long = choose_split_k(&cfg, kv_quant);
         let (d_split_acc, d_split_m, d_split_l) = if split_k_long > 1 {
-            let oom = || CudaError::OutOfMemory {
-                requested_mb: u64::MAX,
+            let oom_bytes = |bytes_u128: u128| CudaError::OutOfMemory {
+                requested_mb: bytes_u128
+                    .div_ceil(1024 * 1024)
+                    .min(u64::MAX as u128) as u64,
                 usable_mb: 0,
             };
             let acc_bytes = cfg
@@ -349,12 +351,23 @@ impl ResidentCudaEngine {
                 .checked_mul(split_k_long)
                 .and_then(|v| v.checked_mul(cfg.head_dim))
                 .and_then(|v| v.checked_mul(4))
-                .ok_or_else(oom)?;
+                .ok_or_else(|| {
+                    let req = (cfg.num_heads as u128)
+                        .saturating_mul(split_k_long as u128)
+                        .saturating_mul(cfg.head_dim as u128)
+                        .saturating_mul(4);
+                    oom_bytes(req)
+                })?;
             let ml_bytes = cfg
                 .num_heads
                 .checked_mul(split_k_long)
                 .and_then(|v| v.checked_mul(4))
-                .ok_or_else(oom)?;
+                .ok_or_else(|| {
+                    let req = (cfg.num_heads as u128)
+                        .saturating_mul(split_k_long as u128)
+                        .saturating_mul(4);
+                    oom_bytes(req)
+                })?;
             (
                 Some(DeviceBuf::alloc(acc_bytes)?),
                 Some(DeviceBuf::alloc(ml_bytes)?),
