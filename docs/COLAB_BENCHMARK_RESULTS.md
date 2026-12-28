@@ -131,3 +131,66 @@ Upstream `3ce4a5f` switched `[profile.release]` to `opt-level = "z"` while keepi
 - At short context (`34` tok), A100 scales decode **`3.22×`** (`29.73` → **`95.66 tok/s`**).
 - At prefill (`10,386` tok), A100 scales **`4.78×`** (`100.2 s` → **`21.0 s`**).
 - At long-context decode (`10,386` tok `k8v4`), A100 only gains **`+28.9%`** (`12.37` → **`15.94 tok/s`**) because single-token decode attention is not using FlashDecoding / Split-K partitioning across A100's `108` SMs (only `40` Q heads launch concurrently, leaving ~63% of SMs idle while scanning `10,386` tokens).
+
+---
+
+## 7. PR 1 & PR 3a Live CUDA Verification (Tesla T4 `sm_75`, CUDA `13.0`)
+
+- **Isolated `oktin-cuda --features cuda` tests:**
+  - `perf/pr-1-flashdecoding-splitk` (`1b66891`): **`22 passed; 0 failed; 1 ignored`** (`2.02 s`).
+  - `perf/pr-3a-pinned-upload` (`67d2732`): **`20 passed; 0 failed; 1 ignored`** (`2.18 s`).
+- **PR 1 Linux `sm_75` stripped binary size (`1b66891`):** **`1,849,824 B`** (`1.764 MiB`, **`-37,612 B` / `36.7 KiB` under** `1.800 MiB`).
+- **PR 1 FlashDecoding Split-K end-to-end (`Qwen/Qwen3-1.7B`, `--ctx 20480`, `k8v4`):**
+
+| Build | Prompt Tokens | KV Mode | TTFT | Decode TPS | Recall |
+| :--- | ---: | :--- | ---: | ---: | :--- |
+| Baseline (`288df8a`, no Split-K) | `20,352` | `k8v4` | `64.8 s` | `18.53 tok/s` | Exact (`ORCHID-4826`) |
+| **`PR 1` (`1b66891`, Split-K)** | **`17,352`** | **`k8v4`** | **`45.76 s`** | **`68.16 tok/s`** (`~3.68×`) | Exact (`ALPHA_CODE=ZEBRA-7391`) |
+
+- **Compute units:** `oktin-t4` stopped cleanly (`Active assignments: 0`, balance `184.25` CU).
+
+---
+
+## 8. PR 0–4 CPU & CUDA Verification Matrix (Windows 11 + MX130 `sm_50`)
+
+- **Hardware:** `8` logical cores (`avx2`, `fma`, `f16c`, `sse4.2`), `16,261 MB` RAM, NVIDIA GeForce MX130 (`sm_50`, `3` SMs, `2,048 MiB` VRAM / `~1,469–1,490 MiB` usable, `40.1 GB/s` theoretical BW, driver `582.78`).
+- **Toolchain:** Visual Studio 2022 (`17.14`) + CUDA `12.9` (`OKTIN_CUDA_ARCH=sm_50`), `cargo test --locked`.
+- **Model:** `qwen3-1.7b` (`28` layers, `hidden=2048`, `heads=16/8`, `head_dim=128`, `Q4_G64 = 1029.5 MiB`).
+
+| Branch | Commit | CPU Tests (`core/quant/loader/daemon`) | CUDA `sm_50` Tests | `oktin-daemon --features cuda` |
+| :--- | :--- | :--- | :--- | :--- |
+| `perf/pr-0-load-timing-telemetry` | `ba26ee9` | `104 passed, 0 failed` | `18 passed, 0 failed`* | Pass |
+| `perf/pr-1-flashdecoding-splitk` | `1b66891` | `102 passed, 0 failed` | `21 passed, 0 failed`* | Pass |
+| `perf/pr-2-simd-q4-quantize` | `e7ece92` | `104 passed, 0 failed` | `18 passed, 0 failed`* | Pass |
+| `perf/pr-3a-pinned-upload` | `91bb89e` | `102 passed, 0 failed` | `19 passed, 0 failed`* | Pass |
+| `perf/pr-3b-async-q4-cache-writer` | `de0120c` | `105 passed, 0 failed` | `18 passed, 0 failed`* | Pass |
+| `perf/pr-4-cpu-madv-willneed` | `68f5a34` | `103 passed, 0 failed` | `18 passed, 0 failed`* | Pass |
+
+*\*Pre-existing `tests::test_rem07_sm_version_l2_reset_and_multi_seq_pool` asserts `maj >= 6` and was skipped on Maxwell `sm_50`.*
+
+### End-to-End CPU Benchmarks (`qwen3-1.7b`, `--no-cache --ctx 2048`, `512` tok)
+
+| Build | Cold Load (`wall_ready`) | Speedup vs Baseline | TTFT | Decode TPS | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `baseline` (`ba62087`) | `31,017 ms` | `1.00×` | `597.5 ms` | `13.70 tok/s` | `5,101 MiB` |
+| `PR 0` (`OKTIN_LOAD_TIMING=1`) | `28,543 ms` | `1.09×` | `565.8 ms` | `15.49 tok/s` | `5,102 MiB` |
+| **`PR 2` (SIMD Q4 Quantize)** | **`1,872 ms`** | **`~16.57×`** | `679.8 ms` | `14.76 tok/s` | `5,099 MiB` |
+| `PR 4` (`MADV_WILLNEED`) | `28,238 ms` | `1.10×` | `592.3 ms` | `15.09 tok/s` | `5,102 MiB` |
+
+### End-to-End GPU MX130 Benchmarks (`qwen3-1.7b`, `k8v4`, `--ctx 2048`, `28/28` GPU layers, `1,117 MiB` VRAM)
+
+| Scenario / Build | `wall_ready` | `CUDA engine ready` | TTFT | Decode TPS (`309` tok) |
+| :--- | ---: | ---: | ---: | ---: |
+| `baseline` (Cold `--no-cache`) | `8,884 ms` | `7,767 ms` | — | — |
+| **`PR 2` (Cold `--no-cache`)** | **`2,756 ms`** | **`1,767 ms` (`~4.40×`)** | **`412.7 ms`** | **`31.47 tok/s`** |
+| `baseline` (Warm `.oktin`) | `3,783 ms` | `2,785 ms` | — | — |
+| `PR 0` (Warm, `OKTIN_LOAD_TIMING=1`) | `2,307 ms` | `1,449 ms` | — | — |
+| **`PR 3a` (Warm, Pinned H2D)** | **`2,307 ms`** | **`1,295 ms` (`~2.15×`)** | **`408.2 ms`** | `19.46 tok/s`* |
+| `PR 3b` (Warm, Async Cache Writer) | `2,790 ms` | `1,625 ms` | `417.5 ms` | `20.09 tok/s`* |
+
+*\*Laptop MX130 thermal-throttled mid-generation on back-to-back runs (`26–28.6 tok/s` initial → `928 MHz` core / `800 MHz` mem).*
+
+### PR 1 Microbenchmark & Long-Context (`sm_50`, MX130)
+- `K8V4` (`H=16, KV=2, D=128`): `8K` `1,190.9 → 885.4 µs` (**`1.34×`**), `16K` `2,086.6 → 1,693.7 µs` (**`1.23×`**), `32K` `4,140.0 → 3,397.4 µs` (**`1.22×`**, `max_err 5.22e-7`).
+- `Q8` (`H=16, KV=2, D=128`): `32K` `5,186.3 → 3,897.6 µs` (**`1.33×`**, `max_err 8.34e-6`).
+- End-to-end `qwen3-1.7b` `k8v4` `28/28` GPU layers: `ctx=2048` `29.76 tok/s` (`1,117 MiB`), `ctx=4096` `TTFT 34.40 s` / `9.63 tok/s` (`1,204 MiB`), `ctx=8192` `TTFT 73.39 s` / `8.64 tok/s` (`1,379 MiB` / `1,432 MiB` `nvidia-smi`).
