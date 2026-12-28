@@ -167,6 +167,13 @@ pub fn load_resident_cuda_with_options_and_label(
     let mut final_norm_w_slot: Option<DeviceBuf> = None;
     let mut lm_head_w_slot: Option<DeviceWeight> = None;
     let mut score_head_slot: Option<(DeviceWeight, usize)> = None;
+    // Only prefetch raw SafeTensors on cold loads; warm `.oktin` cache hits skip raw weights.
+    let advise_safetensors = q4_cache.is_none();
+    let layer_tensors = if advise_safetensors {
+        oktin_core::cpu_engine::index_tensors_by_layer(entries, n_layers)
+    } else {
+        Vec::new()
+    };
     let mut layers: Vec<ResidentLayerWeights> = Vec::with_capacity(gpu_layers);
     let (hidden, vocab, rms_eps, rope_theta, q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim) = {
         let uploader =
@@ -461,13 +468,6 @@ pub fn load_resident_cuda_with_options_and_label(
     });
 
 
-    // Only prefetch raw SafeTensors on cold loads; warm `.oktin` cache hits skip raw weights.
-    let advise_safetensors = q4_cache.is_none();
-    let layer_tensors = if advise_safetensors {
-        oktin_core::cpu_engine::index_tensors_by_layer(entries, n_layers)
-    } else {
-        Vec::new()
-    };
     if advise_safetensors && n_layers > 0 {
         oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[0]);
     }
