@@ -810,7 +810,14 @@ mod pr3a_pinned_upload_tests {
         uploader.sync().expect("sync after upload");
 
         let mut got = vec![0.0f32; n_f32];
-        d_buf.download_f32(&mut got).expect("download_f32");
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                got.as_mut_ptr() as *mut c_void,
+                d_buf.as_ptr(),
+                got.len() * 4,
+            )
+        };
+        assert_eq!(rc, 0, "oktin_cuda_memcpy_d2h failed with {rc}");
         assert_eq!(got, expected);
     }
 }
