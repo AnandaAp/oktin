@@ -404,6 +404,134 @@ impl Drop for Q4CacheWriter {
     }
 }
 
+
+/// Bounded queue depth for [`AsyncQ4CacheWriter`]. Caps peak in-flight RAM while overlapping
+/// disk I/O + FNV-1a checksum hashing with CPU quantization and GPU H2D uploads.
+pub const ASYNC_Q4_CACHE_QUEUE_DEPTH: usize = 3;
+
+struct OwnedQ4CacheEntry {
+    name: String,
+    out_dim: usize,
+    in_dim: usize,
+    q4_data: Vec<u8>,
+    scales_bf16: Vec<u8>,
+}
+
+enum AsyncWriterMsg {
+    Entry(OwnedQ4CacheEntry),
+    Finish,
+}
+
+/// Background-threaded `.oktin` v2 cache writer with bounded channel backpressure, explicit thread
+/// join, error propagation, and atomic `write -> flush -> sync_all -> rename` finalization.
+///
+/// If dropped without calling [`Self::finish`], the worker exits cleanly and deletes the partial
+/// temporary file so no corrupt `.oktin` cache is ever published.
+pub struct AsyncQ4CacheWriter {
+    tx: Option<std::sync::mpsc::SyncSender<AsyncWriterMsg>>,
+    handle: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+impl AsyncQ4CacheWriter {
+    pub fn create(path: &Path, fingerprint: u64, metadata: Q4CacheMetadata) -> io::Result<Self> {
+        Self::create_with_depth(path, fingerprint, metadata, ASYNC_Q4_CACHE_QUEUE_DEPTH)
+    }
+
+    pub fn create_with_depth(
+        path: &Path,
+        fingerprint: u64,
+        metadata: Q4CacheMetadata,
+        queue_depth: usize,
+    ) -> io::Result<Self> {
+        let mut inner = Q4CacheWriter::create(path, fingerprint, metadata)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncWriterMsg>(queue_depth.max(1));
+        let handle = std::thread::Builder::new()
+            .name("oktin-q4-cache-writer".to_string())
+            .spawn(move || -> io::Result<()> {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        AsyncWriterMsg::Entry(e) => {
+                            let borrowed = Q4CacheEntry {
+                                name: e.name.as_str(),
+                                out_dim: e.out_dim,
+                                in_dim: e.in_dim,
+                                q4_data: &e.q4_data,
+                                scales_bf16: &e.scales_bf16,
+                            };
+                            inner.write_entry(&borrowed)?;
+                        }
+                        AsyncWriterMsg::Finish => {
+                            return inner.finish();
+                        }
+                    }
+                }
+                // Channel closed without Finish (e.g. loader aborted): drop `inner` to delete tmp file.
+                Ok(())
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    pub fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        self.write_owned(
+            e.name.to_string(),
+            e.out_dim,
+            e.in_dim,
+            e.q4_data.to_vec(),
+            e.scales_bf16.to_vec(),
+        )
+    }
+
+    pub fn write_owned(
+        &mut self,
+        name: String,
+        out_dim: usize,
+        in_dim: usize,
+        q4_data: Vec<u8>,
+        scales_bf16: Vec<u8>,
+    ) -> io::Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("AsyncQ4CacheWriter already finished"))?;
+        tx.send(AsyncWriterMsg::Entry(OwnedQ4CacheEntry {
+            name,
+            out_dim,
+            in_dim,
+            q4_data,
+            scales_bf16,
+        }))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "AsyncQ4CacheWriter worker stopped"))
+    }
+
+    /// Signals completion, explicitly joins the background writer thread, and returns its I/O result.
+    pub fn finish(mut self) -> io::Result<()> {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AsyncWriterMsg::Finish);
+        }
+        if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(io::Error::other("AsyncQ4CacheWriter worker thread panicked")),
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for AsyncQ4CacheWriter {
+    fn drop(&mut self) {
+        // Close channel first so worker exits without finalizing, then join to guarantee tmp cleanup.
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub fn save_q4_cache(
     path: &Path,
     fingerprint: u64,
@@ -631,6 +759,111 @@ mod tests {
         }
         assert!(!tmp_path.exists());
         assert!(!aborted_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_roundtrip_and_sync_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin-async-q4-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sync_path = dir.join("sync.oktin");
+        let async_path = dir.join("async.oktin");
+        let fp = compute_fingerprint("test-async-parity", 4096, 2);
+        let meta = Q4CacheMetadata {
+            hadamard_block: 64,
+            inverse_folded: true,
+            quant_recipe_version: 2,
+            kl_mean: 0.0125,
+            ppl_delta: 0.05,
+        };
+        let q4_a = vec![0xA5u8; 256];
+        let sc_a = vec![0x3Cu8; 16];
+        let q4_b = vec![0x5Au8; 512];
+        let sc_b = vec![0x3Du8; 32];
+        let entries = [
+            Q4CacheEntry {
+                name: "model.layers.0.self_attn.q_proj.weight",
+                out_dim: 16,
+                in_dim: 32,
+                q4_data: &q4_a,
+                scales_bf16: &sc_a,
+            },
+            Q4CacheEntry {
+                name: "model.layers.0.mlp.gate_proj.weight",
+                out_dim: 32,
+                in_dim: 32,
+                q4_data: &q4_b,
+                scales_bf16: &sc_b,
+            },
+        ];
+
+        save_q4_cache_with_metadata(&sync_path, fp, &entries, meta).unwrap();
+
+        let mut aw = AsyncQ4CacheWriter::create(&async_path, fp, meta).unwrap();
+        for e in &entries {
+            aw.write_entry(e).unwrap();
+        }
+        aw.finish().unwrap();
+
+        let sync_bytes = fs::read(&sync_path).unwrap();
+        let async_bytes = fs::read(&async_path).unwrap();
+        assert_eq!(sync_bytes, async_bytes, "async .oktin must match sync byte-for-byte");
+
+        let mmap = Q4CacheMmap::open_verified(&async_path, fp).unwrap();
+        assert_eq!(mmap.len(), 2);
+        assert_eq!(mmap.metadata(), meta);
+        let (od, id, q, s) = mmap.get("model.layers.0.mlp.gate_proj.weight").unwrap();
+        assert_eq!((od, id), (32, 32));
+        assert_eq!(q, &q4_b[..]);
+        assert_eq!(s, &sc_b[..]);
+
+        // Verify no stray .tmp files left behind
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "no .tmp files should remain after finish()");
+
+        drop(mmap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_drop_aborts_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin-async-q4-abort-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let final_path = dir.join("aborted.oktin");
+        let fp = compute_fingerprint("test-async-abort", 1024, 1);
+
+        {
+            let mut aw =
+                AsyncQ4CacheWriter::create(&final_path, fp, Q4CacheMetadata::default()).unwrap();
+            aw.write_entry(&Q4CacheEntry {
+                name: "partial.weight",
+                out_dim: 8,
+                in_dim: 64,
+                q4_data: &[0x11u8; 256],
+                scales_bf16: &[0x3Cu8; 16],
+            })
+            .unwrap();
+            // Drop without calling finish()
+        }
+
+        assert!(!final_path.exists(), "aborted cache must not be renamed to final path");
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "aborted cache must remove temporary file on drop");
 
         let _ = fs::remove_dir_all(&dir);
     }

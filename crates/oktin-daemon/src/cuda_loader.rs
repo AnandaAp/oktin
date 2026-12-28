@@ -117,7 +117,7 @@ pub fn load_resident_cuda_with_options_and_label(
     gpu_progress_label: &'static str,
 ) -> Result<ResidentCudaEngine, String> {
     use oktin_loader::q4_cache::{
-        Q4CacheEntry, Q4CacheMetadata, Q4CacheMmap, Q4CacheWriter, compute_fingerprint,
+        AsyncQ4CacheWriter, Q4CacheEntry, Q4CacheMetadata, Q4CacheMmap, compute_fingerprint,
         default_q4_cache_dir,
     };
 
@@ -141,10 +141,10 @@ pub fn load_resident_cuda_with_options_and_label(
         }
         _ => None,
     };
-    let cache_writer: std::cell::RefCell<Option<Q4CacheWriter>> =
+    let cache_writer: std::cell::RefCell<Option<AsyncQ4CacheWriter>> =
         std::cell::RefCell::new(match (cache_fp, cache_path.as_ref(), q4_cache.is_none()) {
             (Some(fp), Some(path), true) => {
-                Q4CacheWriter::create(path, fp, Q4CacheMetadata::default()).ok()
+                AsyncQ4CacheWriter::create(path, fp, Q4CacheMetadata::default()).ok()
             }
             _ => None,
         });
@@ -522,8 +522,15 @@ pub fn load_resident_cuda_with_options_and_label(
         max_seq,
     };
 
-    if let Some(writer) = cache_writer.into_inner() {
-        let _ = writer.finish();
+    if let Some(writer) = cache_writer.into_inner()
+        && let Err(err) = writer.finish()
+    {
+        oktin_protocol::oktin_log!(
+            Warn,
+            "oktin-daemon",
+            "q4_cache_write_failed",
+            "async Q4 cache finalization failed (non-fatal, partial cache cleaned): {err}"
+        );
     }
     if let Some(cache) = q4_cache {
         cache.evict_all();
