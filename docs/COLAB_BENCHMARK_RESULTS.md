@@ -194,3 +194,31 @@ Upstream `3ce4a5f` switched `[profile.release]` to `opt-level = "z"` while keepi
 - `K8V4` (`H=16, KV=2, D=128`): `8K` `1,190.9 → 885.4 µs` (**`1.34×`**), `16K` `2,086.6 → 1,693.7 µs` (**`1.23×`**), `32K` `4,140.0 → 3,397.4 µs` (**`1.22×`**, `max_err 5.22e-7`).
 - `Q8` (`H=16, KV=2, D=128`): `32K` `5,186.3 → 3,897.6 µs` (**`1.33×`**, `max_err 8.34e-6`).
 - End-to-end `qwen3-1.7b` `k8v4` `28/28` GPU layers: `ctx=2048` `29.76 tok/s` (`1,117 MiB`), `ctx=4096` `TTFT 34.40 s` / `9.63 tok/s` (`1,204 MiB`), `ctx=8192` `TTFT 73.39 s` / `8.64 tok/s` (`1,379 MiB` / `1,432 MiB` `nvidia-smi`).
+
+---
+
+## 9. Colab L4 (`sm_89`) — `perf/all-combined` (`769e214`) on `Qwen/Qwen3-14B`
+
+Environment: `NVIDIA L4` (`sm_89`, `22,052 MiB` usable VRAM), `12` logical cores (`avx512f`, `avx512vnni`, `avx2`, `fma`, `f16c`), `54,229 MB` RAM (`38,741–38,838 MB` hot budget), `40/40` GPU layers, `Q4_G64 (in-situ)`. `PULL_ELAPSED_S=485.9`.
+
+| Scenario | `.ctx` | KV Mode | Prompt / Output | Engine Ready | TTFT | Decode TPS | Peak VRAM | Power / Temp | Recall |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `SHORT_DEFAULT_CTX` (cold) | `2048` | `bf16` | `34 / 246 tok` | `86,676 ms` | `94.74 ms` | `29.22 tok/s` | `8,614.0 MiB` | `68.3 W` / `53.0 C` | — |
+| `LONG_CTX_20480_K8V4` (warm) | `20480` | `k8v4` | `10,386 / 25 tok` | `8,788 ms` | `36,810.69 ms` | **`21.64 tok/s`** | `9,600.0 MiB` | `71.1 W` / `68.0 C` | `OMEGA_CODE=FALCON-9152` ✅ |
+
+### Cross-GPU Comparison (`Qwen/Qwen3-14B`)
+
+| Metric | T4 `ba62087` (no PR 0–4) | A100 `ba62087` (no PR 0–4) | **L4 `769e214` (`perf/all-combined`)** |
+| :--- | ---: | ---: | ---: |
+| Cold Load (`ctx=2048`, `bf16`) | `211.0 s` | `45.0 s` | **`86.7 s`** (`~2.44×` vs T4) |
+| Short TTFT (`ctx=2048`) | `313.56 ms` | `93.68 ms` | **`94.74 ms`** |
+| Short Decode (`ctx=2048`) | `29.73 tok/s` | `95.66 tok/s` | **`29.22 tok/s`** |
+| Warm Load (`ctx=20480`, `k8v4`) | `31.8 s` | `2.24 s` | **`8.79 s`** (`cache_hits=282`) |
+| Long TTFT (`10,386` tok) | `100.24 s` | `20.98 s` | **`36.81 s`** (`2.72×` vs T4) |
+| Long Decode (`10,386` tok, `k8v4`) | `12.37 tok/s` | `15.94 tok/s` | **`21.64 tok/s`** (beats A100 w/o Split-K) |
+
+### `cuda_load_timings` Telemetry Notes (PR 0)
+- **Cold (`SHORT_DEFAULT_CTX`):** `mmap_read=0ms quantize=78524ms h2d_upload=1795ms cache_write=5637ms total=86675ms (cache_hits=0 cache_misses=0)`.
+  - `quantize_bf16_to_q4_g64_into` (`crates/oktin-cuda/src/resident/buffers.rs`) already uses `rayon::par_chunks_mut` + AVX2 `quantize_group64_bf16scale`. Because `mmap_read` only times the pointer/slice lookup, cold page faults reading `~29 GB` of BF16 safetensors off the Colab overlay filesystem occur inside the `quantize` loop (`PR 4`'s `MADV_WILLNEED` currently runs only on the CPU load path in `cpu_resident.rs`, not in `cuda_loader.rs`).
+- **Warm (`LONG_CTX_20480_K8V4`):** `mmap_read=0ms quantize=0ms h2d_upload=8318ms cache_write=0ms total=8788ms (cache_hits=282 cache_misses=0)`.
+  - The cold `h2d_upload` (`1,795 ms`) benefits from hot RAM staging right after quantization, whereas the warm `h2d_upload` (`8,318 ms`) absorbs disk page faults reading the `.oktin` cache back via `mmap`.
