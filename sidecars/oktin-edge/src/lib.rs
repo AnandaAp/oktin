@@ -271,6 +271,42 @@ impl EdgeServer {
 
 const MAX_HEADER_COUNT: usize = 128;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// Each embedding input costs a synchronous daemon IPC round-trip; cap the batch.
+const MAX_EMBED_INPUTS: usize = 2048;
+
+/// True if a Host header value names a loopback authority (optional port allowed).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("::1") {
+        return true; // browsers send bare ::1 as the Host for IPv6 loopback
+    }
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed IPv6: [::1] or [::1]:port
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        &rest[..end]
+    } else {
+        // Bare name or host:port (a bare IPv6 without brackets has multiple
+        // colons and is not a valid Host authority; reject it).
+        match host.rsplit_once(':') {
+            Some((h, port))
+                if !h.contains(':')
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                h
+            }
+            _ if host.contains(':') => return false,
+            _ => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
 
 fn handle_http_connection(
     mut stream: TcpStream,
@@ -316,6 +352,7 @@ fn handle_http_connection(
     let mut seen_content_length = false;
     let mut has_transfer_encoding = false;
     let mut has_origin = false;
+    let mut host_header: Option<String> = None;
 
     let mut header_line = String::new();
     let mut header_count: usize = 0;
@@ -385,6 +422,8 @@ fn handle_http_connection(
                 has_transfer_encoding = true;
             } else if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
+            } else if name.eq_ignore_ascii_case("host") {
+                host_header = Some(val.trim().to_string());
             }
         }
     }
@@ -414,6 +453,23 @@ fn handle_http_connection(
             "Forbidden",
             "application/json",
             b"{\"error\":{\"message\":\"cross-origin browser requests blocked in no-auth loopback mode\",\"type\":\"invalid_request_error\",\"code\":\"forbidden\"}}",
+        )?;
+        return Ok(());
+    }
+
+    // DNS-rebind guard: a rebound hostname (evil.com -> 127.0.0.1) is same-origin
+    // for the browser, so no Origin header is sent. In no-auth mode the Host
+    // header must name a loopback authority or the request is rejected.
+    if gw.allow_loopback_no_auth()
+        && is_empty_auth
+        && !host_header.as_deref().is_some_and(is_loopback_host)
+    {
+        write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json",
+            b"{\"error\":{\"message\":\"Host header must be localhost or a loopback address in no-auth mode\",\"type\":\"invalid_request_error\",\"code\":\"forbidden\"}}",
         )?;
         return Ok(());
     }
@@ -2052,6 +2108,16 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        if inputs.len() > MAX_EMBED_INPUTS {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"input array exceeds 2048 items\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
             Ok(c) => c,
             Err(e) => {
@@ -2535,6 +2601,39 @@ mod admission_tests {
         drop(g2);
         drop(g3);
         assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn test_is_loopback_host() {
+        for good in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "127.0.0.1",
+            "127.0.0.1:9",
+            "[::1]",
+            "[::1]:8080",
+            "::1",
+        ] {
+            assert!(is_loopback_host(good), "should accept: {good}");
+        }
+        for bad in [
+            "",
+            "evil.com",
+            "evil.com:8080",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.2",
+            "0.0.0.0",
+            "[::1]evil",
+            "[::2]",
+            "localhost:",
+            "localhost:abc",
+            "localhost:80:90",
+            "foo:bar",
+        ] {
+            assert!(!is_loopback_host(bad), "should reject: {bad}");
+        }
     }
 
     #[test]
