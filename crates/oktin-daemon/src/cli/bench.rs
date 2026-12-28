@@ -282,7 +282,7 @@ pub fn cmd_bench(
                 .map(|i| &line[i..])
                 .unwrap_or(&line);
             if let Some(loaded) = extract_json_string(models_slice, "id")
-                && loaded.eq_ignore_ascii_case(&model)
+                && bench_model_matches_loaded(&loaded, &model)
             {
                 matches_model = true;
             }
@@ -537,6 +537,31 @@ pub fn cmd_bench(
     }
 }
 
+fn bench_model_matches_loaded(loaded: &str, requested: &str) -> bool {
+    if loaded.eq_ignore_ascii_case(requested) {
+        return true;
+    }
+    let req_path = std::path::Path::new(requested);
+    if let Some(file_name) = req_path.file_name().and_then(|s| s.to_str()) {
+        if loaded.eq_ignore_ascii_case(file_name) {
+            return true;
+        }
+        // Handle file paths like `/path/to/qwen3-1.7b/model.safetensors.index.json`
+        if (file_name.ends_with(".safetensors")
+            || file_name.ends_with(".safetensors.index.json")
+            || file_name.ends_with(".oktin"))
+            && let Some(parent_name) = req_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            && loaded.eq_ignore_ascii_case(parent_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +612,24 @@ mod tests {
         assert!((slower.delta_ms - 50.0).abs() < 1e-9);
         assert!((slower.ratio - 0.8).abs() < 1e-9);
         assert!((slower.speedup_pct - (-25.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bench_model_matches_loaded_handles_paths_and_ids() {
+        assert!(bench_model_matches_loaded("qwen3-1.7b", "qwen3-1.7b"));
+        assert!(bench_model_matches_loaded("qwen3-1.7b", "QWEN3-1.7B"));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b"
+        ));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b/model.safetensors.index.json"
+        ));
+        assert!(!bench_model_matches_loaded("qwen3-1.7b", "qwen3-14b"));
+        assert!(!bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-14b/model.safetensors"
+        ));
     }
 }

@@ -163,10 +163,10 @@ pub fn load_resident_cuda_with_options_and_label(
     // Declare GPU weight containers *before* `uploader` so Rust's LIFO drop order
     // guarantees `PinnedH2DUploader::drop` syncs the upload stream before any `DeviceBuf`
     // is freed on an early `?` error path.
-    let mut embed_w_slot: Option<DeviceWeight> = None;
-    let mut final_norm_w_slot: Option<DeviceBuf> = None;
-    let mut lm_head_w_slot: Option<DeviceWeight> = None;
-    let mut score_head_slot: Option<(DeviceWeight, usize)> = None;
+    let embed_w_slot: Option<DeviceWeight>;
+    let final_norm_w_slot: Option<DeviceBuf>;
+    let lm_head_w_slot: Option<DeviceWeight>;
+    let score_head_slot: Option<(DeviceWeight, usize)>;
     // Only prefetch raw SafeTensors on cold loads; warm `.oktin` cache hits skip raw weights.
     let advise_safetensors = q4_cache.is_none();
     let layer_tensors = if advise_safetensors {
