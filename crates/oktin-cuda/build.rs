@@ -252,7 +252,12 @@ fn main() {
     ];
     for (src, dst) in sources {
         let mut cmd = Command::new(&nvcc);
-        cmd.args(["-O3", "--use_fast_math", "-Xfatbin=-compress-all"]);
+        cmd.args([
+            "-O3",
+            "-std=c++17",
+            "--use_fast_math",
+            "-Xfatbin=-compress-all",
+        ]);
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");
         }

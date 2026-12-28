@@ -1826,7 +1826,7 @@ int oktin_gqa_attention_kv_bf16_g(
 
 __device__ __forceinline__ void oktin_attn_pack_q8_g64(
     float out_val,
-    float s_acc0[256],
+    float* s_acc0, // length >= head_dim
     int2* __restrict__ out_pairs,
     float* __restrict__ out_scales,
     float* __restrict__ out_bias,
@@ -3704,9 +3704,9 @@ __global__ void kernel_gqa_attention_kv_hd128_g_impl(
     float scale
 ) {
     constexpr int NUM_WARPS = 8;
-    int seq_len = d_params[2];
     int h = blockIdx.x;
     if (h >= num_heads) return;
+    int seq_len = d_params[2];
 
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
@@ -3734,6 +3734,7 @@ __global__ void kernel_gqa_attention_kv_hd128_g_impl(
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
         }
+        // Factor ks out of the dot loop (minor FP32 reassociation vs per-element k * ks).
         float score = dot * (ks * scale);
         float new_max = fmaxf(max_w, score);
         float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
@@ -3820,10 +3821,16 @@ __global__ void kernel_gqa_attention_kv_quant_generic_impl(
     int is_k8v4
 );
 
+// For head_dim == 128, row/head strides are multiples of 512 B (q), 128 B (k/v q8), and 64 B (v q4),
+// so base-pointer alignment guarantees aligned float4/char4/uchar4 loads for every head and token.
 static inline bool oktin_hd128_vec_aligned(const float* d_q, const int8_t* d_k, const void* d_v) {
     return (((uintptr_t)d_q & 15u) == 0) &&
            (((uintptr_t)d_k & 3u) == 0) &&
            (((uintptr_t)d_v & 3u) == 0);
+}
+
+static inline bool oktin_valid_gqa_args(int num_heads, int num_kv_heads, const int* d_params) {
+    return num_heads > 0 && num_kv_heads > 0 && (num_heads % num_kv_heads) == 0 && d_params != nullptr;
 }
 
 extern "C" {
@@ -3837,7 +3844,7 @@ int oktin_gqa_attention_kv_q8_g(
     float* d_out,
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
-    if (head_dim <= 0 || head_dim > 256) return -1;
+    if (head_dim <= 0 || head_dim > 256 || !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params)) return -1;
     if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
         kernel_gqa_attention_kv_hd128_g_impl<false, false><<<num_heads, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -3865,7 +3872,7 @@ int oktin_gqa_attention_kv_q8_q8_g(
     float* d_out_bias,
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
-    if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0) return -1;
+    if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0 || !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params)) return -1;
     if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
         kernel_gqa_attention_kv_hd128_g_impl<true, false><<<num_heads, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -4406,9 +4413,9 @@ __global__ void kernel_gqa_attention_kv_quant_generic_impl(
 ) {
     constexpr int NUM_WARPS = 8;
     constexpr int MAX_ITEMS = 8;
-    int seq_len = d_params[2];
     int h = blockIdx.x;
     if (h >= num_heads) return;
+    int seq_len = d_params[2];
 
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
@@ -4444,6 +4451,7 @@ __global__ void kernel_gqa_attention_kv_quant_generic_impl(
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
         }
+        // Factor ks out of the dot loop (minor FP32 reassociation vs per-element k * ks).
         float score = dot * (ks * scale);
         float new_max = fmaxf(max_w, score);
         float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
@@ -4512,7 +4520,7 @@ int oktin_gqa_attention_kv_k8v4_g(
     float* d_out,
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
-    if (head_dim <= 0 || head_dim > 256) return -1;
+    if (head_dim <= 0 || head_dim > 256 || (head_dim & 1) != 0 || !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params)) return -1;
     if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4)) {
         kernel_gqa_attention_kv_hd128_g_impl<false, true><<<num_heads, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
@@ -4540,7 +4548,7 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
     float* d_out_bias,
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
-    if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0) return -1;
+    if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0 || !oktin_valid_gqa_args(num_heads, num_kv_heads, d_params)) return -1;
     if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4)) {
         kernel_gqa_attention_kv_hd128_g_impl<true, true><<<num_heads, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
