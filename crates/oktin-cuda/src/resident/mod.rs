@@ -340,8 +340,21 @@ impl ResidentCudaEngine {
 
         let split_k_long = choose_split_k(&cfg, kv_quant);
         let (d_split_acc, d_split_m, d_split_l) = if split_k_long > 1 {
-            let acc_bytes = cfg.num_heads * split_k_long * cfg.head_dim * 4;
-            let ml_bytes = cfg.num_heads * split_k_long * 4;
+            let oom = || CudaError::OutOfMemory {
+                requested_mb: u64::MAX,
+                usable_mb: 0,
+            };
+            let acc_bytes = cfg
+                .num_heads
+                .checked_mul(split_k_long)
+                .and_then(|v| v.checked_mul(cfg.head_dim))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(oom)?;
+            let ml_bytes = cfg
+                .num_heads
+                .checked_mul(split_k_long)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(oom)?;
             (
                 Some(DeviceBuf::alloc(acc_bytes)?),
                 Some(DeviceBuf::alloc(ml_bytes)?),
@@ -2475,6 +2488,31 @@ mod pr_c_tests {
                         bi_sk[g]
                     );
                 }
+                let mut pairs_ref = vec![0i8; d_pairs_ref.bytes()];
+                let mut pairs_sk = vec![0i8; d_pairs_sk.bytes()];
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pairs_ref.as_mut_ptr() as *mut c_void,
+                        d_pairs_ref.as_ptr(),
+                        pairs_ref.len(),
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pairs_sk.as_mut_ptr() as *mut c_void,
+                        d_pairs_sk.as_ptr(),
+                        pairs_sk.len(),
+                    )
+                });
+                for i in 0..pairs_ref.len() {
+                    let diff = (pairs_ref[i] as i16 - pairs_sk[i] as i16).abs();
+                    assert!(
+                        diff <= 1,
+                        "k8v4_q8_splitk pairs seq={seq_len} sk={sk} i={i}: ref={} got={}",
+                        pairs_ref[i],
+                        pairs_sk[i]
+                    );
+                }
 
                 // Fused q8_q8_splitk_g parity
                 chk(unsafe {
@@ -2556,6 +2594,31 @@ mod pr_c_tests {
                         "q8_q8_splitk bias seq={seq_len} sk={sk} g={g}: ref={} got={}",
                         bi_ref[g],
                         bi_sk[g]
+                    );
+                }
+                let mut pairs_ref = vec![0i8; d_pairs_ref.bytes()];
+                let mut pairs_sk = vec![0i8; d_pairs_sk.bytes()];
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pairs_ref.as_mut_ptr() as *mut c_void,
+                        d_pairs_ref.as_ptr(),
+                        pairs_ref.len(),
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        pairs_sk.as_mut_ptr() as *mut c_void,
+                        d_pairs_sk.as_ptr(),
+                        pairs_sk.len(),
+                    )
+                });
+                for i in 0..pairs_ref.len() {
+                    let diff = (pairs_ref[i] as i16 - pairs_sk[i] as i16).abs();
+                    assert!(
+                        diff <= 1,
+                        "q8_q8_splitk pairs seq={seq_len} sk={sk} i={i}: ref={} got={}",
+                        pairs_ref[i],
+                        pairs_sk[i]
                     );
                 }
             }

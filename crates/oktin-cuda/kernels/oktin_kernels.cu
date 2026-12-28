@@ -152,6 +152,14 @@ int oktin_cuda_stream_create(void** out_stream) {
     return 0;
 }
 
+int oktin_cuda_stream_create_detached(void** out_stream) {
+    cudaStream_t s = 0;
+    cudaError_t err = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    if (err != cudaSuccess) return (int)err;
+    *out_stream = (void*)s;
+    return 0;
+}
+
 int oktin_cuda_stream_destroy(void* stream) {
     if (g_decode_stream == (cudaStream_t)stream) g_decode_stream = 0;
     return stream ? (int)cudaStreamDestroy((cudaStream_t)stream) : 0;

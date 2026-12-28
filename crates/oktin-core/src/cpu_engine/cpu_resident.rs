@@ -85,7 +85,13 @@ pub fn advise_layer_slice_willneed(
     layer_tensors: &[&str],
 ) -> usize {
     let avail_mb = oktin_hw::available_ram_mb();
-    if avail_mb > 0 && avail_mb < WILLNEED_MIN_AVAIL_RAM_MB {
+    let layer_bytes: u64 = layer_tensors
+        .iter()
+        .filter_map(|&name| loader.tensor_entries().iter().find(|e| e.name == name))
+        .map(|e| e.byte_len as u64)
+        .sum();
+    let required_mb = WILLNEED_MIN_AVAIL_RAM_MB.max((layer_bytes / (1024 * 1024)).saturating_mul(2));
+    if avail_mb < required_mb {
         return 0;
     }
     for &name in layer_tensors {
@@ -317,11 +323,14 @@ impl CpuResidentEngine {
         });
         let layer_tensors = index_tensors_by_layer(entries, n_layers);
         if n_layers > 0 {
+            oktin_hw::check_load_headroom(0, n_layers)?;
             advise_layer_slice_willneed(loader, &layer_tensors[0]);
         }
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
-            oktin_hw::check_load_headroom(l, n_layers)?;
+            if l > 0 {
+                oktin_hw::check_load_headroom(l, n_layers)?;
+            }
             // Overlap OS page-cache readahead for layer l+1 with rayon quantization of layer l.
             if l + 1 < n_layers {
                 advise_layer_slice_willneed(loader, &layer_tensors[l + 1]);

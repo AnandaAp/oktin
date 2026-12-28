@@ -547,9 +547,10 @@ fn bench_model_matches_loaded(loaded: &str, requested: &str) -> bool {
             return true;
         }
         // Handle file paths like `/path/to/qwen3-1.7b/model.safetensors.index.json`
-        if (file_name.ends_with(".safetensors")
-            || file_name.ends_with(".safetensors.index.json")
-            || file_name.ends_with(".oktin"))
+        let lower_name = file_name.to_ascii_lowercase();
+        if (lower_name.ends_with(".safetensors")
+            || lower_name.ends_with(".safetensors.index.json")
+            || lower_name.ends_with(".oktin"))
             && let Some(parent_name) = req_path
                 .parent()
                 .and_then(|p| p.file_name())
@@ -627,6 +628,15 @@ mod tests {
             "/root/.local/share/oktin/models/qwen3-1.7b/model.safetensors.index.json"
         ));
         assert!(!bench_model_matches_loaded("qwen3-1.7b", "qwen3-14b"));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b/MODEL.SAFETENSORS"
+        ));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b/CACHE.OKTIN"
+        ));
+        assert!(!bench_model_matches_loaded("qwen3-1.7b", "model.safetensors"));
         assert!(!bench_model_matches_loaded(
             "qwen3-1.7b",
             "/root/.local/share/oktin/models/qwen3-14b/model.safetensors"

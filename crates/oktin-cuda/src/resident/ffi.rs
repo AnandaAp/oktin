@@ -9,8 +9,11 @@ unsafe extern "C" {
     pub(super) fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_synchronize() -> i32;
     pub(super) fn oktin_cuda_stream_create(out_stream: *mut *mut c_void) -> i32;
+    pub(super) fn oktin_cuda_stream_create_detached(out_stream: *mut *mut c_void) -> i32;
     pub(super) fn oktin_cuda_stream_destroy(stream: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_stream_sync(stream: *mut c_void) -> i32;
+    #[cfg(test)]
+    pub(super) fn oktin_cuda_get_active_stream() -> *mut c_void;
     pub(super) fn oktin_cuda_set_active_stream(stream: *mut c_void);
     pub(super) fn oktin_cuda_memcpy_h2d_async(
         dst: *mut c_void,

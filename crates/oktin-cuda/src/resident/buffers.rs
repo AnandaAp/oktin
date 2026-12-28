@@ -153,9 +153,12 @@ impl PinnedH2DUploader {
     pub fn with_chunk_bytes(chunk_bytes: usize) -> Result<Self, CudaError> {
         let chunk_bytes = chunk_bytes.max(64 * 1024);
         let mut device_id: i32 = 0;
-        let _ = unsafe { oktin_cuda_get_device(&mut device_id) };
+        let rc_dev = unsafe { oktin_cuda_get_device(&mut device_id) };
+        if rc_dev != 0 {
+            return Err(CudaError::KernelError(rc_dev));
+        }
         let mut stream: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { oktin_cuda_stream_create(&mut stream) };
+        let rc = unsafe { oktin_cuda_stream_create_detached(&mut stream) };
         if rc != 0 || stream.is_null() {
             return Err(CudaError::KernelError(rc));
         }
@@ -200,11 +203,23 @@ impl PinnedH2DUploader {
         })
     }
 
+    /// Switches to `self.device_id` if needed and returns an RAII guard that restores the caller's
+    /// previous CUDA device on drop (including during unwinding).
     #[inline]
-    fn ensure_device(&self) {
+    fn push_device(&self) -> Result<DeviceGuard, CudaError> {
         let mut cur: i32 = 0;
-        if unsafe { oktin_cuda_get_device(&mut cur) } == 0 && cur != self.device_id {
-            let _ = unsafe { oktin_cuda_set_device(self.device_id) };
+        let rc_get = unsafe { oktin_cuda_get_device(&mut cur) };
+        if rc_get != 0 {
+            return Err(CudaError::KernelError(rc_get));
+        }
+        if cur != self.device_id {
+            let rc_set = unsafe { oktin_cuda_set_device(self.device_id) };
+            if rc_set != 0 {
+                return Err(CudaError::KernelError(rc_set));
+            }
+            Ok(DeviceGuard(Some(cur)))
+        } else {
+            Ok(DeviceGuard(None))
         }
     }
 
@@ -216,7 +231,7 @@ impl PinnedH2DUploader {
     /// On any error mid-transfer, synchronizes `self.stream` before dropping `buf` so no in-flight
     /// async DMA can write into freed device memory.
     pub fn upload_bytes(&mut self, data: &[u8]) -> Result<DeviceBuf, CudaError> {
-        self.ensure_device();
+        let _dev = self.push_device()?;
         let buf = DeviceBuf::alloc(data.len())?;
         if data.is_empty() {
             return Ok(buf);
@@ -289,7 +304,7 @@ impl PinnedH2DUploader {
 
     /// Waits for all queued pinned H2D transfers to finish on the upload stream.
     pub fn sync(&mut self) -> Result<(), CudaError> {
-        self.ensure_device();
+        let _dev = self.push_device()?;
         let rc = unsafe { oktin_cuda_stream_sync(self.stream) };
         self.in_flight = [false, false];
         if rc != 0 {
@@ -300,9 +315,23 @@ impl PinnedH2DUploader {
 }
 
 #[cfg(feature = "cuda")]
+struct DeviceGuard(Option<i32>);
+
+#[cfg(feature = "cuda")]
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if let Some(d) = self.0 {
+            unsafe {
+                let _ = oktin_cuda_set_device(d);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 impl Drop for PinnedH2DUploader {
     fn drop(&mut self) {
-        self.ensure_device();
+        let _dev = self.push_device().ok();
         unsafe {
             if !self.stream.is_null() {
                 let _ = oktin_cuda_stream_sync(self.stream);
@@ -754,8 +783,14 @@ mod pr3a_pinned_upload_tests {
 
     #[test]
     fn test_pinned_h2d_uploader_multi_chunk_wraparound() {
+        let stream_before = unsafe { oktin_cuda_get_active_stream() };
         let mut uploader = PinnedH2DUploader::with_chunk_bytes(64 * 1024)
             .expect("PinnedH2DUploader init");
+        assert_eq!(
+            unsafe { oktin_cuda_get_active_stream() },
+            stream_before,
+            "PinnedH2DUploader must not clobber active decode stream"
+        );
         // Empty upload
         let empty = uploader.upload_bytes(&[]).expect("empty upload");
         assert_eq!(empty.bytes(), 0);
@@ -779,5 +814,11 @@ mod pr3a_pinned_upload_tests {
         };
         assert_eq!(rc, 0, "oktin_cuda_memcpy_d2h failed with {rc}");
         assert_eq!(got, expected);
+        drop(uploader);
+        assert_eq!(
+            unsafe { oktin_cuda_get_active_stream() },
+            stream_before,
+            "PinnedH2DUploader::drop must not clobber active decode stream"
+        );
     }
 }

@@ -258,18 +258,29 @@ pub fn load_resident_cuda_with_options_and_label(
                 let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {}: {err}", e.name));
                 timings.borrow_mut().h2d_upload += t_up.elapsed();
-                if uploaded.is_ok()
-                    && let Some(writer) = cache_writer.borrow_mut().as_mut()
-                {
-                    let t_cw = std::time::Instant::now();
-                    let _ = writer.write_entry(&Q4CacheEntry {
-                        name: e.name.as_str(),
-                        out_dim: e.shape[0],
-                        in_dim: e.shape[1],
-                        q4_data: &st.packed,
-                        scales_bf16: &st.scales_bf16,
-                    });
-                    timings.borrow_mut().cache_write += t_cw.elapsed();
+                if uploaded.is_ok() {
+                    let mut cw = cache_writer.borrow_mut();
+                    if let Some(writer) = cw.as_mut() {
+                        let t_cw = std::time::Instant::now();
+                        let res = writer.write_entry(&Q4CacheEntry {
+                            name: e.name.as_str(),
+                            out_dim: e.shape[0],
+                            in_dim: e.shape[1],
+                            q4_data: &st.packed,
+                            scales_bf16: &st.scales_bf16,
+                        });
+                        timings.borrow_mut().cache_write += t_cw.elapsed();
+                        if let Err(err) = res {
+                            oktin_protocol::oktin_log!(
+                                oktin_protocol::LogLevel::Warn,
+                                "oktin-daemon",
+                                "q4_cache_write_failed",
+                                "Disabling Q4 cache writer after write error on {}: {err}",
+                                e.name
+                            );
+                            *cw = None;
+                        }
+                    }
                 }
                 uploaded
             } else {
@@ -354,18 +365,28 @@ pub fn load_resident_cuda_with_options_and_label(
                 let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {logical_name}: {err}"));
                 timings.borrow_mut().h2d_upload += t_up.elapsed();
-                if uploaded.is_ok()
-                    && let Some(writer) = cache_writer.borrow_mut().as_mut()
-                {
-                    let t_cw = std::time::Instant::now();
-                    let _ = writer.write_entry(&Q4CacheEntry {
-                        name: logical_name,
-                        out_dim,
-                        in_dim,
-                        q4_data: &st.packed,
-                        scales_bf16: &st.scales_bf16,
-                    });
-                    timings.borrow_mut().cache_write += t_cw.elapsed();
+                if uploaded.is_ok() {
+                    let mut cw = cache_writer.borrow_mut();
+                    if let Some(writer) = cw.as_mut() {
+                        let t_cw = std::time::Instant::now();
+                        let res = writer.write_entry(&Q4CacheEntry {
+                            name: logical_name,
+                            out_dim,
+                            in_dim,
+                            q4_data: &st.packed,
+                            scales_bf16: &st.scales_bf16,
+                        });
+                        timings.borrow_mut().cache_write += t_cw.elapsed();
+                        if let Err(err) = res {
+                            oktin_protocol::oktin_log!(
+                                oktin_protocol::LogLevel::Warn,
+                                "oktin-daemon",
+                                "q4_cache_write_failed",
+                                "Disabling Q4 cache writer after write error on {logical_name}: {err}"
+                            );
+                            *cw = None;
+                        }
+                    }
                 }
                 return uploaded;
             }

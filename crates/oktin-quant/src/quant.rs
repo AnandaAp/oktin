@@ -224,13 +224,13 @@ impl Q4Matrix {
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
 
-        use rayon::prelude::*;
-        packed
-            .par_chunks_mut(packed_per_row)
-            .zip(scales.par_chunks_mut(groups_per_row))
-            .enumerate()
-            .for_each(|(row, (row_packed, row_scales))| {
+        let quantize_rows = |start_row: usize, rows_packed: &mut [u8], rows_scales: &mut [f32]| {
+            let n_rows = rows_scales.len() / groups_per_row;
+            for r in 0..n_rows {
+                let row = start_row + r;
                 let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
+                let row_packed = &mut rows_packed[r * packed_per_row..(r + 1) * packed_per_row];
+                let row_scales = &mut rows_scales[r * groups_per_row..(r + 1) * groups_per_row];
                 for g in 0..groups_per_row {
                     let group_in = &row_bytes[g * 128..(g + 1) * 128];
                     let group_out = &mut row_packed[g * 32..(g + 1) * 32];
@@ -245,7 +245,25 @@ impl Q4Matrix {
                     let scale = quantize_group64_scalar(group_in, group_out);
                     row_scales[g] = scale;
                 }
-            });
+            }
+        };
+
+        // Avoid Rayon dispatch overhead on tiny matrices and align parallel chunks to >= 64B of
+        // f32 scales (16 floats) to prevent false sharing across narrow rows.
+        const MIN_PAR_ELEMS: usize = 32 * 1024;
+        if out_dim.saturating_mul(in_dim) < MIN_PAR_ELEMS || out_dim < 32 {
+            quantize_rows(0, &mut packed, &mut scales);
+        } else {
+            use rayon::prelude::*;
+            let rows_per_chunk = 16usize.div_ceil(groups_per_row).max(1);
+            packed
+                .par_chunks_mut(packed_per_row * rows_per_chunk)
+                .zip(scales.par_chunks_mut(groups_per_row * rows_per_chunk))
+                .enumerate()
+                .for_each(|(chunk_idx, (chunk_packed, chunk_scales))| {
+                    quantize_rows(chunk_idx * rows_per_chunk, chunk_packed, chunk_scales);
+                });
+        }
 
         Some(Self {
             out_dim,
