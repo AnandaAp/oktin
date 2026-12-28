@@ -1,0 +1,133 @@
+# Google Colab Tesla T4 (`sm_75`) Verification & A/B Benchmark (`287a020` vs `39cd221` vs `288df8a`)
+
+- **GPU:** NVIDIA Tesla T4 (`compute_cap = 7.5`, `sm_75`, Turing, `15,360 MiB` VRAM, `1,590 MHz` max SM, `5,001 MHz` max GDDR6)
+- **Host / Toolchain:** Linux `x86_64`, `2` vCPUs, `12 GiB` RAM, Driver `580.82.07`, CUDA `13.0` (`V13.0.88`), Rust `1.101.0`
+- **Model:** `Qwen/Qwen3-1.7B` (`q4` weights = `1,029.52–1,029.53 MiB`, **auto-selected `BF16` KV cache = `224.00 MiB`**, total VRAM = `1,253.00 MiB`)
+- **Compared commits:**
+  - `287a020`: prior upstream `dev`
+  - `39cd221`: `perf/all-combined` (`A1–E3f`)
+  - `3ce4a5f`: new upstream `dev` (`v0.1.4` + `#51`–`#63`; binary size measured only)
+  - **`288df8a`**: `perf/all-combined-sync-3ce4a5f` (`39cd221` merged with `3ce4a5f`)
+
+---
+
+## 1. Test & Parity Results (`sm_75`, Hardware `__dp4a`)
+
+- **`288df8a` — `cargo test --locked -p oktin-cuda --features cuda`:** **`19 passed; 0 failed; 1 ignored`** (`1.43 s`; `test_mini_blas_ab_bench_rtx3050` ignored).
+  - **`test_rem07_sm_version_l2_reset_and_multi_seq_pool`:** **PASS**
+  - **`test_cuda_gdn_conv1d_and_deltanet_live_parity`:** **PASS** (new upstream `3ce4a5f` test)
+  - **`test_multi_seq_kv_pool_isolation_exhaustion_and_reuse`:** **PASS** (new upstream `3ce4a5f` test)
+  - **`test_mini_blas_q4_dp4a_prefill_parity`:** **PASS** across all shapes including `M=79 N=193 K=64`
+  - **`test_pr_c_*`, `test_pr_d_*`, `test_pr_e3*`:** all **PASS** on live `sm_75`.
+- **`39cd221` — `cargo test --locked -p oktin-cuda --features cuda`:** **`17 passed; 0 failed; 1 ignored`** (`1.91 s`).
+- **`oktin parity` (`18`-op canonical oracle):** **`18/18 passed`** (`max_abs=0.00e0`, `cos_sim=1.000000`, `nan=0`, `inf=0`) on both `39cd221` and `288df8a`.
+- **Compressed fatbin compatibility:** `--compress-mode size` + `-Xfatbin=-compress-all` built and executed cleanly on CUDA `13.0` + Driver `580.82.07`.
+
+---
+
+## 2. Benchmark (`Qwen/Qwen3-1.7B`, `cuda`, `q4`, `3` runs each, **`BF16` KV**)
+
+| Workload | Metric | `287a020` (old `dev`) | `39cd221` (`A1–E3f`) | **`288df8a`** (`A1–E3f` + `3ce4a5f`) | `288df8a` vs `287a020` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Short** (`default`) | Avg / p50 TTFT | `26.49 / 26.70 ms` | `25.97 / 26.57 ms` | `35.12*` / **`25.39 ms`** | p50 **`-4.9%`** |
+| **Short** | Avg / Med Decode TPS | `159.72 / 159.49 tok/s` | **`165.96`** / `165.91 tok/s` | `165.65` / **`165.97 tok/s`** | **`+3.7% / +4.1%`** |
+| **Short** | Power / Efficiency | `68.72 W` / `2.32 tok/s/W` | `68.33 W` / **`2.43 tok/s/W`** | `69.51 W` / `2.39 tok/s/W` | `+3.0%` tok/s/W |
+| **Short** | Energy / MTok | `430.87 MJ/MTok` | **`411.84 MJ/MTok`** | `418.82 MJ/MTok` | `-2.8%` |
+| **Short** | Model Load / Peak RSS | `413.22 ms` / `360 MiB` | **`381.16 ms` / `350 MiB`** | `25,086 ms*` / `922 MiB*` | cold first load* |
+| **Long `ctx~1470`** (`254` tok) | Avg / p50 TTFT | `3,685.85 / 3,697.74 ms` | `3,537.91 / 3,541.69 ms` | **`3,217.86 / 3,218.21 ms`** | **`-12.7% / -13.0%`** |
+| **Long `ctx~1470`** | Avg / Med Decode TPS | `75.92 / 75.95 tok/s` | `78.91 / 78.97 tok/s` | **`82.20 / 82.22 tok/s`** | **`+8.3% / +8.3%`** |
+| **Long `ctx~1470`** | Avg Total | `7,018.24 ms` | `6,744.26 ms` | **`6,295.58 ms`** | **`-722.7 ms` (`-10.3%`)** |
+| **Long `ctx~1470`** | Power / Efficiency | `67.94 W` / `1.12 tok/s/W` | `67.35 W` / `1.17 tok/s/W` | `68.15 W` / **`1.21 tok/s/W`** | **`+8.0%` tok/s/W** |
+| **Long `ctx~1470`** | Load / RSS / GPU Temp | — / — / `76.0 °C` | — / — / `71.0 °C` | `401.27 ms` / `350 MiB` / **`63.0 °C`** | `-13.0 °C` |
+
+*\*Note: `288df8a` short run was the very first model load after fresh download (`load_ms = 25,086.21`, `p99_ttft_ms = 55.30`, `peak_rss_mb = 922.00`). Immediately afterward, the long-context run loaded in `401.27 ms` with `peak_rss_mb = 350.00`.*
+
+> **Attribution & KV Mode Note:**
+> - Because Tesla T4 has `15 GiB` VRAM, `oktin bench` auto-selected `BF16` KV (`224.00 MiB`). Therefore these end-to-end numbers do **not** yet exercise the `q8` or `k8v4` flash/hd128 kernels (`E3/E3b/E3c/E3e`), which are verified via unit tests.
+> - `288df8a` outperformed `39cd221` on long `ctx~1470` by **`-9.0%` TTFT** and **`+4.2%` decode TPS** (`6,744.26 ms` → `6,295.58 ms`). Because `3ce4a5f` was not benchmarked standalone, that extra delta is attributable to the combined merge with upstream `3ce4a5f` (including profile/code changes in `#51`–`#63`) rather than isolated to one commit.
+
+---
+
+## 3. Binary Size Ceiling Check — **PASS** on `288df8a`
+
+Upstream `3ce4a5f` switched `[profile.release]` to `opt-level = "z"` while keeping `opt-level = 3` on `oktin-core`, `oktin-quant`, `oktin-backend`, and `oktin-cuda`. That resolved the Linux `sm_75` overrun seen on `39cd221`.
+
+| Commit | Platform / Build | Stripped Binary Size | Limit | Margin |
+| :--- | :--- | ---: | ---: | :--- |
+| `287a020` | Linux `x86_64`, CUDA `13.0`, `sm_75` | `1,818,072 B` (`1.734 MiB`) | `1.800 MiB` (`1,887,436 B`) | `-69,364 B` (`67.7 KiB` under) |
+| `39cd221` | Linux `x86_64`, CUDA `13.0`, `sm_75` | `1,965,720 B` (`1.875 MiB`) | `1.800 MiB` (`1,887,436 B`) | **`+78,284 B` (`76.4 KiB` OVER)** |
+| `3ce4a5f` | Linux `x86_64`, CUDA `13.0`, `sm_75` | `1,680,344 B` (`1.602 MiB`) | `1.800 MiB` (`1,887,436 B`) | `-207,092 B` (`202.2 KiB` under) |
+| **`288df8a`** | Linux `x86_64`, CUDA `13.0`, `sm_75` | **`1,814,536 B` (`1.730 MiB`)** | `1.800 MiB` (`1,887,436 B`) | **`-72,900 B` (`71.2 KiB` under)** |
+| **`288df8a`** | Linux `x86_64`, CPU-only | **`1,317,536 B` (`1.257 MiB`)** | `1.400 MiB` (`1,468,006 B`) | **`-150,470 B` (`146.9 KiB` under)** |
+| `39cd221` | Windows `x86_64`, CUDA `12.9`, `sm_50` | `1,683,456 B` (`1.605 MiB`) | `1.800 MiB` (`1,887,436 B`) | `-203,980 B` (`199.2 KiB` under) |
+| **`288df8a`** | Windows `x86_64`, CUDA `12.9`, `sm_50` | **`1,494,528 B` (`1.425 MiB`)** | `1.800 MiB` (`1,887,436 B`) | **`-392,908 B` (`383.7 KiB` under)** |
+
+- **`288df8a` vs `3ce4a5f` (`A1–E3f` overhead on Linux `sm_75`):** `+134,192 B` (`+131.0 KiB`), still **`71.2 KiB` under** the `1.800 MiB` CI ceiling and **`3,536 B` smaller** than old upstream `287a020`.
+- **Compute units:** `oktin-t4` stopped immediately after completion (`Active assignments: 0`, `Usage rate: 0.00/hr`, balance **`187.24` CU**, `0.02` CU consumed).
+
+---
+
+## 4. `max_seq = 20480` Long-Context Test (`288df8a`, Tesla T4 `sm_75`)
+
+### Setup & Important Code Findings
+- **Hardcoded limit in `288df8a` (and upstream `3ce4a5f`):** `crates/oktin-daemon/src/main.rs:388` hardcodes `let max_seq = if use_q4 { 2048 } else { 1024 };` with no `--ctx` / `OKTIN_MAX_SEQ` flag yet. This Colab run applied a **temporary 1-line Colab-only patch** so `OKTIN_MAX_SEQ=20480` could override line 388 without modifying any local/remote git branch.
+- **Transport:** Sent directly via Unix domain socket (`infer.stream` + `session.config`: `temperature=0;max_tokens=128`) to bypass Linux's `128 KiB` argv limit (`prompt = 128,014` bytes).
+- **Effective context window:** The prompt tokenized to **`24,195` tokens**, exceeding `max_seq = 20,480`. Per `crates/oktin-cuda/src/resident/decode.rs:490-496`, Oktin dropped the leading `3,843` tokens and retained the trailing **`20,352` active tokens** (`20,480 - 128`). Consequently, the early needle (`ALPHA_CODE=ZEBRA-7391` in section 3) was legitimately truncated out of the window, while the mid-prompt needle (`BETA_CODE=ORCHID-4826` in section 360) stayed inside.
+
+### Results (`Qwen/Qwen3-1.7B`, `Q4_G64`, `20,352` active prompt tokens)
+
+| KV Mode | KV VRAM | Peak GPU Mem | Model Load | TTFT (Prefill) | Decode TPS | Output Tokens | Peak Temp | Avg Power | Needle `BETA` (`ORCHID-4826`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`bf16`** | `2,240.0 MiB` | `3,411.0 MiB` | `23,565 ms`* | **`432,795.35 ms`** (`432.8 s`) | `11.53 tok/s` | `29` | `82.0 °C` | `66.67 W` | **PASS** (`ORCHID-4826`) |
+| **`q8`** (`E3c`) | `1,155.0 MiB` | `2,325.0 MiB` | `398 ms` | **`62,993.41 ms`** (`63.0 s`, **`6.87×` faster**) | **`19.28 tok/s`** (`+67.2%`) | `128` | `78.0 °C` | `67.37 W` | Partial/loop (`ALARMPRODUCER-4826\nBALDRY-4826...`) |
+| **`k8v4`** (`E3e`) | `875.0 MiB` | `2,045.0 MiB` | `417 ms` | **`64,807.29 ms`** (`64.8 s`, **`6.68×` faster**) | **`18.53 tok/s`** (`+60.7%`) | `31` | `78.0 °C` | `67.09 W` | **PASS** (`ORCHID-4826`) |
+
+*\*`bf16` was the first load after downloading the model shards (cold page cache + Q4 cache build).*
+
+### Key Engineering Takeaways
+1. **Why `q8`/`k8v4` crushed `bf16` by `6.7–6.9×` in prefill:** `oktin_gqa_attention_kv_q8_batch` (`E3c`) and `oktin_gqa_attention_kv_k8v4_batch` (`E3e`) dispatch `hd128` tiled multi-query flash kernels (`q_tiles=8`, GQA group `2` sharing), cutting global KV loads drastically. In contrast, `oktin_gqa_attention_kv_bf16_flash_batch` launches `dim3(num_heads, batch_m)` with no multi-query or GQA-group sharing (and `2×` larger KV bytes than `q8`, `2.56×` larger than `k8v4`).
+2. **Decode scaling at `20,352` tokens:** All three modes stayed stable with zero CUDA errors, zero OOM, and zero NaN/crash. `q8` (`19.28 tok/s`) and `k8v4` (`18.53 tok/s`) outperformed `bf16` (`11.53 tok/s`) by **`+67.2%`** and **`+60.7%`** because decode at `20k` context is heavily KV-bandwidth bound.
+3. **Observed `q8` output anomaly to note:** While `bf16` and `k8v4` cleanly recalled `ORCHID-4826` and emitted EOS after ~30 tokens, `q8` corrupted the word tokens into a repetition loop (`ALARMPRODUCER-4826\nBALDRY-4826...`) for all `128` tokens. (Could be greedy `temperature=0` quantization drift or a `q8`-specific long-context scaling issue — worth investigating before assuming `q8` is lossless at `20k`.)
+4. **Compute units:** `oktin-t4` stopped immediately after completion (`Active assignments: 0`, `Usage rate: 0.00/hr`, balance **`186.88` CU**, `0.24` CU consumed).
+
+---
+
+## 5. `Qwen/Qwen3-14B` Verification with Real `--ctx` Flag (`7e445b8`, Tesla T4 `sm_75`)
+
+- **Commit:** `perf/all-combined` @ **`7e445b8`** (unpatched — using the real `--ctx` CLI flag).
+- **Linux `sm_75` stripped binary size:** **`1,819,128 B`** (`1.735 MiB`, **`-68,308 B` / `66.7 KiB` under** `1.800 MiB`; `+4,592 B` vs `288df8a`).
+- **Model:** `Qwen/Qwen3-14B` (`40` layers, `hidden=5120`, `443` tensors, `29 GB` BF16 shards downloaded in `291.2 s`, `40 GPU / 0 CPU layers`).
+
+| Test | `--ctx` Arg / `.ctx` Sidecar | KV Mode | Engine VRAM / Peak GPU | Load Time | Prompt / Output Tok | TTFT | Decode TPS | Power / Temp | Result |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Default** | omitted / **`2048`** | `bf16` (`320.0 MiB`) | `7,802` / `8,525 MiB` | `210,625 ms`* | `34` / `246` | `318.81 ms` | **`29.43 tok/s`** | `66.15 W` / `61.0 °C` | Clean prose output |
+| **Long Context** | **`20480`** / **`20480`** | `k8v4` (`1,250.0 MiB`) | `8,732` / `9,511 MiB` | `31,622 ms` | **`10,386`** / `15` | `103,911.51 ms` (`103.9 s`) | **`12.23 tok/s`** | `65.09 W` / `79.0 °C` | **Exact recall:** `OMEGA_CODE=FALCON-9152` |
+
+*\*First load built the on-disk `.oktin` Q4 cache from the `29 GB` BF16 shards.*
+
+- **Takeaways:**
+  - `7e445b8`'s `--ctx` flag worked end-to-end on the first try: omitting `--ctx` wrote `.ctx = 2048`, passing `--ctx 20480` wrote `.ctx = 20480`.
+  - `Qwen3-14B` (`40` layers, `Q4_G64`) runs **100% resident on Tesla T4 (`15 GiB`)** even at `ctx=20480` with `k8v4` (`9.5 GiB` peak VRAM, `~5.8 GiB` headroom) and recalled the start-of-prompt needle `OMEGA_CODE=FALCON-9152` verbatim across `10,386` tokens with zero errors.
+
+---
+
+## 6. `Qwen/Qwen3-14B` on NVIDIA A100-SXM4-40GB (`sm_80`, `ba62087`)
+
+- **GPU / Host:** NVIDIA A100-SXM4-40GB (`sm_80`, `40,960 MiB` HBM2, `12` vCPUs, `85.5 GB` RAM, Driver `580.82.07`)
+- **Commit:** `perf/all-combined` @ **`ba62087`** (includes `--ctx` and `LoadProgress`)
+- **Linux `sm_80` stripped binary size:** **`1,828,040 B`** (`1.743 MiB`, **`-59,396 B` / `58.0 KiB` under** `1.800 MiB`)
+
+| Metric | Tesla T4 (`sm_75`) | **A100-SXM4-40GB (`sm_80`)** | Speedup / Delta |
+| :--- | ---: | ---: | :--- |
+| Cold Load (`.oktin` build) | `211.0 s` (`2` vCPU) | **`45.0 s`** (`12` vCPU) | **`4.69×` faster** |
+| Warm Load (cached `.oktin`) | `31.8 s` | **`2.24 s`** | **`14.2×` faster** |
+| **Short** (`34 / 246` tok, `.ctx=2048`, `bf16`) TTFT | `313.56 ms` | **`93.68 ms`** | **`3.35×` faster** |
+| **Short** Decode TPS | `29.73 tok/s` | **`95.66 tok/s`** | **`3.22×` faster** |
+| **Long** (`10,386` tok, `.ctx=20480`, `k8v4`) TTFT | `100,244 ms` (`100.2 s`) | **`20,977 ms`** (`21.0 s`) | **`4.78×` faster** |
+| **Long** Decode TPS (`15` vs `25` tok) | `12.37 tok/s` | **`15.94 tok/s`** | **`+28.9%`** (occupancy-bound!) |
+| **Long** Peak VRAM / Power / Temp | `9,511 MiB` / `65.2 W` / `78 °C` | `9,834 MiB` / `257.6 W` / `57 °C` | Exact recall: `OMEGA_CODE=FALCON-9152` |
+
+### Key Bottleneck Discovery (Long-Context Decode)
+- At short context (`34` tok), A100 scales decode **`3.22×`** (`29.73` → **`95.66 tok/s`**).
+- At prefill (`10,386` tok), A100 scales **`4.78×`** (`100.2 s` → **`21.0 s`**).
+- At long-context decode (`10,386` tok `k8v4`), A100 only gains **`+28.9%`** (`12.37` → **`15.94 tok/s`**) because single-token decode attention is not using FlashDecoding / Split-K partitioning across A100's `108` SMs (only `40` Q heads launch concurrently, leaving ~63% of SMs idle while scanning `10,386` tokens).
