@@ -548,6 +548,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn oktin_cuda_event_create(out_event: *mut *mut c_void) -> i32;
     pub fn oktin_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn oktin_cuda_event_sync(event: *mut c_void) -> i32;
     pub fn oktin_cuda_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> i32;
     pub fn oktin_cuda_event_destroy(event: *mut c_void) -> i32;
     pub fn oktin_cuda_malloc_host(out_ptr: *mut *mut c_void, bytes: usize) -> i32;

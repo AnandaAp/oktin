@@ -158,13 +158,37 @@ pub fn load_resident_cuda_with_options_and_label(
         Err(format!("missing tensor: {}", candidates.join(", ")))
     };
 
+    let uploader =
+        std::cell::RefCell::new(oktin_cuda::resident::PinnedH2DUploader::new().ok());
+    let do_upload_bytes = |data: &[u8]| -> Result<DeviceBuf, oktin_cuda::CudaError> {
+        if let Some(u) = uploader.borrow_mut().as_mut() {
+            u.upload_bytes(data)
+        } else {
+            DeviceBuf::upload_bytes(data)
+        }
+    };
+    let do_upload_bf16 = |data: &[u8]| -> Result<DeviceWeight, oktin_cuda::CudaError> {
+        if let Some(u) = uploader.borrow_mut().as_mut() {
+            u.upload_bf16(data)
+        } else {
+            DeviceWeight::upload_bf16(data)
+        }
+    };
+    let do_upload_q4 = |packed: &[u8], scales: &[u8]| -> Result<DeviceWeight, oktin_cuda::CudaError> {
+        if let Some(u) = uploader.borrow_mut().as_mut() {
+            u.upload_q4_raw(packed, scales)
+        } else {
+            DeviceWeight::upload_q4_raw(packed, scales)
+        }
+    };
+
     let upload_buf = |name_candidates: &[&str]| -> Result<DeviceBuf, String> {
         let e = find(name_candidates)?;
         let bytes = loader
             .weights_slice(&e.name)
             .map_err(|err| format!("read {}: {err}", e.name))?;
         let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
-        let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {}: {err}", e.name));
+        let res = do_upload_bytes(&bf16).map_err(|err| format!("upload {}: {err}", e.name));
         let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
         res
     };
@@ -179,7 +203,7 @@ pub fn load_resident_cuda_with_options_and_label(
             && od == e.shape[0]
             && id == e.shape[1]
         {
-            let res = DeviceWeight::upload_q4_raw(q4, scales)
+            let res = do_upload_q4(q4, scales)
                 .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
             cache.advise_dont_need(&e.name);
             return res;
@@ -193,7 +217,9 @@ pub fn load_resident_cuda_with_options_and_label(
             if oktin_cuda::resident::quantize_bf16_to_q4_g64_into(
                 &bf16, e.shape[0], e.shape[1], &mut st,
             ) {
-                let uploaded = DeviceWeight::upload_q4_raw(&st.packed, &st.scales_bf16)
+                // Source mmap slice has been consumed by quantization; drop pages immediately.
+                let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
+                let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {}: {err}", e.name));
                 if uploaded.is_ok()
                     && let Some(writer) = cache_writer.borrow_mut().as_mut()
@@ -208,14 +234,17 @@ pub fn load_resident_cuda_with_options_and_label(
                 }
                 uploaded
             } else {
-                DeviceWeight::upload_bf16(&bf16)
-                    .map_err(|err| format!("upload bf16 {}: {err}", e.name))
+                let uploaded = do_upload_bf16(&bf16)
+                    .map_err(|err| format!("upload bf16 {}: {err}", e.name));
+                let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
+                uploaded
             }
         } else {
-            DeviceWeight::upload_bf16(&bf16).map_err(|err| format!("upload bf16 {}: {err}", e.name))
+            let uploaded =
+                do_upload_bf16(&bf16).map_err(|err| format!("upload bf16 {}: {err}", e.name));
+            let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
+            uploaded
         };
-        // Immediately advise OS to drop mmap backing pages so host VmRSS stays low (~500 MB)
-        let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
         res
     };
 
@@ -225,7 +254,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 .weights_slice(name)
                 .map_err(|err| format!("read {name}: {err}"))?;
             let bf16 = to_bf16_bytes(name, e.dtype, bytes)?;
-            let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {name}: {err}"));
+            let res = do_upload_bytes(&bf16).map_err(|err| format!("upload {name}: {err}"));
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(Some(res?))
         } else {
@@ -257,7 +286,7 @@ pub fn load_resident_cuda_with_options_and_label(
             && od == out_dim
             && id == in_dim
         {
-            let res = DeviceWeight::upload_q4_raw(q4, scales)
+            let res = do_upload_q4(q4, scales)
                 .map_err(|err| format!("upload cached q4 {logical_name}: {err}"));
             cache.advise_dont_need(logical_name);
             return res;
@@ -265,7 +294,7 @@ pub fn load_resident_cuda_with_options_and_label(
         if use_q4 {
             let mut st = staging.borrow_mut();
             if oktin_cuda::resident::quantize_bf16_to_q4_g64_into(bf16, out_dim, in_dim, &mut st) {
-                let uploaded = DeviceWeight::upload_q4_raw(&st.packed, &st.scales_bf16)
+                let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {logical_name}: {err}"));
                 if uploaded.is_ok()
                     && let Some(writer) = cache_writer.borrow_mut().as_mut()
@@ -281,7 +310,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 return uploaded;
             }
         }
-        DeviceWeight::upload_bf16(bf16).map_err(|err| format!("upload bf16 {logical_name}: {err}"))
+        do_upload_bf16(bf16).map_err(|err| format!("upload bf16 {logical_name}: {err}"))
     };
 
     let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
@@ -522,6 +551,12 @@ pub fn load_resident_cuda_with_options_and_label(
         max_seq,
     };
 
+    // Synchronize all queued pinned H2D transfers and release the 32 MiB pinned staging pool
+    // before handing weights to ResidentCudaEngine.
+    if let Some(mut u) = uploader.into_inner() {
+        u.sync()
+            .map_err(|err| format!("pinned H2D upload sync failed: {err}"))?;
+    }
     if let Some(writer) = cache_writer.into_inner() {
         let _ = writer.finish();
     }

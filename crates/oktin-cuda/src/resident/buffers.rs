@@ -122,6 +122,179 @@ impl Drop for DeviceBuf {
     }
 }
 
+
+/// Chunk size per pinned host staging slot for double-buffered async H2D uploads (16 MiB x 2 = 32 MiB).
+#[cfg(feature = "cuda")]
+pub const PINNED_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Double-buffered pinned host uploader (`2 x 16 MiB`) with per-slot `cudaEvent_t` synchronization.
+///
+/// Overlaps CPU memcpy/quantization into slot `(i ^ 1)` with PCIe DMA from slot `i` on a dedicated
+/// upload stream, while bounding pinned host memory to 32 MiB and keeping source slices (`mmap` or
+/// staging buffers) safe to advise `MADV_DONTNEED` immediately after `upload_bytes` returns.
+#[cfg(feature = "cuda")]
+pub struct PinnedH2DUploader {
+    stream: *mut c_void,
+    slots: [*mut c_void; 2],
+    events: [*mut c_void; 2],
+    in_flight: [bool; 2],
+    next_slot: usize,
+    chunk_bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl PinnedH2DUploader {
+    pub fn new() -> Result<Self, CudaError> {
+        Self::with_chunk_bytes(PINNED_UPLOAD_CHUNK_BYTES)
+    }
+
+    pub fn with_chunk_bytes(chunk_bytes: usize) -> Result<Self, CudaError> {
+        let chunk_bytes = chunk_bytes.max(64 * 1024);
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { oktin_cuda_stream_create(&mut stream) };
+        if rc != 0 || stream.is_null() {
+            return Err(CudaError::KernelError(rc));
+        }
+
+        let mut slots = [std::ptr::null_mut(); 2];
+        let mut events = [std::ptr::null_mut(); 2];
+        for i in 0..2 {
+            let rc_h = unsafe { oktin_cuda_malloc_host(&mut slots[i], chunk_bytes) };
+            let rc_e = if rc_h == 0 {
+                unsafe { oktin_cuda_event_create(&mut events[i]) }
+            } else {
+                rc_h
+            };
+            if rc_h != 0 || rc_e != 0 || slots[i].is_null() || events[i].is_null() {
+                for j in 0..=i {
+                    if !events[j].is_null() {
+                        unsafe {
+                            let _ = oktin_cuda_event_destroy(events[j]);
+                        }
+                    }
+                    if !slots[j].is_null() {
+                        unsafe {
+                            let _ = oktin_cuda_free_host(slots[j]);
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = oktin_cuda_stream_destroy(stream);
+                }
+                return Err(CudaError::KernelError(if rc_h != 0 { rc_h } else { rc_e }));
+            }
+        }
+
+        Ok(Self {
+            stream,
+            slots,
+            events,
+            in_flight: [false, false],
+            next_slot: 0,
+            chunk_bytes,
+        })
+    }
+
+    /// Allocates a `DeviceBuf` and streams `data` into VRAM via double-buffered pinned host slots.
+    /// Once this method returns, all bytes of `data` have been copied into pinned staging slots
+    /// (so the caller may immediately call `advise_dont_need` or reuse `data`). Call [`Self::sync`]
+    /// before launching compute kernels that read the returned buffer on another stream.
+    pub fn upload_bytes(&mut self, data: &[u8]) -> Result<DeviceBuf, CudaError> {
+        let buf = DeviceBuf::alloc(data.len())?;
+        if data.is_empty() {
+            return Ok(buf);
+        }
+        let dst_base = buf.as_ptr() as *mut u8;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let len = (data.len() - offset).min(self.chunk_bytes);
+            let slot = self.next_slot;
+            self.next_slot ^= 1;
+
+            if self.in_flight[slot] {
+                let rc = unsafe { oktin_cuda_event_sync(self.events[slot]) };
+                self.in_flight[slot] = false;
+                if rc != 0 {
+                    return Err(CudaError::KernelError(rc));
+                }
+            }
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(offset),
+                    self.slots[slot] as *mut u8,
+                    len,
+                );
+                let rc_cp = oktin_cuda_memcpy_h2d_async(
+                    dst_base.add(offset) as *mut c_void,
+                    self.slots[slot] as *const c_void,
+                    len,
+                    self.stream,
+                );
+                if rc_cp != 0 {
+                    return Err(CudaError::KernelError(rc_cp));
+                }
+                let rc_ev = oktin_cuda_event_record(self.events[slot], self.stream);
+                if rc_ev != 0 {
+                    return Err(CudaError::KernelError(rc_ev));
+                }
+            }
+            self.in_flight[slot] = true;
+            offset += len;
+        }
+        Ok(buf)
+    }
+
+    pub fn upload_bf16(&mut self, raw: &[u8]) -> Result<DeviceWeight, CudaError> {
+        Ok(DeviceWeight::Bf16(self.upload_bytes(raw)?))
+    }
+
+    pub fn upload_q4_raw(
+        &mut self,
+        packed: &[u8],
+        scales_bf16: &[u8],
+    ) -> Result<DeviceWeight, CudaError> {
+        let data = self.upload_bytes(packed)?;
+        let scales = self.upload_bytes(scales_bf16)?;
+        Ok(DeviceWeight::Q4 { data, scales })
+    }
+
+    /// Waits for all queued pinned H2D transfers to finish on the upload stream.
+    pub fn sync(&mut self) -> Result<(), CudaError> {
+        let rc = unsafe { oktin_cuda_stream_sync(self.stream) };
+        self.in_flight = [false, false];
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for PinnedH2DUploader {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.stream.is_null() {
+                let _ = oktin_cuda_stream_sync(self.stream);
+            }
+            for i in 0..2 {
+                if !self.events[i].is_null() {
+                    let _ = oktin_cuda_event_destroy(self.events[i]);
+                    self.events[i] = std::ptr::null_mut();
+                }
+                if !self.slots[i].is_null() {
+                    let _ = oktin_cuda_free_host(self.slots[i]);
+                    self.slots[i] = std::ptr::null_mut();
+                }
+            }
+            if !self.stream.is_null() {
+                let _ = oktin_cuda_stream_destroy(self.stream);
+                self.stream = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 /// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
 #[cfg(feature = "cuda")]
 #[inline]
