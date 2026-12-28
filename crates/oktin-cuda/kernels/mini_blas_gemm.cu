@@ -251,13 +251,7 @@ __device__ __forceinline__ void load_dp4a_w_tile(
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#define MINI_BLAS_Q4_PREFILL_LB __launch_bounds__(256, 4)
-#else
-#define MINI_BLAS_Q4_PREFILL_LB
-#endif
-
-__global__ MINI_BLAS_Q4_PREFILL_LB void kernel_mini_blas_q4_dp4a_prefill(
+__global__ void kernel_mini_blas_q4_dp4a_prefill(
     const uint8_t* __restrict__ w_q4,
     const mini_bf16_t* __restrict__ w_scales,
     const int2* __restrict__ x_pairs,
@@ -386,12 +380,18 @@ __global__ MINI_BLAS_Q4_PREFILL_LB void kernel_mini_blas_q4_dp4a_prefill(
     }
 #else
     // Maxwell/GP100 (sm_50/52/60) lack hardware __dp4a; unpack Q4/INT8 tiles into double-buffered
-    // 16 KiB FP32 shared memory and run native FFMA (exact for integer |sum| <= 2^24; max |sum| = 122,880 for K=64)
-    // with 1 barrier per BK=16 step. Scales/bias are read via __ldg once per K=64 group so smem stays
-    // at 16,384 B and __launch_bounds__(256, 4) caps regs at 64 -> 4 blocks/SM on GM108 (100% smem & regfile).
+    // 16-byte-aligned FP32 shared memory and run native FFMA (exact for integer |sum| <= 2^24;
+    // max |sum| = 122,880 for K=64) with 1 barrier per BK=16 step and explicit float4 LDS.128 loads.
+    // Scales/bias stay prefetched in shared memory (192 reqs/block/group, 4-step window) at 3 blk/SM
+    // to avoid the 16x __ldg L1/Tex amplification and zero-headroom 64-reg cap of __launch_bounds__(256,4).
     constexpr int BK_F = 16;
+    static_assert(DP4A_BM == 64 && DP4A_BN == 64 && DP4A_C == 4 && BK_F == 16,
+                  "sm_50 FFMA float4 LDS.128 indexing assumes 64x64 tile, BK_F=16, DP4A_C=4");
     __shared__ __align__(16) float s_x[2][BK_F][DP4A_BM];
     __shared__ __align__(16) float s_w[2][BK_F][DP4A_BN];
+    __shared__ float s_xs[2][DP4A_BM];
+    __shared__ float s_xb[2][DP4A_BM];
+    __shared__ float s_ws[2][DP4A_BN];
 
     const int tid = threadIdx.x;
     const int tx = tid & 15;
@@ -409,6 +409,7 @@ __global__ MINI_BLAS_Q4_PREFILL_LB void kernel_mini_blas_q4_dp4a_prefill(
     const int4* x_i4 = reinterpret_cast<const int4*>(x_pairs);
 
     auto stage_step = [&](int buf, int step) {
+        int g = step >> 2;
         if (tid < DP4A_BM) {
             int ml = tid;
             int mg = m0 + ml;
@@ -433,6 +434,17 @@ __global__ MINI_BLAS_Q4_PREFILL_LB void kernel_mini_blas_q4_dp4a_prefill(
             s_x[buf][13][ml] = (float)(int8_t)(uy1 >> 8);
             s_x[buf][14][ml] = (float)(int8_t)(uy1 >> 16);
             s_x[buf][15][ml] = (float)(int8_t)(uy1 >> 24);
+            if ((step & 3) == 0) {
+                int sbuf = g & 1;
+                if (mg < M) {
+                    size_t xg = (size_t)mg * groups_k + g;
+                    s_xs[sbuf][ml] = __ldg(&x_scales[xg]);
+                    s_xb[sbuf][ml] = __ldg(&x_bias[xg]);
+                } else {
+                    s_xs[sbuf][ml] = 0.0f;
+                    s_xb[sbuf][ml] = 0.0f;
+                }
+            }
         } else if (tid < DP4A_BM + DP4A_BN) {
             int nl = tid - DP4A_BM;
             int ng = n0 + nl;
@@ -459,6 +471,12 @@ __global__ MINI_BLAS_Q4_PREFILL_LB void kernel_mini_blas_q4_dp4a_prefill(
             s_w[buf][13][nl] = (float)((hi1 >> 8) & 0xFFu);
             s_w[buf][14][nl] = (float)((hi1 >> 16) & 0xFFu);
             s_w[buf][15][nl] = (float)((hi1 >> 24) & 0xFFu);
+            if ((step & 3) == 0) {
+                int sbuf = g & 1;
+                s_ws[sbuf][nl] = (ng < N)
+                    ? mini_blas_bf16_to_f32(__ldg(&w_scales[(size_t)ng * groups_k + g]))
+                    : 0.0f;
+            }
         }
     };
 
@@ -506,28 +524,18 @@ __global__ MINI_BLAS_Q4_PREFILL_LB void kernel_mini_blas_q4_dp4a_prefill(
         }
 
         if ((step & 3) == 3) {
-            int g = step >> 2;
+            int sbuf = (step >> 2) & 1;
             float xs[4];
             float xb[4];
             float ws[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                int mg = m0 + m_base + i;
-                if (mg < M) {
-                    size_t xg = (size_t)mg * groups_k + g;
-                    xs[i] = __ldg(&x_scales[xg]);
-                    xb[i] = __ldg(&x_bias[xg]);
-                } else {
-                    xs[i] = 0.0f;
-                    xb[i] = 0.0f;
-                }
+                xs[i] = s_xs[sbuf][m_base + i];
+                xb[i] = s_xb[sbuf][m_base + i];
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                int ng = n0 + n_base + j;
-                ws[j] = (ng < N)
-                    ? mini_blas_bf16_to_f32(__ldg(&w_scales[(size_t)ng * groups_k + g]))
-                    : 0.0f;
+                ws[j] = s_ws[sbuf][n_base + j];
             }
             #pragma unroll
             for (int i = 0; i < 4; ++i) {

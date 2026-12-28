@@ -530,159 +530,194 @@ mod tests {
             v
         };
 
-        let n = 192usize;
-        let k = 256usize;
-        let w_f32 = make_data(n * k, 0xABCD_1234_5678_EF01);
-        let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
-        let w_bf16_ref: Vec<f32> = w_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
+        // Exercise exact tiles, tail N=193 (ng >= N w_scales/s_w/store guards), multi-tile
+        // partial M=79, single-group K=64, and non-zero-mean inputs with varied scales.
+        for &(n, k, mean_bias) in &[(192usize, 256usize, 0.0f32), (193usize, 64usize, 0.35f32)] {
+            let w_f32 = make_data(n * k, 0xABCD_1234_5678_EF01 ^ (n as u64) ^ (k as u64));
+            let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+            let w_bf16_ref: Vec<f32> = w_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
 
-        let groups_per_row = k / 64;
-        let mut w_q4 = vec![0u8; n * (k / 2)];
-        let mut w_scales_bf16 = vec![0u16; n * groups_per_row];
-        let mut w_q4_ref = vec![0.0f32; n * k];
-        for row in 0..n {
-            for g in 0..groups_per_row {
-                let base = row * k + g * 64;
-                let mut max_abs = 0.0f32;
-                for i in 0..64 {
-                    max_abs = max_abs.max(w_bf16_ref[base + i].abs());
-                }
-                let scale_raw = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let s_bits = f32_to_bf16_bits(scale_raw);
-                let s_eff = bf16_to_f32(s_bits).max(1e-30);
-                w_scales_bf16[row * groups_per_row + g] = s_bits;
-                let inv_s = 1.0 / s_eff;
-                for pair in 0..32 {
-                    let v0 = w_bf16_ref[base + pair * 2];
-                    let v1 = w_bf16_ref[base + pair * 2 + 1];
-                    let q0 = (v0 * inv_s).round().clamp(-8.0, 7.0) as i32;
-                    let q1 = (v1 * inv_s).round().clamp(-8.0, 7.0) as i32;
-                    w_q4[row * (k / 2) + g * 32 + pair] =
-                        (((q0 + 8) as u8) & 0x0F) | ((((q1 + 8) as u8) & 0x0F) << 4);
-                    w_q4_ref[base + pair * 2] = (q0 as f32) * s_eff;
-                    w_q4_ref[base + pair * 2 + 1] = (q1 as f32) * s_eff;
-                }
-            }
-        }
-        let w_scales_bytes = unsafe {
-            std::slice::from_raw_parts(w_scales_bf16.as_ptr() as *const u8, w_scales_bf16.len() * 2)
-        };
-        let dw_q4 = DeviceWeight::upload_q4_raw(&w_q4, w_scales_bytes).expect("upload_q4_raw");
-        let (d_w_q4_ptr, d_w_s_ptr) = dw_q4.q4_ptrs().expect("q4_ptrs");
-
-        for &m in &[16usize, 32, 64, 128, 256] {
-            let x = make_data(m * k, 0xF00D_CAFE_0000_0000 ^ (m as u64));
-            let x_bytes =
-                unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) };
-            let d_x = DeviceBuf::upload_bytes(x_bytes).expect("alloc d_x");
-            let d_x_pairs = DeviceBuf::alloc(m * (k / 8) * 8).expect("alloc d_x_pairs");
-            let d_x_scales = DeviceBuf::alloc(m * (k / 64) * 4).expect("alloc d_x_scales");
-            let d_x_bias = DeviceBuf::alloc(m * (k / 64) * 4).expect("alloc d_x_bias");
-            let d_out_ref = DeviceBuf::alloc(m * n * 4).expect("alloc d_out_ref");
-            let d_out_new = DeviceBuf::alloc(m * n * 4).expect("alloc d_out_new");
-
-            assert_eq!(
-                unsafe {
-                    oktin_quantize_q8_g64_batch(
-                        d_x.as_f32_ptr(),
-                        d_x_pairs.as_ptr(),
-                        d_x_scales.as_f32_ptr(),
-                        d_x_bias.as_f32_ptr(),
-                        m as i32,
-                        k as i32,
-                    )
-                },
-                0
-            );
-            assert_eq!(
-                unsafe {
-                    oktin_q4_gemm_dp4a_prefill(
-                        d_w_q4_ptr,
-                        d_w_s_ptr,
-                        d_x_pairs.as_ptr(),
-                        d_x_scales.as_f32_ptr(),
-                        d_x_bias.as_f32_ptr(),
-                        d_out_ref.as_f32_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                    )
-                },
-                0
-            );
-            assert_eq!(
-                unsafe {
-                    q4_dp4a_prefill_device(Q4Dp4aPrefillArgs {
-                        d_weight_q4: d_w_q4_ptr,
-                        d_scales_bf16: d_w_s_ptr,
-                        d_x_pairs: d_x_pairs.as_ptr(),
-                        d_x_scales: d_x_scales.as_f32_ptr(),
-                        d_x_bias: d_x_bias.as_f32_ptr(),
-                        d_out: d_out_new.as_f32_ptr(),
-                        m,
-                        n,
-                        k,
-                        stream: std::ptr::null_mut(),
-                    })
-                },
-                0
-            );
-            assert_eq!(unsafe { oktin_cuda_synchronize() }, 0);
-
-            let mut out_ref = vec![0.0f32; m * n];
-            let mut out_new = vec![0.0f32; m * n];
-            assert_eq!(
-                unsafe {
-                    oktin_cuda_memcpy_d2h(
-                        out_ref.as_mut_ptr() as *mut c_void,
-                        d_out_ref.as_ptr(),
-                        m * n * 4,
-                    )
-                },
-                0
-            );
-            assert_eq!(
-                unsafe {
-                    oktin_cuda_memcpy_d2h(
-                        out_new.as_mut_ptr() as *mut c_void,
-                        d_out_new.as_ptr(),
-                        m * n * 4,
-                    )
-                },
-                0
-            );
-
-            let mut max_err_vs_old = 0.0f32;
-            let mut max_err_vs_fp32 = 0.0f32;
-            for row in 0..m {
-                for col in 0..n {
-                    let v_new = out_new[row * n + col];
-                    let v_old = out_ref[row * n + col];
-                    let e_old = (v_new - v_old).abs();
-                    if e_old > max_err_vs_old {
-                        max_err_vs_old = e_old;
+            let groups_per_row = k / 64;
+            let mut w_q4 = vec![0u8; n * (k / 2)];
+            let mut w_scales_bf16 = vec![0u16; n * groups_per_row];
+            let mut w_q4_ref = vec![0.0f32; n * k];
+            for row in 0..n {
+                for g in 0..groups_per_row {
+                    let base = row * k + g * 64;
+                    let group_gain = 1.0 + ((row + g) % 5) as f32 * 0.25;
+                    let mut max_abs = 0.0f32;
+                    for i in 0..64 {
+                        max_abs = max_abs.max((w_bf16_ref[base + i] * group_gain).abs());
                     }
-                    let mut acc = 0.0f32;
-                    for i in 0..k {
-                        acc += x[row * k + i] * w_q4_ref[col * k + i];
-                    }
-                    let e_fp32 = (v_new - acc).abs();
-                    if e_fp32 > max_err_vs_fp32 {
-                        max_err_vs_fp32 = e_fp32;
+                    let scale_raw = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
+                    let s_bits = f32_to_bf16_bits(scale_raw);
+                    let s_eff = bf16_to_f32(s_bits).max(1e-30);
+                    w_scales_bf16[row * groups_per_row + g] = s_bits;
+                    let inv_s = 1.0 / s_eff;
+                    for pair in 0..32 {
+                        let v0 = w_bf16_ref[base + pair * 2] * group_gain;
+                        let v1 = w_bf16_ref[base + pair * 2 + 1] * group_gain;
+                        let q0 = (v0 * inv_s).round().clamp(-8.0, 7.0) as i32;
+                        let q1 = (v1 * inv_s).round().clamp(-8.0, 7.0) as i32;
+                        w_q4[row * (k / 2) + g * 32 + pair] =
+                            (((q0 + 8) as u8) & 0x0F) | ((((q1 + 8) as u8) & 0x0F) << 4);
+                        w_q4_ref[base + pair * 2] = (q0 as f32) * s_eff;
+                        w_q4_ref[base + pair * 2 + 1] = (q1 as f32) * s_eff;
                     }
                 }
             }
-            eprintln!(
-                "q4_dp4a_prefill parity M={m:>3}: vs_old_dp4a={max_err_vs_old:.3e}, vs_fp32_ref={max_err_vs_fp32:.3e}"
-            );
-            assert!(
-                max_err_vs_old <= 1e-4,
-                "q4_dp4a_prefill vs old DP4A failed for M={m}: {max_err_vs_old} > 1e-4"
-            );
-            assert!(
-                max_err_vs_fp32 <= 1e-2,
-                "q4_dp4a_prefill vs FP32 ref failed for M={m}: {max_err_vs_fp32} > 1e-2"
-            );
+            let w_scales_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    w_scales_bf16.as_ptr() as *const u8,
+                    w_scales_bf16.len() * 2,
+                )
+            };
+            let dw_q4 = DeviceWeight::upload_q4_raw(&w_q4, w_scales_bytes).expect("upload_q4_raw");
+            let (d_w_q4_ptr, d_w_s_ptr) = dw_q4.q4_ptrs().expect("q4_ptrs");
+
+            let m_cases: &[usize] = if n == 192 {
+                &[16, 32, 64, 128, 256]
+            } else {
+                &[79]
+            };
+            for &m in m_cases {
+                let mut x = make_data(m * k, 0xF00D_CAFE_0000_0000 ^ (m as u64) ^ (n as u64));
+                if mean_bias != 0.0 {
+                    for v in &mut x {
+                        *v += mean_bias;
+                    }
+                }
+                let x_bytes =
+                    unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) };
+                let d_x = DeviceBuf::upload_bytes(x_bytes).expect("alloc d_x");
+                let d_x_pairs = DeviceBuf::alloc(m * (k / 8) * 8).expect("alloc d_x_pairs");
+                let d_x_scales = DeviceBuf::alloc(m * (k / 64) * 4).expect("alloc d_x_scales");
+                let d_x_bias = DeviceBuf::alloc(m * (k / 64) * 4).expect("alloc d_x_bias");
+                let d_out_ref = DeviceBuf::alloc(m * n * 4).expect("alloc d_out_ref");
+                let d_out_new = DeviceBuf::alloc(m * n * 4).expect("alloc d_out_new");
+
+                assert_eq!(
+                    unsafe {
+                        oktin_quantize_q8_g64_batch(
+                            d_x.as_f32_ptr(),
+                            d_x_pairs.as_ptr(),
+                            d_x_scales.as_f32_ptr(),
+                            d_x_bias.as_f32_ptr(),
+                            m as i32,
+                            k as i32,
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe {
+                        oktin_q4_gemm_dp4a_prefill(
+                            d_w_q4_ptr,
+                            d_w_s_ptr,
+                            d_x_pairs.as_ptr(),
+                            d_x_scales.as_f32_ptr(),
+                            d_x_bias.as_f32_ptr(),
+                            d_out_ref.as_f32_ptr(),
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe {
+                        q4_dp4a_prefill_device(Q4Dp4aPrefillArgs {
+                            d_weight_q4: d_w_q4_ptr,
+                            d_scales_bf16: d_w_s_ptr,
+                            d_x_pairs: d_x_pairs.as_ptr(),
+                            d_x_scales: d_x_scales.as_f32_ptr(),
+                            d_x_bias: d_x_bias.as_f32_ptr(),
+                            d_out: d_out_new.as_f32_ptr(),
+                            m,
+                            n,
+                            k,
+                            stream: std::ptr::null_mut(),
+                        })
+                    },
+                    0
+                );
+                assert_eq!(unsafe { oktin_cuda_synchronize() }, 0);
+
+                if mean_bias != 0.0 {
+                    let mut h_bias = vec![0.0f32; m * (k / 64)];
+                    assert_eq!(
+                        unsafe {
+                            oktin_cuda_memcpy_d2h(
+                                h_bias.as_mut_ptr() as *mut c_void,
+                                d_x_bias.as_ptr(),
+                                h_bias.len() * 4,
+                            )
+                        },
+                        0
+                    );
+                    assert!(
+                        h_bias.iter().any(|&b| b.abs() > 1e-2),
+                        "expected non-zero x_bias for shifted-mean input"
+                    );
+                }
+
+                let mut out_ref = vec![0.0f32; m * n];
+                let mut out_new = vec![0.0f32; m * n];
+                assert_eq!(
+                    unsafe {
+                        oktin_cuda_memcpy_d2h(
+                            out_ref.as_mut_ptr() as *mut c_void,
+                            d_out_ref.as_ptr(),
+                            m * n * 4,
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe {
+                        oktin_cuda_memcpy_d2h(
+                            out_new.as_mut_ptr() as *mut c_void,
+                            d_out_new.as_ptr(),
+                            m * n * 4,
+                        )
+                    },
+                    0
+                );
+
+                let mut max_err_vs_old = 0.0f32;
+                let mut max_err_vs_fp32 = 0.0f32;
+                for row in 0..m {
+                    for col in 0..n {
+                        let v_new = out_new[row * n + col];
+                        let v_old = out_ref[row * n + col];
+                        let e_old = (v_new - v_old).abs();
+                        if e_old > max_err_vs_old {
+                            max_err_vs_old = e_old;
+                        }
+                        let mut acc = 0.0f32;
+                        for i in 0..k {
+                            acc += x[row * k + i] * w_q4_ref[col * k + i];
+                        }
+                        let e_fp32 = (v_new - acc).abs();
+                        if e_fp32 > max_err_vs_fp32 {
+                            max_err_vs_fp32 = e_fp32;
+                        }
+                    }
+                }
+                eprintln!(
+                    "q4_dp4a_prefill parity M={m:>3} N={n:>3} K={k:>3}: vs_old_dp4a={max_err_vs_old:.3e}, vs_fp32_ref={max_err_vs_fp32:.3e}"
+                );
+                assert!(
+                    max_err_vs_old <= 1e-4,
+                    "q4_dp4a_prefill vs old DP4A failed for M={m} N={n} K={k}: {max_err_vs_old} > 1e-4"
+                );
+                let fp32_tol = if mean_bias != 0.0 { 2e-2 } else { 1e-2 };
+                assert!(
+                    max_err_vs_fp32 <= fp32_tol,
+                    "q4_dp4a_prefill vs FP32 ref failed for M={m} N={n} K={k}: {max_err_vs_fp32} > {fp32_tol}"
+                );
+            }
         }
     }
 
