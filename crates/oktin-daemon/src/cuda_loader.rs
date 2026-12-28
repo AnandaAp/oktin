@@ -158,8 +158,17 @@ pub fn load_resident_cuda_with_options_and_label(
         Err(format!("missing tensor: {}", candidates.join(", ")))
     };
 
-    let uploader =
-        std::cell::RefCell::new(oktin_cuda::resident::PinnedH2DUploader::new().ok());
+    // Declare GPU weight containers *before* `uploader` so Rust's LIFO drop order
+    // guarantees `PinnedH2DUploader::drop` syncs the upload stream before any `DeviceBuf`
+    // is freed on an early `?` error path.
+    let mut embed_w_slot: Option<DeviceWeight> = None;
+    let mut final_norm_w_slot: Option<DeviceBuf> = None;
+    let mut lm_head_w_slot: Option<DeviceWeight> = None;
+    let mut score_head_slot: Option<(DeviceBuf, usize)> = None;
+    let mut layers: Vec<ResidentLayerWeights> = Vec::with_capacity(gpu_layers);
+    let (q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim) = {
+        let uploader =
+            std::cell::RefCell::new(oktin_cuda::resident::PinnedH2DUploader::new().ok());
     let do_upload_bytes = |data: &[u8]| -> Result<DeviceBuf, oktin_cuda::CudaError> {
         if let Some(u) = uploader.borrow_mut().as_mut() {
             u.upload_bytes(data)
@@ -379,14 +388,14 @@ pub fn load_resident_cuda_with_options_and_label(
         ));
     };
 
-    let embed_w = upload_weight(&["model.embed_tokens.weight", "embed_tokens.weight"])?;
-    let final_norm_w = upload_buf(&["model.norm.weight", "norm.weight"])?;
-    let lm_head_w = if entries.iter().any(|e| e.name == "lm_head.weight") {
+    embed_w_slot = Some(upload_weight(&["model.embed_tokens.weight", "embed_tokens.weight"])?);
+    final_norm_w_slot = Some(upload_buf(&["model.norm.weight", "norm.weight"])?);
+    lm_head_w_slot = if entries.iter().any(|e| e.name == "lm_head.weight") {
         Some(upload_weight(&["lm_head.weight"])?)
     } else {
         None
     };
-    let score_head = [
+    score_head_slot = [
         "score.weight",
         "classifier.weight",
         "classifier.out_proj.weight",
@@ -403,7 +412,7 @@ pub fn load_resident_cuda_with_options_and_label(
         upload_weight(&[e.name.as_str()]).ok().map(|w| (w, out_dim))
     });
 
-    let mut layers = Vec::with_capacity(gpu_layers);
+
     let mut gpu_progress = crate::LoadProgress::new(gpu_progress_label, gpu_layers);
     for l in 0..gpu_layers {
         let lp = format!("{layer_prefix}{l}.");
@@ -455,9 +464,9 @@ pub fn load_resident_cuda_with_options_and_label(
                 let b_v = &bbf16[(q_dim + kv_dim) * 2..(q_dim + 2 * kv_dim) * 2];
                 let _ = loader.advise_tensor(&be.name, AdviceHint::DontNeed);
                 (
-                    Some(DeviceBuf::upload_bytes(b_q).map_err(|e| e.to_string())?),
-                    Some(DeviceBuf::upload_bytes(b_k).map_err(|e| e.to_string())?),
-                    Some(DeviceBuf::upload_bytes(b_v).map_err(|e| e.to_string())?),
+                    Some(do_upload_bytes(b_q).map_err(|e| e.to_string())?),
+                    Some(do_upload_bytes(b_k).map_err(|e| e.to_string())?),
+                    Some(do_upload_bytes(b_v).map_err(|e| e.to_string())?),
                 )
             } else {
                 (None, None, None)
@@ -510,6 +519,18 @@ pub fn load_resident_cuda_with_options_and_label(
         });
         gpu_progress.update(l + 1);
     }
+        // Synchronize all queued pinned H2D transfers and release the 32 MiB pinned staging pool
+        // immediately after GPU weights finish uploading (and before CPU layers or engine init).
+        if let Some(mut u) = uploader.into_inner() {
+            u.sync()
+                .map_err(|err| format!("pinned H2D upload sync failed: {err}"))?;
+        }
+        (q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim)
+    };
+    let embed_w = embed_w_slot.ok_or_else(|| "missing embed_tokens weight".to_string())?;
+    let final_norm_w = final_norm_w_slot.ok_or_else(|| "missing final norm weight".to_string())?;
+    let lm_head_w = lm_head_w_slot;
+    let score_head = score_head_slot;
 
     let mut cpu_layers = Vec::with_capacity(n_layers.saturating_sub(gpu_layers));
     {
@@ -551,12 +572,6 @@ pub fn load_resident_cuda_with_options_and_label(
         max_seq,
     };
 
-    // Synchronize all queued pinned H2D transfers and release the 32 MiB pinned staging pool
-    // before handing weights to ResidentCudaEngine.
-    if let Some(mut u) = uploader.into_inner() {
-        u.sync()
-            .map_err(|err| format!("pinned H2D upload sync failed: {err}"))?;
-    }
     if let Some(writer) = cache_writer.into_inner() {
         let _ = writer.finish();
     }
