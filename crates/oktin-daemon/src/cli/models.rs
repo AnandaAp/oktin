@@ -605,6 +605,7 @@ fn terminate_daemon_fallback(socket_path: &Path) -> bool {
 pub(crate) fn stop_daemon_at_socket(socket_path: &Path) -> (bool, bool) {
     let pid_path = oktin_daemon::daemon_pid_path(socket_path);
     let device_path = oktin_daemon::daemon_device_path(socket_path);
+    let ctx_path = oktin_daemon::daemon_ctx_path(socket_path);
     let had_socket = socket_path.exists();
 
     let pid_opt =
@@ -619,6 +620,9 @@ pub(crate) fn stop_daemon_at_socket(socket_path: &Path) -> (bool, bool) {
         }
         if device_path.exists() {
             let _ = fs::remove_file(&device_path);
+        }
+        if ctx_path.exists() {
+            let _ = fs::remove_file(&ctx_path);
         }
         if socket_path.exists() {
             let _ = fs::remove_file(socket_path);

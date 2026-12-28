@@ -372,10 +372,113 @@ pub fn daemon_pid_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+pub const MAX_CTX_LEN: usize = 1_048_576;
+
 pub fn daemon_device_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     let mut os = socket_path.as_os_str().to_os_string();
     os.push(".device");
     std::path::PathBuf::from(os)
+}
+
+pub fn daemon_ctx_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".ctx");
+    std::path::PathBuf::from(os)
+}
+
+/// Validates a `--ctx` value string as a positive integer within `[1, MAX_CTX_LEN]`.
+pub fn parse_ctx_value(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--ctx requires a positive integer value".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid --ctx value {raw:?}. Expected an integer between 1 and {MAX_CTX_LEN}."
+        ));
+    }
+    let val = trimmed.parse::<usize>().map_err(|_| {
+        format!("Invalid --ctx value {raw:?}. Expected an integer between 1 and {MAX_CTX_LEN}.")
+    })?;
+    if val == 0 || val > MAX_CTX_LEN {
+        return Err(format!(
+            "Invalid --ctx value {val}. Expected an integer between 1 and {MAX_CTX_LEN}."
+        ));
+    }
+    Ok(val)
+}
+
+/// Parses `--ctx <n>` or `--ctx=<n>` from CLI arguments.
+/// Stops at `"--"`, skips values of `value_flags`, rejects duplicates, and validates every value.
+pub fn parse_ctx_flag(args: &[String], value_flags: &[&str]) -> Result<Option<usize>, String> {
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--ctx" {
+            let next = args.get(i + 1).ok_or_else(|| {
+                format!("Missing value for --ctx. Expected an integer between 1 and {MAX_CTX_LEN}.")
+            })?;
+            let val = parse_ctx_value(next)?;
+            if found.is_some() {
+                return Err("Duplicate --ctx flag specified.".to_string());
+            }
+            found = Some(val);
+            i += 2;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--ctx=") {
+            let val = parse_ctx_value(raw)?;
+            if found.is_some() {
+                return Err("Duplicate --ctx flag specified.".to_string());
+            }
+            found = Some(val);
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+/// Returns the existing hardcoded default `max_seq` for `(device, quant, has_cuda)`.
+/// Matches `cmd_up`: `1024` only on CUDA/GPU/hybrid with `bf16`; `2048` otherwise.
+pub fn default_max_seq(device: &str, quant: &str, has_cuda: bool) -> usize {
+    let is_gpu = matches!(
+        device.trim().to_ascii_lowercase().as_str(),
+        "cuda" | "gpu" | "hybrid"
+    );
+    if has_cuda && is_gpu && quant.trim().eq_ignore_ascii_case("bf16") {
+        1024
+    } else {
+        2048
+    }
+}
+
+/// Resolves effective KV context length (`max_seq`), preserving `default_max_seq` when `--ctx` is omitted.
+pub fn resolve_max_seq(explicit_ctx: Option<usize>, default_max_seq: usize) -> usize {
+    explicit_ctx.unwrap_or(default_max_seq)
+}
+
+/// Returns `true` if `explicit_ctx` is `None` or matches the running daemon's `.ctx` sidecar.
+pub fn daemon_matches_ctx(socket_path: &Path, explicit_ctx: Option<usize>) -> bool {
+    match explicit_ctx {
+        None => true,
+        Some(req_ctx) => {
+            let ctx_path = daemon_ctx_path(socket_path);
+            read_sidecar_bounded(&ctx_path, 64)
+                .and_then(|s| parse_ctx_value(&s).ok())
+                .map(|active| active == req_ctx)
+                .unwrap_or(false)
+        }
+    }
 }
 
 pub fn normalize_device_label(device: &str) -> Option<&'static str> {
@@ -904,6 +1007,10 @@ mod pid_tests {
             daemon_device_path(sock),
             Path::new("/tmp/oktin/oktin.sock.device")
         );
+        assert_eq!(
+            daemon_ctx_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.ctx")
+        );
         assert_eq!(normalize_device_label("cuda"), Some("gpu"));
         assert_eq!(normalize_device_label("GPU"), Some("gpu"));
         assert_eq!(normalize_device_label(" cpu "), Some("cpu"));
@@ -932,6 +1039,74 @@ mod pid_tests {
         assert_eq!(parse_pid("-5"), None);
         assert_eq!(parse_pid(""), None);
         assert_eq!(parse_pid("not-a-pid"), None);
+    }
+
+    #[test]
+    fn test_parse_and_resolve_ctx() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let run_vf = ["--system", "--prompt", "--socket", "--device", "--quant"];
+
+        assert_eq!(parse_ctx_flag(&s(&["run", "m"]), &run_vf), Ok(None));
+        assert_eq!(
+            parse_ctx_flag(&s(&["run", "m", "--ctx", "20480"]), &run_vf),
+            Ok(Some(20480))
+        );
+        assert_eq!(parse_ctx_flag(&s(&["--ctx=8192"]), &run_vf), Ok(Some(8192)));
+        assert_eq!(
+            parse_ctx_flag(&s(&["--ctx", " 4096 "]), &run_vf),
+            Ok(Some(4096))
+        );
+        // Ignored inside other flag values and after `--`
+        assert_eq!(
+            parse_ctx_flag(&s(&["run", "m", "--system", "--ctx=0"]), &run_vf),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_ctx_flag(&s(&["bench", "--prompt", "--ctx"]), &run_vf),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_ctx_flag(&s(&["run", "m", "--", "--ctx", "bad"]), &run_vf),
+            Ok(None)
+        );
+        // Error cases
+        assert!(parse_ctx_flag(&s(&["--ctx"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "--q4"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "--socket"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx="]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "0"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "-16"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "+4096"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "abc"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", ""]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", &(MAX_CTX_LEN + 1).to_string()]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", &usize::MAX.to_string()]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "2048", "--ctx", "8192"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "2048", "--ctx", "bad"]), &run_vf).is_err());
+        assert_eq!(parse_ctx_value(&MAX_CTX_LEN.to_string()), Ok(MAX_CTX_LEN));
+
+        // Defaults match cmd_up
+        assert_eq!(default_max_seq("cpu", "bf16", true), 2048);
+        assert_eq!(default_max_seq("cpu", "q4", true), 2048);
+        assert_eq!(default_max_seq("gpu", "bf16", true), 1024);
+        assert_eq!(default_max_seq("hybrid", "bf16", true), 1024);
+        assert_eq!(default_max_seq("gpu", "bf16", false), 2048);
+        assert_eq!(default_max_seq("gpu", "q8", true), 2048);
+        assert_eq!(default_max_seq("gpu", "q4", true), 2048);
+        assert_eq!(resolve_max_seq(None, 2048), 2048);
+        assert_eq!(resolve_max_seq(None, 1024), 1024);
+        assert_eq!(resolve_max_seq(Some(20480), 2048), 20480);
+
+        // Sidecar match handles trailing newline and missing file
+        let sock = std::env::temp_dir().join(format!("oktin_ctx_match_{}.sock", std::process::id()));
+        let ctx_path = daemon_ctx_path(&sock);
+        let _ = std::fs::remove_file(&ctx_path);
+        assert!(daemon_matches_ctx(&sock, None));
+        assert!(!daemon_matches_ctx(&sock, Some(4096)));
+        write_sidecar_private(&ctx_path, "4096\n").expect("write ctx sidecar");
+        assert!(daemon_matches_ctx(&sock, Some(4096)));
+        assert!(!daemon_matches_ctx(&sock, Some(2048)));
+        let _ = std::fs::remove_file(&ctx_path);
     }
 
     #[test]

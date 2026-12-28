@@ -204,7 +204,13 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 pub fn cmd_bench(
     args: &[String],
-    ensure_daemon: impl FnOnce(&std::path::Path, &str, &str, &str) -> Result<IpcClient, String>,
+    ensure_daemon: impl FnOnce(
+        &std::path::Path,
+        &str,
+        &str,
+        &str,
+        Option<usize>,
+    ) -> Result<IpcClient, String>,
 ) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
@@ -214,9 +220,24 @@ pub fn cmd_bench(
             oktin_protocol::LogLevel::Error,
             "oktin-cli",
             "missing_model_arg",
-            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
+            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--ctx N] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
         );
         std::process::exit(1);
+    };
+    let bench_value_flags = [
+        "--model", "--device", "--quant", "--runs", "--soak", "--prompt", "--socket",
+    ];
+    let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &bench_value_flags) {
+        Ok(c) => c,
+        Err(msg) => {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Error,
+                "oktin-cli",
+                "invalid_ctx",
+                "{msg}"
+            );
+            std::process::exit(1);
+        }
     };
     let device_raw = parse_flag_value(args, "--device").unwrap_or_else(|| "auto".to_string());
     let Some(device_norm) = oktin_daemon::normalize_device_label(&device_raw) else {
@@ -276,7 +297,8 @@ pub fn cmd_bench(
                     .unwrap_or(false)
             }
         };
-        if matches_model && matches_device {
+        let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
+        if matches_model && matches_device && matches_ctx {
             existing_client = Some(c);
         } else {
             if show_progress {
@@ -286,7 +308,7 @@ pub fn cmd_bench(
                     format!("{runs} run(s)")
                 };
                 eprintln!(
-                    "Benchmarking {model} ({device}, {quant}, {mode_desc}) — restarting daemon for requested model/device..."
+                    "Benchmarking {model} ({device}, {quant}, {mode_desc}) — restarting daemon for requested model/device/ctx..."
                 );
             }
             drop(c);
@@ -307,7 +329,7 @@ pub fn cmd_bench(
             };
             eprintln!("Benchmarking {model} ({device}, {quant}, {mode_desc}) — starting daemon...");
         }
-        match ensure_daemon(&socket_path, &model, device_norm, &quant) {
+        match ensure_daemon(&socket_path, &model, device_norm, &quant, explicit_ctx) {
             Ok(c) => c,
             Err(err) => {
                 oktin_protocol::oktin_log!(

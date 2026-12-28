@@ -51,6 +51,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --model <path>         Model file or directory (.safetensors / .oktin)\n\
                --device <mode>        Device mode: auto | cpu | gpu | hybrid (default: cpu)\n\
                --quant <tier>         Quantization: bf16 | auto | q8 | q6 | q5 | q4 | q4_i64 | q3 | q2\n\
+               --ctx <n>              Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --kv-quant <mode>      KV cache mode: bf16 | q8 | k8v4 | turbo\n\
                --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
                --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
@@ -76,6 +77,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --device <mode>                     Explicit device mode\n\
                --q4 | --bf16                       Select weight precision (default: --q4)\n\
                --quant <tier>                      Explicit quantization tier\n\
+               --ctx <n>                           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                -q, --quiet                         Print pure generated text only (for pipes/bots)\n\
                --json-stream                       Emit NDJSON events per line (for bots/scripts)\n\
                --system <prompt>                   Optional system prompt\n\
@@ -265,6 +267,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --model <name>      Model name or path (required)\n\
                --device <mode>     auto | gpu | cpu | hybrid (default: auto)\n\
                --quant <tier>      q4 | bf16 (default: q4)\n\
+               --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\
                --prompt <text>     Custom benchmark prompt\n\
                --socket <path>     Override IPC socket path\n\

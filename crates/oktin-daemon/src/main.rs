@@ -115,6 +115,30 @@ fn cmd_up(args: &[String]) {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(4);
     let speculative_ngram = args.iter().any(|a| a == "--speculative-ngram");
+    let serve_value_flags = [
+        "--socket",
+        "--model",
+        "--device",
+        "--quant",
+        "--kv-quant",
+        "--gpu-layers",
+        "--parallel",
+        "--mode",
+        "--memory-guard",
+        "--draft-model",
+        "--speculative-k",
+        "--zdr-mode",
+        "--devices",
+        "--gpu-split",
+    ];
+    let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &serve_value_flags) {
+        Ok(c) => c,
+        Err(msg) => {
+            oktin_log!(LogLevel::Error, "oktin-daemon", "invalid_ctx", "{msg}");
+            process::exit(1);
+        }
+    };
+    let mut loaded_max_seq: Option<usize> = None;
     let explicit_kv_quant_str =
         parse_flag_value(args, "--kv-quant").or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
     let use_turbo_kv = explicit_kv_quant_str
@@ -324,16 +348,29 @@ fn cmd_up(args: &[String]) {
             );
         }
         let label = quant_policy.label();
-        println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
+        let cpu_max_seq = oktin_daemon::resolve_max_seq(explicit_ctx, 2048);
+        if let Some(req) = explicit_ctx
+            && let Some(model_max) = loader.metadata().max_position_embeddings
+            && req > model_max as usize
+        {
+            oktin_log!(
+                LogLevel::Warn,
+                "oktin-daemon",
+                "ctx_exceeds_model_max",
+                "--ctx {req} exceeds model max_position_embeddings={model_max}; generation may degrade beyond {model_max} tokens."
+            );
+        }
+        println!("Quantizing model weights to CPU {label} (max_seq={cpu_max_seq})...");
         let t_cpu_load = std::time::Instant::now();
         match oktin_core::CpuResidentEngine::load_with_policy_budget(
             loader.as_ref(),
-            2048,
+            cpu_max_seq,
             quant_policy,
             Some(state.profile.budget.hot_ram_budget_mb),
             !zdr.allow_kv_spill,
         ) {
             Ok(mut ce) => {
+                loaded_max_seq = Some(cpu_max_seq);
                 let cpu_load_ms = t_cpu_load.elapsed().as_secs_f64() * 1000.0;
                 state
                     .load_ms
@@ -385,7 +422,19 @@ fn cmd_up(args: &[String]) {
         }
         let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
         let total_layers = loader.metadata().layer_count as usize;
-        let max_seq = if use_q4 { 2048 } else { 1024 };
+        let max_seq =
+            oktin_daemon::resolve_max_seq(explicit_ctx, if use_q4 { 2048 } else { 1024 });
+        if let Some(req) = explicit_ctx
+            && let Some(model_max) = loader.metadata().max_position_embeddings
+            && req > model_max as usize
+        {
+            oktin_log!(
+                LogLevel::Warn,
+                "oktin-daemon",
+                "ctx_exceeds_model_max",
+                "--ctx {req} exceeds model max_position_embeddings={model_max}; generation may degrade beyond {model_max} tokens."
+            );
+        }
         let gpu_limit = if device_mode == DeviceMode::Hybrid
             || (device_mode == DeviceMode::Gpu && gpu_layer_override.is_none())
         {
@@ -502,6 +551,7 @@ fn cmd_up(args: &[String]) {
                     ce.cpu_layer_count()
                 );
                 state.set_cuda_engine(ce);
+                loaded_max_seq = Some(max_seq);
                 if let Some(ref dpath) = draft_model_path {
                     match load_optional_model_auto(Some(dpath)) {
                         Ok((Some(dloader), _, dname)) => {
@@ -583,6 +633,7 @@ fn cmd_up(args: &[String]) {
 
     let pid_path = oktin_daemon::daemon_pid_path(server.path());
     let device_path = oktin_daemon::daemon_device_path(server.path());
+    let ctx_path = oktin_daemon::daemon_ctx_path(server.path());
     let device_label = match device_mode {
         DeviceMode::Cpu => "cpu",
         DeviceMode::Gpu => "gpu",
@@ -590,6 +641,11 @@ fn cmd_up(args: &[String]) {
     };
     let _ = oktin_daemon::write_sidecar_private(&pid_path, &process::id().to_string());
     let _ = oktin_daemon::write_sidecar_private(&device_path, device_label);
+    if let Some(active_ctx) = loaded_max_seq {
+        let _ = oktin_daemon::write_sidecar_private(&ctx_path, &active_ctx.to_string());
+    } else {
+        let _ = fs::remove_file(&ctx_path);
+    }
 
     println!(
         "Oktin daemon listening on UDS {} (mode 0600, no TCP ports)",
@@ -599,6 +655,7 @@ fn cmd_up(args: &[String]) {
     if let Err(err) = serve_server(server, state) {
         let _ = fs::remove_file(&pid_path);
         let _ = fs::remove_file(&device_path);
+        let _ = fs::remove_file(&ctx_path);
         oktin_log!(
             LogLevel::Error,
             "oktin-daemon",
@@ -609,6 +666,7 @@ fn cmd_up(args: &[String]) {
     }
     let _ = fs::remove_file(&pid_path);
     let _ = fs::remove_file(&device_path);
+    let _ = fs::remove_file(&ctx_path);
 }
 
 fn cmd_status(args: &[String]) {
@@ -813,7 +871,7 @@ fn ensure_daemon_for_task(
         #[cfg(windows)]
         thread::sleep(Duration::from_millis(250));
     }
-    ensure_daemon_running(socket_path, model_arg, device_opt, quant_opt)
+    ensure_daemon_running(socket_path, model_arg, device_opt, quant_opt, None)
 }
 
 fn ensure_daemon_running(
@@ -821,6 +879,7 @@ fn ensure_daemon_running(
     model_arg: &str,
     device_opt: &str,
     quant_opt: &str,
+    ctx_opt: Option<usize>,
 ) -> Result<IpcClient, String> {
     if let Ok(client) = IpcClient::connect_at(socket_path) {
         return Ok(client);
@@ -843,6 +902,10 @@ fn ensure_daemon_running(
         cmd.arg("--model").arg(resolved);
     } else if Path::new(model_arg).is_file() {
         cmd.arg("--model").arg(model_arg);
+    }
+
+    if let Some(ctx_len) = ctx_opt {
+        cmd.arg("--ctx").arg(ctx_len.to_string());
     }
 
     if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
@@ -1166,8 +1229,8 @@ fn cmd_run(args: &[String]) {
             continue;
         }
         match arg.as_str() {
-            "--socket" | "--device" | "--quant" | "--zdr-mode" | "--system" | "--devices"
-            | "--gpu-split" => {
+            "--socket" | "--device" | "--quant" | "--ctx" | "--zdr-mode" | "--system"
+            | "--devices" | "--gpu-split" => {
                 skip_next = true;
                 continue;
             }
@@ -1214,16 +1277,35 @@ fn cmd_run(args: &[String]) {
                 unsafe { std::env::set_var("OKTIN_SPECULATIVE_NGRAM", "1") };
                 continue;
             }
+            _ if arg.starts_with("--ctx=") => {
+                continue;
+            }
             _ => positional.push(arg.as_str()),
         }
     }
 
+    let run_value_flags = [
+        "--socket",
+        "--device",
+        "--quant",
+        "--zdr-mode",
+        "--system",
+        "--devices",
+        "--gpu-split",
+    ];
+    let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &run_value_flags) {
+        Ok(c) => c,
+        Err(msg) => {
+            oktin_log!(LogLevel::Error, "oktin-cli", "invalid_ctx", "{msg}");
+            process::exit(1);
+        }
+    };
     if positional.is_empty() {
         oktin_log!(
             LogLevel::Error,
             "oktin-cli",
             "missing_model_arg",
-            "model is required. Usage: oktin run <model> [prompt] [--cpu|--gpu|--hybrid|--auto] [--q4|--bf16]"
+            "model is required. Usage: oktin run <model> [prompt] [--cpu|--gpu|--hybrid|--auto] [--q4|--bf16] [--ctx N]"
         );
         process::exit(1);
     }
@@ -1320,7 +1402,8 @@ fn cmd_run(args: &[String]) {
                     .unwrap_or(false)
             }
         };
-        if matches_model && matches_device {
+        let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
+        if matches_model && matches_device && matches_ctx {
             existing_client = Some(c);
         } else {
             drop(c);
@@ -1353,11 +1436,9 @@ fn cmd_run(args: &[String]) {
         // Default to native Q4_G64 on all devices (CPU, Hybrid, GPU) unless --bf16 is requested.
         let quant_flag = parse_flag_value(args, "--quant");
         let chosen_quant = quant_override.or(quant_flag.as_deref()).unwrap_or("q4");
-        let ctx_len = if chosen_quant.eq_ignore_ascii_case("q4") {
-            2048
-        } else {
-            1024
-        };
+        let default_ctx =
+            oktin_daemon::default_max_seq(effective_device, chosen_quant, cfg!(feature = "cuda"));
+        let ctx_len = oktin_daemon::resolve_max_seq(explicit_ctx, default_ctx);
 
         // Explicit single-line startup receipt (no silent context/device defaults).
         let profile = oktin_hw::profile::OktinDeviceProfile::detect(
@@ -1389,17 +1470,23 @@ fn cmd_run(args: &[String]) {
                     profile.governor_mode
                 );
             }
-            if chosen_quant.eq_ignore_ascii_case("bf16") {
+            if explicit_ctx.is_none() && default_ctx == 1024 {
                 oktin_log!(
                     LogLevel::Info,
                     "oktin-cli",
                     "bf16_ctx_cap",
-                    "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048."
+                    "context capped to ctx={ctx_len} for BF16 headroom. Pass --q4 for ctx=2048 or --ctx <n> to override."
                 );
             }
         }
 
-        match ensure_daemon_running(&socket_path, model, effective_device, chosen_quant) {
+        match ensure_daemon_running(
+            &socket_path,
+            model,
+            effective_device,
+            chosen_quant,
+            explicit_ctx,
+        ) {
             Ok(c) => c,
             Err(err) => {
                 oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");
@@ -1494,7 +1581,8 @@ fn cmd_default(args: &[String]) {
             } else {
                 ("cpu", "q4")
             };
-            let mut client = match ensure_daemon_running(&socket_path, &model, dev, quant) {
+            let mut client =
+                match ensure_daemon_running(&socket_path, &model, dev, quant, None) {
                 Ok(c) => c,
                 Err(err) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");
