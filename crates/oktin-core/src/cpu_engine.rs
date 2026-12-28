@@ -2419,7 +2419,7 @@ impl CpuLayer {
         l: usize,
         use_q4: bool,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        cache_writer: Option<&mut dyn oktin_loader::q4_cache::Q4CacheSink>,
     ) -> Result<Self, String> {
         Self::load_with_cache_timings(loader, l, use_q4, q4_cache, cache_writer, None)
     }
@@ -2430,7 +2430,7 @@ impl CpuLayer {
         l: usize,
         use_q4: bool,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        cache_writer: Option<&mut dyn oktin_loader::q4_cache::Q4CacheSink>,
         timings: Option<&mut LoadPhaseTimings>,
     ) -> Result<Self, String> {
         let policy = if use_q4 {
@@ -2466,7 +2466,7 @@ impl CpuLayer {
         total_layers: usize,
         policy: CpuQuantPolicy,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        cache_writer: Option<&mut dyn oktin_loader::q4_cache::Q4CacheSink>,
     ) -> Result<Self, String> {
         Self::load_with_policy_and_cache_timings(
             loader,
@@ -2486,7 +2486,7 @@ impl CpuLayer {
         total_layers: usize,
         policy: CpuQuantPolicy,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        mut cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        mut cache_writer: Option<&mut dyn oktin_loader::q4_cache::Q4CacheSink>,
         mut timings: Option<&mut LoadPhaseTimings>,
     ) -> Result<Self, String> {
         let local_timings = std::cell::RefCell::new(LoadPhaseTimings::default());

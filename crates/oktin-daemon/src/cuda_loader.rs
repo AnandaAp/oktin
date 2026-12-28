@@ -117,7 +117,7 @@ pub fn load_resident_cuda_with_options_and_label(
     gpu_progress_label: &'static str,
 ) -> Result<ResidentCudaEngine, String> {
     use oktin_loader::q4_cache::{
-        Q4CacheEntry, Q4CacheMetadata, Q4CacheMmap, Q4CacheWriter, compute_fingerprint,
+        AsyncQ4CacheWriter, Q4CacheEntry, Q4CacheMetadata, Q4CacheMmap, compute_fingerprint,
         default_q4_cache_dir,
     };
 
@@ -143,10 +143,10 @@ pub fn load_resident_cuda_with_options_and_label(
         }
         _ => None,
     };
-    let cache_writer: std::cell::RefCell<Option<Q4CacheWriter>> =
+    let cache_writer: std::cell::RefCell<Option<AsyncQ4CacheWriter>> =
         std::cell::RefCell::new(match (cache_fp, cache_path.as_ref(), q4_cache.is_none()) {
             (Some(fp), Some(path), true) => {
-                Q4CacheWriter::create(path, fp, Q4CacheMetadata::default()).ok()
+                AsyncQ4CacheWriter::create(path, fp, Q4CacheMetadata::default()).ok()
             }
             _ => None,
         });
@@ -592,7 +592,9 @@ pub fn load_resident_cuda_with_options_and_label(
                 l,
                 use_q4,
                 q4_cache.as_ref(),
-                writer_guard.as_mut(),
+                writer_guard
+                    .as_mut()
+                    .map(|w| w as &mut dyn oktin_loader::q4_cache::Q4CacheSink),
                 Some(&mut *timings.borrow_mut()),
             )?);
             cpu_progress.update(l - gpu_layers + 1);
@@ -623,7 +625,14 @@ pub fn load_resident_cuda_with_options_and_label(
 
     if let Some(writer) = cache_writer.into_inner() {
         let t_cw = std::time::Instant::now();
-        let _ = writer.finish();
+        if let Err(err) = writer.finish() {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Warn,
+                "oktin-daemon",
+                "q4_cache_write_failed",
+                "async Q4 cache finalization failed (non-fatal, partial cache cleaned): {err}"
+            );
+        }
         timings.borrow_mut().cache_write += t_cw.elapsed();
     }
     if let Some(cache) = q4_cache {
