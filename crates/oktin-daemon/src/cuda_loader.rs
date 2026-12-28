@@ -95,6 +95,27 @@ pub fn load_resident_cuda_with_options(
     kv_quant: oktin_protocol::KvMode,
     cache_tag: Option<&str>,
 ) -> Result<ResidentCudaEngine, String> {
+    load_resident_cuda_with_options_and_label(
+        loader,
+        max_seq,
+        use_q4,
+        gpu_layer_limit,
+        kv_quant,
+        cache_tag,
+        "GPU",
+    )
+}
+
+#[cfg(feature = "cuda")]
+pub fn load_resident_cuda_with_options_and_label(
+    loader: &dyn ModelFormatLoader,
+    max_seq: usize,
+    use_q4: bool,
+    gpu_layer_limit: Option<usize>,
+    kv_quant: oktin_protocol::KvMode,
+    cache_tag: Option<&str>,
+    gpu_progress_label: &'static str,
+) -> Result<ResidentCudaEngine, String> {
     use oktin_loader::q4_cache::{
         Q4CacheEntry, Q4CacheMetadata, Q4CacheMmap, Q4CacheWriter, compute_fingerprint,
         default_q4_cache_dir,
@@ -354,6 +375,7 @@ pub fn load_resident_cuda_with_options(
     });
 
     let mut layers = Vec::with_capacity(gpu_layers);
+    let mut gpu_progress = crate::LoadProgress::new(gpu_progress_label, gpu_layers);
     for l in 0..gpu_layers {
         let lp = format!("{layer_prefix}{l}.");
         let q_name = format!("{lp}self_attn.q_proj.weight");
@@ -457,11 +479,14 @@ pub fn load_resident_cuda_with_options(
             up_w,
             down_w: upload_weight(&[&format!("{lp}mlp.down_proj.weight")])?,
         });
+        gpu_progress.update(l + 1);
     }
 
     let mut cpu_layers = Vec::with_capacity(n_layers.saturating_sub(gpu_layers));
     {
         let mut writer_guard = cache_writer.borrow_mut();
+        let cpu_total = n_layers.saturating_sub(gpu_layers);
+        let mut cpu_progress = crate::LoadProgress::new("CPU", cpu_total);
         for l in gpu_layers..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
             cpu_layers.push(oktin_core::cpu_engine::CpuLayer::load_with_cache(
@@ -471,6 +496,7 @@ pub fn load_resident_cuda_with_options(
                 q4_cache.as_ref(),
                 writer_guard.as_mut(),
             )?);
+            cpu_progress.update(l - gpu_layers + 1);
         }
     }
 

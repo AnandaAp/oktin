@@ -467,6 +467,123 @@ pub fn resolve_max_seq(explicit_ctx: Option<usize>, default_max_seq: usize) -> u
     explicit_ctx.unwrap_or(default_max_seq)
 }
 
+/// Formats a single-line model layer-loading progress update with optional ETA.
+pub fn format_load_progress(label: &str, done: usize, total: usize, elapsed_s: f64) -> String {
+    let total_safe = total.max(1);
+    let done_clamped = done.min(total_safe);
+    let pct = (done_clamped.saturating_mul(100)) / total_safe;
+    if done_clamped > 0 && done_clamped < total_safe && elapsed_s.is_finite() && elapsed_s > 0.05 {
+        let rate = done_clamped as f64 / elapsed_s;
+        let eta_s = ((total_safe - done_clamped) as f64 / rate).max(0.0);
+        format!(
+            "Loading {label} layers: {done_clamped}/{total_safe} ({pct}%) | {elapsed_s:.1}s | ETA {eta_s:.0}s"
+        )
+    } else {
+        format!("Loading {label} layers: {done_clamped}/{total_safe} ({pct}%) | {elapsed_s:.1}s")
+    }
+}
+
+/// Decides whether a progress line should be emitted now (TTY: 250ms cadence; non-TTY: 10% or 2s).
+pub fn should_emit_load_progress(
+    is_tty: bool,
+    done: usize,
+    total: usize,
+    last_pct_bucket: usize,
+    since_last_ms: u128,
+) -> bool {
+    if total == 0 {
+        return false;
+    }
+    if done >= total {
+        return true;
+    }
+    if is_tty {
+        since_last_ms >= 250
+    } else {
+        let pct_bucket = (done.saturating_mul(10)) / total;
+        pct_bucket > last_pct_bucket || since_last_ms >= 2_000
+    }
+}
+
+/// Throttled stderr reporter for per-layer CPU (RAM) and GPU (VRAM) model loading.
+pub struct LoadProgress {
+    label: &'static str,
+    total: usize,
+    started: std::time::Instant,
+    last_emit: std::time::Instant,
+    last_pct_bucket: usize,
+    max_len: usize,
+    is_tty: bool,
+    emitted: bool,
+    finished: bool,
+}
+
+impl LoadProgress {
+    pub fn new(label: &'static str, total: usize) -> Self {
+        use std::io::{IsTerminal, Write};
+        // Ensure preceding stdout banners appear before stderr progress in redirected logs.
+        let _ = std::io::stdout().flush();
+        let now = std::time::Instant::now();
+        Self {
+            label,
+            total,
+            started: now,
+            last_emit: now,
+            last_pct_bucket: 0,
+            max_len: 0,
+            is_tty: std::io::stderr().is_terminal(),
+            emitted: false,
+            finished: false,
+        }
+    }
+
+    pub fn update(&mut self, done: usize) {
+        use std::io::Write;
+        if self.total == 0 || self.finished {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since_ms = now.duration_since(self.last_emit).as_millis();
+        if !should_emit_load_progress(self.is_tty, done, self.total, self.last_pct_bucket, since_ms)
+        {
+            return;
+        }
+        let elapsed_s = now.duration_since(self.started).as_secs_f64();
+        let msg = format_load_progress(self.label, done, self.total, elapsed_s);
+        let pad = self.max_len.saturating_sub(msg.len());
+        self.max_len = self.max_len.max(msg.len());
+        self.emitted = true;
+        let mut stderr = std::io::stderr().lock();
+        if self.is_tty {
+            if done >= self.total {
+                let _ = writeln!(stderr, "\r{msg}{:pad$}", "");
+                self.finished = true;
+            } else {
+                let _ = write!(stderr, "\r{msg}{:pad$}", "");
+            }
+        } else {
+            let _ = writeln!(stderr, "{msg}");
+            if done >= self.total {
+                self.finished = true;
+            }
+        }
+        let _ = stderr.flush();
+        self.last_emit = now;
+        self.last_pct_bucket = (done.saturating_mul(10)) / self.total;
+    }
+}
+
+impl Drop for LoadProgress {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if self.is_tty && self.emitted && !self.finished {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr);
+            let _ = stderr.flush();
+        }
+    }
+}
+
 /// Returns `true` if `explicit_ctx` is `None` or matches the running daemon's `.ctx` sidecar.
 pub fn daemon_matches_ctx(socket_path: &Path, explicit_ctx: Option<usize>) -> bool {
     match explicit_ctx {
@@ -1138,5 +1255,42 @@ mod pid_tests {
         // Second flush is empty
         dec.flush_lossy(&mut out);
         assert_eq!(out, "");
+    }
+}
+
+#[cfg(test)]
+mod load_progress_tests {
+    use super::*;
+
+    #[test]
+    fn test_load_progress_formatting_and_throttling() {
+        assert_eq!(
+            format_load_progress("GPU", 0, 40, 0.0),
+            "Loading GPU layers: 0/40 (0%) | 0.0s"
+        );
+        assert_eq!(
+            format_load_progress("GPU", 20, 40, 10.0),
+            "Loading GPU layers: 20/40 (50%) | 10.0s | ETA 10s"
+        );
+        assert_eq!(
+            format_load_progress("GPU", 50, 40, 12.0),
+            "Loading GPU layers: 40/40 (100%) | 12.0s"
+        );
+        assert_eq!(
+            format_load_progress("GPU", 10, 40, f64::INFINITY),
+            "Loading GPU layers: 10/40 (25%) | infs"
+        );
+        assert_eq!(
+            format_load_progress("CPU", 40, 40, 12.34),
+            "Loading CPU layers: 40/40 (100%) | 12.3s"
+        );
+        assert!(!should_emit_load_progress(true, 1, 0, 0, 5_000));
+        assert!(should_emit_load_progress(true, 40, 40, 0, 0));
+        assert!(!should_emit_load_progress(true, 5, 40, 0, 100));
+        assert!(should_emit_load_progress(true, 5, 40, 0, 250));
+        assert!(!should_emit_load_progress(false, 1, 40, 0, 500));
+        assert!(!should_emit_load_progress(false, 4, 40, 1, 100));
+        assert!(should_emit_load_progress(false, 4, 40, 0, 100));
+        assert!(should_emit_load_progress(false, 2, 40, 0, 2_000));
     }
 }

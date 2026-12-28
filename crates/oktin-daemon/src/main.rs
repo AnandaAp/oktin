@@ -362,12 +362,15 @@ fn cmd_up(args: &[String]) {
         }
         println!("Quantizing model weights to CPU {label} (max_seq={cpu_max_seq})...");
         let t_cpu_load = std::time::Instant::now();
-        match oktin_core::CpuResidentEngine::load_with_policy_budget(
+        let mut cpu_progress =
+            oktin_daemon::LoadProgress::new("CPU", loader.metadata().layer_count as usize);
+        match oktin_core::CpuResidentEngine::load_with_policy_budget_progress(
             loader.as_ref(),
             cpu_max_seq,
             quant_policy,
             Some(state.profile.budget.hot_ram_budget_mb),
             !zdr.allow_kv_spill,
+            Some(&mut |done, _total| cpu_progress.update(done)),
         ) {
             Ok(mut ce) => {
                 loaded_max_seq = Some(cpu_max_seq);
@@ -391,6 +394,7 @@ fn cmd_up(args: &[String]) {
                 state.set_cpu_q4_engine(ce);
             }
             Err(err) => {
+                drop(cpu_progress);
                 oktin_log!(
                     LogLevel::Warn,
                     "oktin-daemon",
@@ -560,13 +564,14 @@ fn cmd_up(args: &[String]) {
                             } else {
                                 None
                             };
-                            match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
+                            match oktin_daemon::cuda_loader::load_resident_cuda_with_options_and_label(
                                 dloader.as_ref(),
                                 max_seq,
                                 use_q4,
                                 None,
                                 kv_quant,
                                 dtag,
+                                "GPU draft",
                             ) {
                                 Ok(de) => {
                                     let dvram = de.total_vram_bytes() / (1024 * 1024);

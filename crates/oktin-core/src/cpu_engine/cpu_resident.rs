@@ -65,6 +65,25 @@ impl CpuResidentEngine {
         hot_ram_budget_mb_override: Option<u64>,
         zdr_strict: bool,
     ) -> Result<Self, String> {
+        Self::load_with_policy_budget_progress(
+            loader,
+            max_seq,
+            policy,
+            hot_ram_budget_mb_override,
+            zdr_strict,
+            None,
+        )
+    }
+
+    /// Loads every tensor into RAM with an optional per-layer progress callback `(done, total)`.
+    pub fn load_with_policy_budget_progress(
+        loader: &dyn ModelFormatLoader,
+        max_seq: usize,
+        policy: CpuQuantPolicy,
+        hot_ram_budget_mb_override: Option<u64>,
+        zdr_strict: bool,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Result<Self, String> {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
@@ -219,12 +238,14 @@ impl CpuResidentEngine {
                 None
             }
         });
-        let mut layers = (0..n_layers)
-            .map(|l| {
-                oktin_hw::check_load_headroom(l, n_layers)?;
-                CpuLayer::load_with_policy(loader, l, n_layers, policy)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut layers = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            oktin_hw::check_load_headroom(l, n_layers)?;
+            layers.push(CpuLayer::load_with_policy(loader, l, n_layers, policy)?);
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(l + 1, n_layers);
+            }
+        }
         if is_native_ternary {
             for layer in &mut layers {
                 layer.convert_weights_to_ternary_158();
