@@ -15,7 +15,7 @@ impl Default for SpeculativeConfig {
     }
 }
 
-pub use oktin_protocol::SpeculativeStats;
+pub use oktin_protocol::{NgramEma, SpeculativeStats, propose_ngram_draft};
 
 /// Verifies `draft_tokens` sequentially against `verify_next(prev_token)` (the target model's
 /// exact greedy next token given the context up to and including `prev_token`).

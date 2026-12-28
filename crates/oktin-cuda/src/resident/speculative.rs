@@ -683,4 +683,173 @@ impl ResidentCudaEngine {
 
         Ok((common_len, new_prefill, emitted, stats))
     }
+
+    /// Streams tokens using opt-in suffix n-gram self-speculation (greedy-only, pure GPU).
+    /// Falls back to [`Self::generate_stream_with_cancel`] when `temperature > 0.0` or
+    /// `self.cpu_layer_count() > 0`.
+    ///
+    /// Note: Reuses `self.verify_tokens_batch_gpu`, which lazily allocates `~5.5 MiB`
+    /// (`cap * vocab * 4` B) of `verify_logits` VRAM on the first draft round.
+    pub fn generate_ngram_speculative_stream<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        draft_k: usize,
+        is_cancelled: &mut dyn FnMut() -> bool,
+        mut on_token: F,
+    ) -> Result<(usize, usize, usize, oktin_protocol::SpeculativeStats), CudaError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if self.sampling.temperature > 0.0 || self.cpu_layer_count() > 0 {
+            let (c, p, g) = self.generate_stream_with_cancel(
+                prompt_tokens,
+                max_new_tokens,
+                eos_token_id,
+                is_cancelled,
+                on_token,
+            )?;
+            return Ok((c, p, g, oktin_protocol::SpeculativeStats::default()));
+        }
+        if prompt_tokens.is_empty() || max_new_tokens == 0 {
+            return Ok((0, 0, 0, oktin_protocol::SpeculativeStats::default()));
+        }
+        self.ensure_kv_allocated()?;
+        let max_len = self.cfg.max_seq;
+        let k = draft_k.clamp(1, 8);
+        unsafe {
+            if !self.decode_stream.is_null() {
+                oktin_cuda_set_active_stream(self.decode_stream);
+            }
+        }
+        let matched = self
+            .cached_tokens
+            .iter()
+            .zip(prompt_tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let common_len = matched.min(prompt_tokens.len().saturating_sub(1));
+        self.truncate_kv(common_len);
+        let new_prefill = prompt_tokens.len() - common_len;
+        let mut prev_tok = 0u32;
+        if new_prefill >= 4 {
+            let tok = self.prefill_batch_gpu(&prompt_tokens[common_len..], common_len)?;
+            self.cached_tokens
+                .extend_from_slice(&prompt_tokens[common_len..]);
+            prev_tok = tok;
+        } else {
+            for (idx, &tok) in prompt_tokens.iter().enumerate().skip(common_len) {
+                let is_last = idx + 1 == prompt_tokens.len();
+                prev_tok = self.forward_token_impl(tok, idx, is_last)?;
+                self.cached_tokens.push(tok);
+            }
+        }
+
+        let mut stats = oktin_protocol::SpeculativeStats::default();
+        let mut emitted = 0usize;
+        if eos_token_id == Some(prev_tok) || self.cached_tokens.len() >= max_len {
+            return Ok((common_len, new_prefill, emitted, stats));
+        }
+        emitted += 1;
+        if !on_token(prev_tok) {
+            return Ok((common_len, new_prefill, emitted, stats));
+        }
+
+        let mut ema = oktin_protocol::NgramEma::default();
+        let mut draft_tokens = Vec::with_capacity(k);
+        let mut verify_input = Vec::with_capacity(k + 1);
+        let mut hist = Vec::with_capacity(self.cached_tokens.len() + max_new_tokens);
+        hist.extend_from_slice(&self.cached_tokens);
+        hist.push(prev_tok);
+
+        while emitted < max_new_tokens {
+            if is_cancelled() {
+                break;
+            }
+            let cur_len = self.cached_tokens.len();
+            if cur_len + 1 >= max_len {
+                break;
+            }
+            let room = (max_new_tokens - emitted).min(max_len - cur_len - 1);
+            let round_k = k.min(room);
+            draft_tokens.clear();
+            if round_k > 0 && ema.should_draft() {
+                oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
+            }
+            if draft_tokens.is_empty() {
+                let next_tok = self.forward_token(prev_tok, cur_len)?;
+                self.cached_tokens.push(prev_tok);
+                if eos_token_id == Some(next_tok) {
+                    break;
+                }
+                emitted += 1;
+                if !on_token(next_tok) {
+                    break;
+                }
+                hist.push(next_tok);
+                prev_tok = next_tok;
+                continue;
+            }
+
+            verify_input.clear();
+            verify_input.push(prev_tok);
+            verify_input.extend_from_slice(&draft_tokens);
+            let preds = self.verify_tokens_batch_gpu(&verify_input, cur_len)?;
+            stats.rounds += 1;
+            stats.proposed += draft_tokens.len();
+
+            let mut accepted = 0usize;
+            let mut stop = false;
+            for (i, &d_tok) in draft_tokens.iter().enumerate() {
+                let t_tok = preds[i];
+                if eos_token_id == Some(t_tok) {
+                    stop = true;
+                    break;
+                }
+                emitted += 1;
+                if !on_token(t_tok) {
+                    stop = true;
+                    break;
+                }
+                hist.push(t_tok);
+                if t_tok == d_tok {
+                    accepted += 1;
+                    stats.accepted += 1;
+                } else {
+                    prev_tok = t_tok;
+                    break;
+                }
+                if emitted >= max_new_tokens {
+                    stop = true;
+                    break;
+                }
+            }
+            if !stop && accepted == draft_tokens.len() {
+                let bonus = preds[draft_tokens.len()];
+                if eos_token_id == Some(bonus) {
+                    stop = true;
+                } else {
+                    emitted += 1;
+                    if !on_token(bonus) {
+                        stop = true;
+                    }
+                    hist.push(bonus);
+                    prev_tok = bonus;
+                }
+            }
+
+            let committed_end = cur_len + accepted + 1;
+            for &t in &verify_input[..accepted + 1] {
+                self.cached_tokens.push(t);
+            }
+            self.truncate_kv(committed_end);
+            ema.record(accepted, draft_tokens.len());
+            stats.emitted = emitted;
+            if stop {
+                break;
+            }
+        }
+        Ok((common_len, new_prefill, emitted, stats))
+    }
 }

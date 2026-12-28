@@ -422,6 +422,50 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 }
                                 (c, p, o)
                             })
+                            } else if state.speculative_ngram.load(Ordering::Relaxed)
+                                && ce.sampling.temperature <= 0.0
+                                && ce.cpu_layer_count() == 0
+                            {
+                                let draft_k = state.cuda.speculative_k.load(Ordering::SeqCst);
+                                ce.generate_ngram_speculative_stream(
+                                token_ids,
+                                max_new,
+                                eos_id,
+                                draft_k,
+                                &mut || cancel_flag.load(Ordering::SeqCst),
+                                |tok_id| {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        cancelled = true;
+                                        return false;
+                                    }
+                                    if first {
+                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        first = false;
+                                    }
+                                    emitter.emit_token(
+                                        writer,
+                                        &req.id,
+                                        state.tokenizer.as_ref(),
+                                        tok_id,
+                                    )
+                                },
+                            )
+                            .map(|(c, p, o, stats)| {
+                                if stats.proposed > 0 {
+                                    oktin_log!(
+                                        LogLevel::Info,
+                                        "oktin-daemon",
+                                        "ngram_speculative_stats",
+                                        "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                        stats.rounds,
+                                        stats.proposed,
+                                        stats.accepted,
+                                        stats.acceptance_rate() * 100.0,
+                                        stats.avg_tokens_per_round(),
+                                    );
+                                }
+                                (c, p, o)
+                            })
                             } else {
                                 ce.generate_stream_with_cancel(
                                     token_ids,
@@ -618,7 +662,48 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     let mut first = true;
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                    let (cached_tokens, _new_prefill, output_tokens) =
+                    let (cached_tokens, _new_prefill, output_tokens) = if state
+                        .speculative_ngram
+                        .load(Ordering::Relaxed)
+                        && ce.sampling.temperature <= 0.0
+                    {
+                        let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
+                            token_ids,
+                            max_new,
+                            eos_id,
+                            4,
+                            |tok_id| {
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    cancelled = true;
+                                    return false;
+                                }
+                                if first {
+                                    ttft_ms = started.elapsed().as_millis() as u64;
+                                    first = false;
+                                }
+                                emitter.emit_token(
+                                    writer,
+                                    &req.id,
+                                    state.tokenizer.as_ref(),
+                                    tok_id,
+                                )
+                            },
+                        );
+                        if stats.proposed > 0 {
+                            oktin_log!(
+                                LogLevel::Info,
+                                "oktin-daemon",
+                                "ngram_speculative_stats",
+                                "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                stats.rounds,
+                                stats.proposed,
+                                stats.accepted,
+                                stats.acceptance_rate() * 100.0,
+                                stats.avg_tokens_per_round(),
+                            );
+                        }
+                        (c, p, o)
+                    } else {
                         ce.generate_stream(token_ids, max_new, eos_id, |tok_id| {
                             if cancel_flag.load(Ordering::SeqCst) {
                                 cancelled = true;
@@ -629,7 +714,8 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 first = false;
                             }
                             emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
-                        });
+                        })
+                    };
                     state.unregister_request(&req.id);
                     if cancelled {
                         if !state.zdr.allow_prefix_cache {

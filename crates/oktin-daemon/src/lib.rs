@@ -56,6 +56,7 @@ pub struct DaemonState {
     #[cfg(feature = "cuda")]
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
+    pub speculative_ngram: AtomicBool,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
     pub live_prefill_chunk: AtomicUsize,
     pub live_yield_ms: AtomicU64,
@@ -107,6 +108,7 @@ impl DaemonState {
             #[cfg(feature = "cuda")]
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
+            speculative_ngram: AtomicBool::new(false),
             governor_mode: Mutex::new(initial_mode),
             live_prefill_chunk: AtomicUsize::new(initial_plan.prefill_chunk),
             live_yield_ms: AtomicU64::new(initial_plan.yield_ms),

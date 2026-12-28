@@ -491,6 +491,272 @@ impl CpuResidentEngine {
         sample_logits(&self.logits_scratch, &self.sampling, &mut self.rng_state)
     }
 
+    /// Runs a single batched forward pass over `tokens` starting at `start_pos`, leaving KV caches
+    /// populated for `start_pos..start_pos + tokens.len()`, and returns the target model's exact
+    /// greedy next token for every row `0..tokens.len()`.
+    ///
+    /// Mirrors `ResidentCudaEngine::verify_tokens_batch_gpu`: projects all `m` hidden rows through
+    /// `rmsnorm` + `lm_head`, applying `final_logit_softcapping` before `apply_repetition_penalty`
+    /// on each sequential window (`[cached_tokens..., tokens[..=i]]`).
+    pub fn verify_tokens_batch_cpu(&mut self, tokens: &[u32], start_pos: usize) -> Vec<u32> {
+        let m = tokens.len().min(self.cfg.max_seq.saturating_sub(start_pos));
+        if m == 0 {
+            return Vec::new();
+        }
+        let tokens = &tokens[..m];
+        let h = self.cfg.hidden;
+        let embed_scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
+        let mut hidden = std::mem::take(&mut self.decode_scratch.hidden_buf);
+        hidden.clear();
+        hidden.reserve(m * h);
+        let mut row_tmp = Vec::with_capacity(h);
+        for &tok in tokens {
+            self.embed
+                .row_f32_into(tok as usize % self.cfg.vocab, &mut row_tmp);
+            if embed_scale != 1.0 {
+                hidden.extend(row_tmp.iter().map(|&v| v * embed_scale));
+            } else {
+                hidden.extend_from_slice(&row_tmp);
+            }
+        }
+        forward_layers_with_scratch(
+            &mut self.layers,
+            &mut hidden,
+            start_pos,
+            &self.cfg,
+            &self.rope,
+            &mut self.decode_scratch,
+        );
+
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let need_lm_prep = lm_w.needs_q4_prep();
+        if self.logits_scratch.len() != self.cfg.vocab {
+            self.logits_scratch.resize(self.cfg.vocab, 0.0);
+        }
+        let cap = self.cfg.final_logit_softcapping.unwrap_or(0.0);
+        let rep = self.repetition_penalty;
+        let win = self.repetition_window;
+        let mut preds = Vec::with_capacity(m);
+        let mut seq_hist = Vec::with_capacity(win);
+
+        for (i, row) in hidden.chunks_exact(h).take(m).enumerate() {
+            rmsnorm_into(
+                row,
+                &self.final_norm,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.normed_buf,
+            );
+            let normed_ref = self
+                .decode_scratch
+                .prep
+                .prepare(&self.decode_scratch.normed_buf, need_lm_prep);
+            lm_w.matmul_single(normed_ref, &mut self.logits_scratch);
+            if cap > 0.0 {
+                for l in &mut self.logits_scratch {
+                    *l = softcap(*l, cap);
+                }
+            }
+            if rep > 1.0 && win > 0 {
+                seq_hist.clear();
+                let added = i + 1;
+                if added < win {
+                    let from_cache = (win - added).min(self.cached_tokens.len());
+                    let c_start = self.cached_tokens.len() - from_cache;
+                    seq_hist.extend_from_slice(&self.cached_tokens[c_start..]);
+                    seq_hist.extend_from_slice(&tokens[..added]);
+                } else {
+                    seq_hist.extend_from_slice(&tokens[added - win..added]);
+                }
+                apply_repetition_penalty_with_scratch(
+                    &mut self.logits_scratch,
+                    &seq_hist,
+                    rep,
+                    &mut self.decode_scratch.seen_buf,
+                );
+            }
+            preds.push(oktin_backend::math::argmax_f32(&self.logits_scratch));
+        }
+        self.decode_scratch.hidden_buf = hidden;
+        preds
+    }
+
+    /// Streams tokens using opt-in suffix n-gram self-speculation (greedy-only; falls back to
+    /// [`Self::generate_stream`] whenever `temperature > 0.0`).
+    /// Guarantees exact autoregressive greedy target parity.
+    pub fn generate_ngram_speculative_stream<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        draft_k: usize,
+        mut on_token: F,
+    ) -> (usize, usize, usize, oktin_protocol::SpeculativeStats)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if self.sampling.temperature > 0.0 {
+            let (c, p, g) =
+                self.generate_stream(prompt_tokens, max_new_tokens, eos_token_id, on_token);
+            return (c, p, g, oktin_protocol::SpeculativeStats::default());
+        }
+        if prompt_tokens.is_empty() {
+            return (0, 0, 0, oktin_protocol::SpeculativeStats::default());
+        }
+        let max_seq = self.cfg.max_seq;
+        let sink_buf: Vec<u32>;
+        let prompt: &[u32] = if prompt_tokens.len() >= max_seq {
+            self.clear_kv();
+            let keep_recent = max_seq.saturating_sub(128).max(16);
+            let mut sink = crate::kv_sink::StreamingKvSink::new(4, keep_recent);
+            for (idx, &tok) in prompt_tokens.iter().enumerate() {
+                sink.push(tok, idx < 4);
+            }
+            sink_buf = sink
+                .ordered_rope_positions()
+                .into_iter()
+                .map(|(slot, _)| slot.token_id)
+                .collect();
+            &sink_buf
+        } else {
+            prompt_tokens
+        };
+
+        let matched = self
+            .cached_tokens
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let common = matched.min(prompt.len() - 1);
+        self.cached_tokens.truncate(common);
+        let kvd = self.cfg.kv_dim;
+        for l in &mut self.layers {
+            l.truncate(common, kvd);
+        }
+
+        let new_prefill = prompt.len() - common;
+        let chunk_sz = self.prefill_chunk.max(1);
+        let mut prev_tok = 0u32;
+        let mut pos = common;
+        while pos < prompt.len() {
+            let end = (pos + chunk_sz).min(prompt.len());
+            let is_last = end == prompt.len();
+            self.cached_tokens.extend_from_slice(&prompt[pos..end]);
+            prev_tok = self.forward_tokens(&prompt[pos..end], pos, is_last);
+            pos = end;
+        }
+
+        let mut stats = oktin_protocol::SpeculativeStats::default();
+        let mut emitted = 0usize;
+        if max_new_tokens == 0 || prompt.len() >= max_seq || eos_token_id == Some(prev_tok) {
+            return (common, new_prefill, emitted, stats);
+        }
+        emitted += 1;
+        if !on_token(prev_tok) {
+            return (common, new_prefill, emitted, stats);
+        }
+
+        let k = draft_k.clamp(1, 8);
+        let mut ema = oktin_protocol::NgramEma::default();
+        let mut draft_tokens = Vec::with_capacity(k);
+        let mut verify_input = Vec::with_capacity(k + 1);
+        let mut hist = Vec::with_capacity(self.cached_tokens.len() + max_new_tokens);
+        hist.extend_from_slice(&self.cached_tokens);
+        hist.push(prev_tok);
+
+        while emitted < max_new_tokens {
+            let cur_len = self.cached_tokens.len();
+            if cur_len + 1 >= max_seq {
+                break;
+            }
+            let room = (max_new_tokens - emitted).min(max_seq - cur_len - 1);
+            let round_k = k.min(room);
+            draft_tokens.clear();
+            if round_k > 0 && ema.should_draft() {
+                oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
+            }
+            if draft_tokens.is_empty() {
+                self.cached_tokens.push(prev_tok);
+                let next_tok = self.forward_tokens(&[prev_tok], cur_len, true);
+                if eos_token_id == Some(next_tok) {
+                    break;
+                }
+                emitted += 1;
+                if !on_token(next_tok) {
+                    break;
+                }
+                hist.push(next_tok);
+                prev_tok = next_tok;
+                continue;
+            }
+
+            verify_input.clear();
+            verify_input.push(prev_tok);
+            verify_input.extend_from_slice(&draft_tokens);
+            let preds = self.verify_tokens_batch_cpu(&verify_input, cur_len);
+            stats.rounds += 1;
+            stats.proposed += draft_tokens.len();
+
+            let mut accepted = 0usize;
+            let mut stop = false;
+            for (i, &d_tok) in draft_tokens.iter().enumerate() {
+                let t_tok = preds[i];
+                if eos_token_id == Some(t_tok) {
+                    stop = true;
+                    break;
+                }
+                emitted += 1;
+                if !on_token(t_tok) {
+                    stop = true;
+                    break;
+                }
+                hist.push(t_tok);
+                if t_tok == d_tok {
+                    accepted += 1;
+                    stats.accepted += 1;
+                } else {
+                    prev_tok = t_tok;
+                    break;
+                }
+                if emitted >= max_new_tokens {
+                    stop = true;
+                    break;
+                }
+            }
+            if !stop && accepted == draft_tokens.len() {
+                let bonus = preds[draft_tokens.len()];
+                if eos_token_id == Some(bonus) {
+                    stop = true;
+                } else {
+                    emitted += 1;
+                    if !on_token(bonus) {
+                        stop = true;
+                    }
+                    hist.push(bonus);
+                    prev_tok = bonus;
+                }
+            }
+
+            let committed_end = cur_len + accepted + 1;
+            for &t in &verify_input[..accepted + 1] {
+                self.cached_tokens.push(t);
+            }
+            for l in &mut self.layers {
+                l.truncate(committed_end, kvd);
+            }
+            ema.record(accepted, draft_tokens.len());
+            stats.emitted = emitted;
+            if stop {
+                break;
+            }
+        }
+        (common, new_prefill, emitted, stats)
+    }
+
     /// Streams greedy tokens with longest-common-prefix KV reuse.
     /// Returns `(reused_prefix_tokens, new_prefill_tokens, generated_tokens)`.
     pub fn generate_stream<F>(
@@ -848,5 +1114,113 @@ mod tests {
         )
         .expect("native ternary");
         assert!((y[0] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_ngram_speculative_cpu_exact_greedy_parity() {
+        let (hidden, q_dim, kv_dim, inter_dim, vocab) = (16usize, 16, 8, 8, 16);
+        let (n_h, n_kv, hd) = (4usize, 2, 4);
+        let cfg = CpuModelConfig {
+            hidden,
+            q_dim,
+            kv_dim,
+            inter_dim,
+            vocab,
+            num_heads: n_h,
+            num_kv_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_seq: 64,
+            rmsnorm_unit_offset: false,
+            scale_embeddings: false,
+            use_gelu_tanh: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: Some(30.0),
+            is_moe: false,
+        };
+        let make_w = |rows: usize, cols: usize, seed: usize| -> HostWeight {
+            let bytes: Vec<u8> = (0..rows * cols)
+                .map(|i| (((i * 7 + seed) % 11) as f32 - 5.0) * 0.09)
+                .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            HostWeight::from_bf16_with_tier(&bytes, rows, cols, None)
+        };
+        let make_engine = || {
+            let layer = CpuLayer {
+                in_norm: vec![1.0f32; hidden],
+                q_w: make_w(q_dim, hidden, 1),
+                q_b: None,
+                q_norm: None,
+                k_w: make_w(kv_dim, hidden, 2),
+                k_b: None,
+                k_norm: None,
+                v_w: make_w(kv_dim, hidden, 3),
+                v_b: None,
+                o_w: make_w(hidden, q_dim, 4),
+                post_norm: vec![1.0f32; hidden],
+                pre_ffn_norm: None,
+                post_ffn_norm: None,
+                gate_w: make_w(inter_dim, hidden, 5),
+                up_w: make_w(inter_dim, hidden, 6),
+                down_w: make_w(hidden, inter_dim, 7),
+                moe: None,
+                kv: HeadMajorKv::default(),
+            };
+            CpuResidentEngine {
+                rope: Rope::new(hd, cfg.rope_theta),
+                embed: make_w(vocab, hidden, 9),
+                layers: vec![layer],
+                final_norm: vec![1.0f32; hidden],
+                lm_head: Some(make_w(vocab, hidden, 11)),
+                score_head: None,
+                cfg: cfg.clone(),
+                sampling: SamplingConfig {
+                    temperature: 0.0,
+                    ..SamplingConfig::default()
+                },
+                rng_state: 42,
+                repetition_penalty: 1.15,
+                repetition_window: 8,
+                cached_tokens: Vec::new(),
+                decode_scratch: CpuDecodeScratch::default(),
+                logits_scratch: Vec::new(),
+                prefill_chunk: 8,
+                yield_ms: 0,
+                moe_cache: crate::moe_cache::MoeExpertCache::new(false, 8),
+                use_turbo_kv: false,
+                is_native_ternary: false,
+                cold_stream_plan: None,
+            }
+        };
+        // Repeating prompt forces n-gram proposals to trigger immediately.
+        let prompt = [1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        let mut eng_ref = make_engine();
+        let mut ref_out = Vec::new();
+        eng_ref.generate_stream(&prompt, 12, None, |t| {
+            ref_out.push(t);
+            true
+        });
+
+        let mut eng_spec = make_engine();
+        let mut spec_out = Vec::new();
+        let (_c, _p, g, stats) =
+            eng_spec.generate_ngram_speculative_stream(&prompt, 12, None, 4, |t| {
+                spec_out.push(t);
+                true
+            });
+        assert_eq!(g, ref_out.len());
+        assert_eq!(spec_out, ref_out, "n-gram greedy parity mismatch");
+        assert!(
+            eng_spec.cached_tokens.len() >= eng_ref.cached_tokens.len()
+                && eng_spec.cached_tokens.len() <= prompt.len() + spec_out.len()
+        );
+        assert_eq!(
+            &eng_spec.cached_tokens[..eng_ref.cached_tokens.len()],
+            &eng_ref.cached_tokens[..]
+        );
+        assert!(stats.rounds > 0 && stats.proposed > 0);
     }
 }

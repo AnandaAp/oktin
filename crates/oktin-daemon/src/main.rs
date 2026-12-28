@@ -114,6 +114,7 @@ fn cmd_up(args: &[String]) {
     let speculative_k = parse_flag_value(args, "--speculative-k")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(4);
+    let speculative_ngram = args.iter().any(|a| a == "--speculative-ngram");
     let explicit_kv_quant_str =
         parse_flag_value(args, "--kv-quant").or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
     let use_turbo_kv = explicit_kv_quant_str
@@ -237,6 +238,9 @@ fn cmd_up(args: &[String]) {
 
     let mut raw_state = DaemonState::with_loader(profile, model, tokenizer, model_name);
     raw_state.set_zdr_policy(zdr);
+    raw_state
+        .speculative_ngram
+        .store(speculative_ngram, std::sync::atomic::Ordering::SeqCst);
     let state = Arc::new(raw_state);
     state.set_governor_mode(governor_mode);
     state.start_governor_monitor();
@@ -698,6 +702,9 @@ fn ensure_daemon_running(
 
     if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
         cmd.arg("--verify-cache");
+    }
+    if env::var("OKTIN_SPECULATIVE_NGRAM").ok().as_deref() == Some("1") {
+        cmd.arg("--speculative-ngram");
     }
     let mut child = cmd
         .spawn()

@@ -200,6 +200,84 @@ impl SpeculativeStats {
     }
 }
 
+/// Proposes up to `draft_k` greedy continuation tokens from the most-recent matching
+/// suffix n-gram (`n = n_max.min(5)` down to `n_min.max(2)`) inside `history`.
+pub fn propose_ngram_draft(
+    history: &[u32],
+    n_max: usize,
+    n_min: usize,
+    draft_k: usize,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    if draft_k == 0 {
+        return;
+    }
+    let hi = n_max.min(5);
+    let lo = n_min.max(2);
+    if hi < lo || history.len() <= lo {
+        return;
+    }
+    for n in (lo..=hi).rev() {
+        if history.len() <= n {
+            continue;
+        }
+        let suffix = &history[history.len() - n..];
+        let last_start = history.len() - n - 1;
+        for start in (0..=last_start).rev() {
+            if &history[start..start + n] == suffix {
+                let cont_start = start + n;
+                let cont_end = (cont_start + draft_k).min(history.len() - n);
+                if cont_end > cont_start {
+                    out.extend_from_slice(&history[cont_start..cont_end]);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// EMA acceptance tracker for n-gram self-speculation (pauses drafting for 32 tokens if EMA < 0.25).
+#[derive(Debug, Clone, Copy)]
+pub struct NgramEma {
+    pub ema: f32,
+    pub pause_left: u32,
+}
+
+impl Default for NgramEma {
+    fn default() -> Self {
+        Self {
+            ema: 0.5,
+            pause_left: 0,
+        }
+    }
+}
+
+impl NgramEma {
+    #[inline]
+    pub fn should_draft(&mut self) -> bool {
+        if self.pause_left > 0 {
+            self.pause_left -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, accepted: usize, proposed: usize) {
+        if proposed == 0 {
+            return;
+        }
+        let rate = accepted as f32 / proposed as f32;
+        self.ema = 0.7 * self.ema + 0.3 * rate;
+        if self.ema < 0.25 {
+            self.pause_left = 32;
+            self.ema = 0.5;
+        }
+    }
+}
+
 /// Overwrites an `f32` activation/logit slice with zeros using volatile writes and a compiler fence.
 #[inline]
 pub fn zeroize_f32(buf: &mut [f32]) {
@@ -799,5 +877,44 @@ mod tests {
             compact,
             r#"level=info target=oktin-vulkan code=vk_init msg="device=\"gpu\"ready""#
         );
+    }
+
+    #[test]
+    fn test_propose_ngram_draft_most_recent_and_ema_pause() {
+        let mut out = Vec::new();
+        // Most-recent tie-break: [1,2] appears at idx 0 (-> [9,9,9]) and idx 5 (-> [7,8]).
+        let hist = [1, 2, 9, 9, 9, 1, 2, 7, 8, 1, 2];
+        propose_ngram_draft(&hist, 5, 2, 4, &mut out);
+        assert_eq!(out, vec![7, 8]);
+
+        // Longer n-gram (3) takes precedence over shorter n-gram (2).
+        let hist2 = [10, 20, 30, 40, 41, 20, 30, 99, 98, 10, 20, 30];
+        propose_ngram_draft(&hist2, 5, 2, 2, &mut out);
+        assert_eq!(out, vec![40, 41]);
+
+        // Too short or zero draft_k -> empty.
+        propose_ngram_draft(&[1, 2], 5, 2, 4, &mut out);
+        assert!(out.is_empty());
+        propose_ngram_draft(&hist, 5, 2, 0, &mut out);
+        assert!(out.is_empty());
+
+        // Self-overlap only ([1,2,1,2,1,2]) skips degenerate 1-step overlap and picks non-overlapping match.
+        propose_ngram_draft(&[1, 2, 1, 2, 1, 2], 5, 2, 4, &mut out);
+        assert_eq!(out, vec![1, 2]);
+
+        // EMA pauses drafting for 32 tokens after repeated 0% acceptance.
+        let mut ema = NgramEma::default();
+        assert!(ema.should_draft());
+        for _ in 0..5 {
+            ema.record(0, 4);
+            if ema.pause_left > 0 {
+                break;
+            }
+        }
+        assert_eq!(ema.pause_left, 32);
+        for _ in 0..32 {
+            assert!(!ema.should_draft());
+        }
+        assert!(ema.should_draft());
     }
 }
