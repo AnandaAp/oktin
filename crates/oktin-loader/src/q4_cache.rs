@@ -978,6 +978,39 @@ mod tests {
             "finish() must propagate worker rename error"
         );
 
+        // 3. Mid-stream worker exit: first write_entry latches `failed = true` and clears `tx`,
+        //    and subsequent write_entry calls immediately return BrokenPipe without cloning.
+        let (tx_dead, rx_dead) = std::sync::mpsc::sync_channel::<AsyncWriterMsg>(1);
+        drop(rx_dead);
+        let mut dead_writer = AsyncQ4CacheWriter {
+            tx: Some(tx_dead),
+            handle: Some(std::thread::spawn(|| {
+                Err(io::Error::new(io::ErrorKind::WriteZero, "simulated mid-stream write error"))
+            })),
+            failed: false,
+        };
+        let sample_entry = Q4CacheEntry {
+            name: "w_dead",
+            out_dim: 1,
+            in_dim: 64,
+            q4_data: &[0u8; 32],
+            scales_bf16: &[0u8; 2],
+        };
+        let err1 = dead_writer
+            .write_entry(&sample_entry)
+            .expect_err("first write after worker exit must fail");
+        assert_eq!(err1.kind(), io::ErrorKind::BrokenPipe);
+        assert!(dead_writer.failed, "failed flag must latch true on SendError");
+        assert!(dead_writer.tx.is_none(), "tx must be cleared after SendError");
+        let err2 = dead_writer
+            .write_entry(&sample_entry)
+            .expect_err("second write must short-circuit with BrokenPipe");
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+        let fin_err = dead_writer
+            .finish()
+            .expect_err("finish() must still surface original worker I/O error");
+        assert_eq!(fin_err.kind(), io::ErrorKind::WriteZero);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
