@@ -4890,6 +4890,8 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
     return (int)cudaGetLastError();
 }
 
+} // extern "C"
+
 // ============================================================================
 // FlashDecoding Split-K single-token decode attention (head_dim == 128, k8v4 & q8)
 // ============================================================================
@@ -5081,6 +5083,8 @@ __global__ void kernel_gqa_attention_kv_splitk_reduce_hd128(
         );
     }
 }
+
+extern "C" {
 
 int oktin_cuda_sm_count(void) {
     int dev = 0;
