@@ -164,9 +164,9 @@ pub fn load_resident_cuda_with_options_and_label(
     let mut embed_w_slot: Option<DeviceWeight> = None;
     let mut final_norm_w_slot: Option<DeviceBuf> = None;
     let mut lm_head_w_slot: Option<DeviceWeight> = None;
-    let mut score_head_slot: Option<(DeviceBuf, usize)> = None;
+    let mut score_head_slot: Option<(DeviceWeight, usize)> = None;
     let mut layers: Vec<ResidentLayerWeights> = Vec::with_capacity(gpu_layers);
-    let (q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim) = {
+    let (hidden, vocab, rms_eps, rope_theta, q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim) = {
         let uploader =
             std::cell::RefCell::new(oktin_cuda::resident::PinnedH2DUploader::new().ok());
     let do_upload_bytes = |data: &[u8]| -> Result<DeviceBuf, oktin_cuda::CudaError> {
@@ -525,7 +525,7 @@ pub fn load_resident_cuda_with_options_and_label(
             u.sync()
                 .map_err(|err| format!("pinned H2D upload sync failed: {err}"))?;
         }
-        (q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim)
+        (hidden, vocab, rms_eps, rope_theta, q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim)
     };
     let embed_w = embed_w_slot.ok_or_else(|| "missing embed_tokens weight".to_string())?;
     let final_norm_w = final_norm_w_slot.ok_or_else(|| "missing final norm weight".to_string())?;
