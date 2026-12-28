@@ -445,7 +445,7 @@ pub fn calculate_budget_with_policy(
                 let res = explicit.min(base_ram);
                 (base_ram.saturating_sub(res), res)
             } else {
-                let hot = (base_ram * 92) / 100;
+                let hot = base_ram.saturating_mul(92) / 100;
                 (hot, base_ram.saturating_sub(hot))
             };
             let ratio = policy.swap_spill_ratio.clamp(0.0, 0.70);
@@ -1280,5 +1280,22 @@ Pages purgeable:                           2048.
             None
         );
         assert_eq!(process_rss_mb_for_pid(0, None), None);
+    }
+
+    #[test]
+    fn test_dedicated_budget_unknown_ram_does_not_overflow() {
+        // available_ram_mb() returns u64::MAX when /proc/meminfo is unreadable
+        // (containers/sandboxes). The 92% hot-RAM product must not overflow:
+        // debug builds panicked, release wrapped to a tiny budget.
+        let mem = MemoryInfo {
+            total_mb: 16_384,
+            available_mb: u64::MAX,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        let budget = calculate_budget(&mem, 8, ExecutionMode::Dedicated);
+        // The fix guarantees no overflow panic and a non-zero, non-wrapped budget.
+        assert!(budget.hot_ram_budget_mb > 0);
+        assert!(budget.hot_ram_budget_mb >= mem.total_mb / 2);
     }
 }

@@ -453,7 +453,7 @@ pub fn compute_governor_plan_with_cpu(
     };
     // Adaptive low-RAM rule derived from available memory headroom (pure, no fixed total-RAM ceiling).
     let recommended_kv_quant = if (avail_ram_mb > 0 && avail_ram_mb <= 4096)
-        || (total_ram_mb > 0 && avail_ram_mb > 0 && avail_ram_mb * 4 < total_ram_mb)
+        || (total_ram_mb > 0 && avail_ram_mb > 0 && avail_ram_mb.saturating_mul(4) < total_ram_mb)
     {
         "k8v4"
     } else {
@@ -828,5 +828,23 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
             apply_memory_guard(16_384, 14_000, MemoryGuardTier::Aggressive, Some(4096)),
             4096
         );
+    }
+
+    #[test]
+    fn test_governor_plan_unknown_avail_ram_does_not_overflow() {
+        // available_ram_mb() returns u64::MAX when /proc/meminfo is unreadable.
+        // The low-RAM heuristic multiplies avail by 4; that must not overflow
+        // (debug panic / release wrap selecting the wrong KV quant).
+        let calm = PsiSample::default();
+        let plan = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16_384,
+            u64::MAX,
+            calm,
+            calm,
+            Some(55.0),
+        );
+        // Unknown-but-huge headroom must not trigger the low-RAM downgrade.
+        assert_eq!(plan.recommended_kv_quant, "bf16");
     }
 }

@@ -271,6 +271,47 @@ impl EdgeServer {
 
 const MAX_HEADER_COUNT: usize = 128;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// Each embedding input costs a synchronous daemon IPC round-trip; cap the batch.
+const MAX_EMBED_INPUTS: usize = 2048;
+
+/// True if a Host header value names a loopback authority (optional port allowed).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("::1") {
+        return true; // browsers send bare ::1 as the Host for IPv6 loopback
+    }
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed IPv6: [::1] or [::1]:port
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        &rest[..end]
+    } else {
+        // Bare name or host:port (a bare IPv6 without brackets has multiple
+        // colons and is not a valid Host authority; reject it).
+        match host.rsplit_once(':') {
+            Some((h, port))
+                if !h.contains(':')
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                h
+            }
+            _ if host.contains(':') => return false,
+            _ => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
 
 fn handle_http_connection(
     mut stream: TcpStream,
@@ -316,6 +357,7 @@ fn handle_http_connection(
     let mut seen_content_length = false;
     let mut has_transfer_encoding = false;
     let mut has_origin = false;
+    let mut host_header: Option<String> = None;
 
     let mut header_line = String::new();
     let mut header_count: usize = 0;
@@ -385,6 +427,8 @@ fn handle_http_connection(
                 has_transfer_encoding = true;
             } else if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
+            } else if name.eq_ignore_ascii_case("host") {
+                host_header = Some(val.trim().to_string());
             }
         }
     }
@@ -414,6 +458,23 @@ fn handle_http_connection(
             "Forbidden",
             "application/json",
             b"{\"error\":{\"message\":\"cross-origin browser requests blocked in no-auth loopback mode\",\"type\":\"invalid_request_error\",\"code\":\"forbidden\"}}",
+        )?;
+        return Ok(());
+    }
+
+    // DNS-rebind guard: a rebound hostname (evil.com -> 127.0.0.1) is same-origin
+    // for the browser, so no Origin header is sent. In no-auth mode the Host
+    // header must name a loopback authority or the request is rejected.
+    if gw.allow_loopback_no_auth()
+        && is_empty_auth
+        && !host_header.as_deref().is_some_and(is_loopback_host)
+    {
+        write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json",
+            b"{\"error\":{\"message\":\"Host header must be localhost or a loopback address in no-auth mode\",\"type\":\"invalid_request_error\",\"code\":\"forbidden\"}}",
         )?;
         return Ok(());
     }
@@ -631,8 +692,7 @@ fn handle_http_connection(
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
         let model = extract_json_string(&body_str, "model");
-        let is_stream =
-            body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let system = extract_json_string(&body_str, "system");
         let user_prompt = extract_prompt_from_messages(&body_str);
         if user_prompt.is_empty() {
@@ -719,7 +779,13 @@ fn handle_http_connection(
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
-            while let Ok(Some(line)) = ipc.read_line() {
+            let mut terminated = false;
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
@@ -782,9 +848,8 @@ fn handle_http_connection(
                                 let _ = stream.write_all(ev.as_bytes());
                             }
                         }
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        terminated = true;
                         let end_ev = format!(
                             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output_tok}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                         );
@@ -793,6 +858,7 @@ fn handle_http_connection(
                         break;
                     }
                     Some("cancelled") => {
+                        terminated = true;
                         let _ = stream.write_all(
                             b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                         );
@@ -800,6 +866,7 @@ fn handle_http_connection(
                         break;
                     }
                     Some("error") => {
+                        terminated = true;
                         let msg = extract_json_string(&line, "message")
                             .unwrap_or_else(|| "daemon inference error".to_string());
                         let err_ev = format!(
@@ -813,6 +880,12 @@ fn handle_http_connection(
                     _ => break,
                 }
             }
+            if !terminated {
+                let _ = stream.write_all(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"daemon stream ended before completion\"}}\n\n",
+                );
+                let _ = stream.flush();
+            }
             stream_done.store(true, Ordering::Release);
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
@@ -822,7 +895,16 @@ fn handle_http_connection(
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut ipc_err: Option<String> = None;
-            while let Ok(Some(line)) = ipc.read_line() {
+            let mut done = false;
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        ipc_err = Some(format!("IPC read failed: {e}"));
+                        break;
+                    }
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         if let Some(t) = extract_json_string(&line, "text") {
@@ -830,9 +912,8 @@ fn handle_http_connection(
                         }
                     }
                     Some("done") => {
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        done = true;
                         break;
                     }
                     Some("error") => {
@@ -848,6 +929,9 @@ fn handle_http_connection(
                     }
                     _ => break,
                 }
+            }
+            if ipc_err.is_none() && !done {
+                ipc_err = Some("daemon stream ended before completion".to_string());
             }
             if let Some(msg) = ipc_err {
                 let err_json = format!(
@@ -1472,7 +1556,16 @@ fn handle_http_connection(
         let mut full_text = String::new();
         let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
         let mut daemon_err: Option<String> = None;
-        while let Ok(Some(line)) = ipc.read_line() {
+        let mut done = false;
+        loop {
+            let line = match ipc.read_line() {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) => {
+                    daemon_err = Some(format!("IPC read failed: {e}"));
+                    break;
+                }
+            };
             match extract_json_string(&line, "event").as_deref() {
                 Some("delta") => {
                     if let Some(t) = extract_json_string(&line, "text") {
@@ -1480,9 +1573,8 @@ fn handle_http_connection(
                     }
                 }
                 Some("done") => {
-                    prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                    cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                    output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                    (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                    done = true;
                     break;
                 }
                 Some("error") => {
@@ -1498,6 +1590,9 @@ fn handle_http_connection(
                 }
                 _ => {}
             }
+        }
+        if daemon_err.is_none() && !done {
+            daemon_err = Some("daemon stream ended before completion".to_string());
         }
         oktin_protocol::zeroize_bytes(&mut body_bytes);
         if let Some(msg) = daemon_err {
@@ -1572,7 +1667,7 @@ fn handle_http_connection(
         let body_str = String::from_utf8_lossy(&body_bytes);
 
         let model = extract_json_string(&body_str, "model");
-        let is_stream = oktin_ipc::extract_json_bool(&body_str, "stream").unwrap_or(false);
+        let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let return_progress = is_stream && wants_return_progress(&body_str);
         let include_stream_usage = is_stream && wants_stream_usage(&body_str);
         let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
@@ -1678,8 +1773,14 @@ fn handle_http_connection(
                 parse_tool_calls,
             );
             let mut tool_call_idx: usize = 0;
+            let mut terminated = false;
 
-            while let Ok(Some(line)) = ipc.read_line() {
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
@@ -1782,9 +1883,8 @@ fn handle_http_connection(
                         } else {
                             "stop"
                         };
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        terminated = true;
                         let stop_chunk = format!(
                             "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
                             req_id,
@@ -1813,11 +1913,13 @@ fn handle_http_connection(
                         break;
                     }
                     Some("cancelled") => {
+                        terminated = true;
                         let _ = stream.write_all(b"data: [DONE]\n\n");
                         let _ = stream.flush();
                         break;
                     }
                     Some("error") => {
+                        terminated = true;
                         let msg = extract_json_string(&line, "message")
                             .unwrap_or_else(|| "daemon inference error".to_string());
                         let err_chunk = format!(
@@ -1832,6 +1934,12 @@ fn handle_http_connection(
                 }
             }
 
+            if !terminated {
+                let _ = stream.write_all(
+                    b"data: {\"error\":{\"message\":\"daemon stream ended before completion\",\"type\":\"api_error\"}}\n\ndata: [DONE]\n\n",
+                );
+                let _ = stream.flush();
+            }
             stream_done.store(true, Ordering::Release);
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
@@ -1842,8 +1950,17 @@ fn handle_http_connection(
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut ipc_err: Option<String> = None;
+            let mut done = false;
 
-            while let Ok(Some(line)) = ipc.read_line() {
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        ipc_err = Some(format!("IPC read failed: {e}"));
+                        break;
+                    }
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         if let Some(text) = extract_json_string(&line, "text") {
@@ -1851,9 +1968,8 @@ fn handle_http_connection(
                         }
                     }
                     Some("done") => {
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        done = true;
                         break;
                     }
                     Some("error") => {
@@ -1867,6 +1983,9 @@ fn handle_http_connection(
                 }
             }
 
+            if ipc_err.is_none() && !done {
+                ipc_err = Some("daemon stream ended before completion".to_string());
+            }
             if let Some(msg) = ipc_err {
                 let err_json = format!(
                     "{{\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}",
@@ -1991,6 +2110,16 @@ fn handle_http_connection(
                 "Bad Request",
                 "application/json",
                 b"{\"error\":{\"message\":\"input string or array is required\",\"type\":\"invalid_request_error\"}}",
+            )?;
+            return Ok(());
+        }
+        if inputs.len() > MAX_EMBED_INPUTS {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":{\"message\":\"input array exceeds 2048 items\",\"type\":\"invalid_request_error\"}}",
             )?;
             return Ok(());
         }
@@ -2477,6 +2606,41 @@ mod admission_tests {
         drop(g2);
         drop(g3);
         assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn test_is_loopback_host() {
+        for good in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "127.0.0.1",
+            "127.0.0.1:9",
+            "[::1]",
+            "[::1]:8080",
+            "::1",
+        ] {
+            assert!(is_loopback_host(good), "should accept: {good}");
+        }
+        for bad in [
+            "",
+            "evil.com",
+            "evil.com:8080",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.2",
+            "0.0.0.0",
+            "[::1]evil",
+            "[::1]:",
+            "[::1]:abc",
+            "[::2]",
+            "localhost:",
+            "localhost:abc",
+            "localhost:80:90",
+            "foo:bar",
+        ] {
+            assert!(!is_loopback_host(bad), "should reject: {bad}");
+        }
     }
 
     #[test]
