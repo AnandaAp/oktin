@@ -2370,6 +2370,41 @@ pub struct CpuLayer {
     v_turbo_scale: Vec<f32>,
 }
 
+/// Per-phase wall-clock timing breakdown for CPU and CUDA model loading.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LoadPhaseTimings {
+    pub mmap_read: std::time::Duration,
+    pub quantize: std::time::Duration,
+    pub h2d_upload: std::time::Duration,
+    pub cache_write: std::time::Duration,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
+impl LoadPhaseTimings {
+    pub fn merge(&mut self, other: &Self) {
+        self.mmap_read = self.mmap_read.saturating_add(other.mmap_read);
+        self.quantize = self.quantize.saturating_add(other.quantize);
+        self.h2d_upload = self.h2d_upload.saturating_add(other.h2d_upload);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(other.cache_misses);
+    }
+
+    pub fn format_summary(&self, total: std::time::Duration) -> String {
+        format!(
+            "mmap_read={}ms quantize={}ms h2d_upload={}ms cache_write={}ms total={}ms (cache_hits={} cache_misses={})",
+            self.mmap_read.as_millis(),
+            self.quantize.as_millis(),
+            self.h2d_upload.as_millis(),
+            self.cache_write.as_millis(),
+            total.as_millis(),
+            self.cache_hits,
+            self.cache_misses,
+        )
+    }
+}
+
 impl CpuLayer {
     /// Loads layer `l` from the model, quantizing projections to `Q4_G64` when `use_q4` is set.
     /// The mmap pages of every tensor are released right after the copy so RSS stays bounded.
@@ -2386,18 +2421,31 @@ impl CpuLayer {
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
         cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
     ) -> Result<Self, String> {
+        Self::load_with_cache_timings(loader, l, use_q4, q4_cache, cache_writer, None)
+    }
+
+    /// Loads layer `l` with an optional `.oktin` Q4 cache reader/writer and phase timing accumulator.
+    pub fn load_with_cache_timings(
+        loader: &dyn ModelFormatLoader,
+        l: usize,
+        use_q4: bool,
+        q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
+        cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        timings: Option<&mut LoadPhaseTimings>,
+    ) -> Result<Self, String> {
         let policy = if use_q4 {
             CpuQuantPolicy::Fixed(QuantTier::Q4G64)
         } else {
             CpuQuantPolicy::Bf16
         };
-        Self::load_with_policy_and_cache(
+        Self::load_with_policy_and_cache_timings(
             loader,
             l,
             loader.metadata().layer_count as usize,
             policy,
             q4_cache,
             cache_writer,
+            timings,
         )
     }
 
@@ -2418,8 +2466,30 @@ impl CpuLayer {
         total_layers: usize,
         policy: CpuQuantPolicy,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        mut cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
     ) -> Result<Self, String> {
+        Self::load_with_policy_and_cache_timings(
+            loader,
+            l,
+            total_layers,
+            policy,
+            q4_cache,
+            cache_writer,
+            None,
+        )
+    }
+
+    /// Loads layer `l` with a full [`CpuQuantPolicy`], optional `.oktin` Q4 cache, and phase timings.
+    pub fn load_with_policy_and_cache_timings(
+        loader: &dyn ModelFormatLoader,
+        l: usize,
+        total_layers: usize,
+        policy: CpuQuantPolicy,
+        q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
+        mut cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        mut timings: Option<&mut LoadPhaseTimings>,
+    ) -> Result<Self, String> {
+        let local_timings = std::cell::RefCell::new(LoadPhaseTimings::default());
         let meta = loader.metadata();
         let arch_desc =
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
@@ -2428,9 +2498,12 @@ impl CpuLayer {
         let layer_prefix = CpuModelConfig::detect_layer_prefix(entries);
         let layer_base = format!("{layer_prefix}{l}.");
         let read = |name: &str| -> Result<&[u8], String> {
-            loader
+            let t0 = std::time::Instant::now();
+            let res = loader
                 .weights_slice(name)
-                .map_err(|e| format!("read {name}: {e}"))
+                .map_err(|e| format!("read {name}: {e}"));
+            local_timings.borrow_mut().mmap_read += t0.elapsed();
+            res
         };
         let mut weight = |suffix: &str| -> Result<HostWeight, String> {
             let name = format!("{layer_base}{suffix}");
@@ -2439,25 +2512,43 @@ impl CpuLayer {
                 .find(|e| e.name == name)
                 .ok_or_else(|| format!("missing tensor: {name}"))?;
             let tier = policy.resolve_tensor(&name, total_layers);
-            if tier == Some(QuantTier::Q4G64)
-                && e.shape.len() == 2
-                && let Some(cache) = q4_cache
-                && let Some((od, id, q4, scales)) = cache.get(&name)
-                && od == e.shape[0]
-                && id == e.shape[1]
-                && let Some(m) = Q4Matrix::from_raw_bf16_scales(q4, scales, od, id)
-            {
-                cache.advise_dont_need(&name);
-                return Ok(HostWeight::Q4(m));
+            let cache_eligible = tier == Some(QuantTier::Q4G64) && e.shape.len() == 2;
+            if cache_eligible && let Some(cache) = q4_cache {
+                let t_hit = std::time::Instant::now();
+                let hit = cache.get(&name).and_then(|(od, id, q4, scales)| {
+                    if od == e.shape[0] && id == e.shape[1] {
+                        Q4Matrix::from_raw_bf16_scales(q4, scales, od, id)
+                    } else {
+                        None
+                    }
+                });
+                let hit_elapsed = t_hit.elapsed();
+                if let Some(m) = hit {
+                    {
+                        let mut lt = local_timings.borrow_mut();
+                        lt.mmap_read += hit_elapsed;
+                        lt.cache_hits += 1;
+                    }
+                    cache.advise_dont_need(&name);
+                    return Ok(HostWeight::Q4(m));
+                }
+                let mut lt = local_timings.borrow_mut();
+                lt.mmap_read += hit_elapsed;
+                lt.cache_misses += 1;
             }
             let bytes = read(&name)?;
+            let t_conv = std::time::Instant::now();
             let bf16 = to_bf16_bytes(&name, e.dtype, bytes)?;
+            local_timings.borrow_mut().mmap_read += t_conv.elapsed();
             let (out_dim, in_dim) = match e.shape.as_slice() {
                 [o, i] => (*o, *i),
                 _ => (1, bf16.len() / 2),
             };
+            let t_q = std::time::Instant::now();
             let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
+            local_timings.borrow_mut().quantize += t_q.elapsed();
             if let (Some(writer), HostWeight::Q4(m)) = (cache_writer.as_deref_mut(), &w) {
+                let t_cw = std::time::Instant::now();
                 let scales_bf16 = m.scales_to_bf16_bytes();
                 let _ = writer.write_entry(&oktin_loader::q4_cache::Q4CacheEntry {
                     name: &name,
@@ -2466,6 +2557,7 @@ impl CpuLayer {
                     q4_data: &m.packed,
                     scales_bf16: &scales_bf16,
                 });
+                local_timings.borrow_mut().cache_write += t_cw.elapsed();
             }
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             Ok(w)
@@ -2501,7 +2593,7 @@ impl CpuLayer {
                 out_dim: 0,
                 in_dim: 0,
             };
-            return Ok(Self {
+            let layer = Self {
                 in_norm: norm_req("attention.output.LayerNorm.weight")?,
                 in_norm_b: vec_opt("attention.output.LayerNorm.bias")?,
                 q_w: weight("attention.self.query.weight")?,
@@ -2535,7 +2627,11 @@ impl CpuLayer {
                 k_turbo_scale: Vec::new(),
                 v_turbo: Vec::new(),
                 v_turbo_scale: Vec::new(),
-            });
+            };
+            if let Some(t) = timings.as_deref_mut() {
+                t.merge(&local_timings.into_inner());
+            }
+            return Ok(layer);
         }
 
         let has_gdn = entries
@@ -2739,15 +2835,13 @@ impl CpuLayer {
             } else {
                 (None, None, None)
             };
+            let t_q = std::time::Instant::now();
+            let qw = HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t)?;
+            let kw = HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t)?;
+            let vw = HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t)?;
+            local_timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
-            (
-                HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t)?,
-                qb,
-                HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t)?,
-                kb,
-                HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t)?,
-                vb,
-            )
+            (qw, qb, kw, kb, vw, vb)
         };
 
         // Load MLP: Dense (gate/up/down), Phi-3/4 fused (gate_up_proj), or Sparse MoE (Mixtral/Qwen-MoE)
@@ -2795,13 +2889,12 @@ impl CpuLayer {
                 policy.resolve_tensor(&format!("{layer_base}mlp.gate_proj.weight"), total_layers);
             let ut =
                 policy.resolve_tensor(&format!("{layer_base}mlp.up_proj.weight"), total_layers);
+            let t_q = std::time::Instant::now();
+            let gw = HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt)?;
+            let uw = HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut)?;
+            local_timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
-            (
-                HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt)?,
-                HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut)?,
-                weight("mlp.down_proj.weight")?,
-                None,
-            )
+            (gw, uw, weight("mlp.down_proj.weight")?, None)
         } else if let Some((router_name, is_mixtral)) =
             if entries.iter().any(|e| e.name == mixtral_router) {
                 Some((mixtral_router, true))
@@ -2876,7 +2969,7 @@ impl CpuLayer {
             return Err(format!("missing MLP tensors in layer {l}"));
         };
 
-        Ok(Self {
+        let layer = Self {
             in_norm: norm_req("input_layernorm.weight")?,
             in_norm_b: None,
             q_w,
@@ -2914,7 +3007,11 @@ impl CpuLayer {
             k_turbo_scale: Vec::new(),
             v_turbo: Vec::new(),
             v_turbo_scale: Vec::new(),
-        })
+        };
+        if let Some(t) = timings.as_deref_mut() {
+            t.merge(&local_timings.into_inner());
+        }
+        Ok(layer)
     }
 
     pub fn weights_bytes(&self) -> usize {
@@ -4552,6 +4649,173 @@ mod v014_arch_tests {
         assert_eq!(layer.memory_bytes(), b0);
         assert!(hidden.iter().all(|v| v.is_finite()));
         assert!(hidden.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-4));
+    }
+
+    #[test]
+    fn test_load_phase_timings_merge_saturate_and_format() {
+        use std::time::Duration;
+        let mut a = LoadPhaseTimings {
+            mmap_read: Duration::from_millis(12),
+            quantize: Duration::from_millis(340),
+            h2d_upload: Duration::from_millis(56),
+            cache_write: Duration::from_millis(78),
+            cache_hits: 3,
+            cache_misses: 5,
+        };
+        let b = LoadPhaseTimings {
+            mmap_read: Duration::from_millis(8),
+            quantize: Duration::from_millis(60),
+            h2d_upload: Duration::from_millis(44),
+            cache_write: Duration::from_millis(22),
+            cache_hits: 2,
+            cache_misses: 4,
+        };
+        a.merge(&b);
+        assert_eq!(a.mmap_read, Duration::from_millis(20));
+        assert_eq!(a.quantize, Duration::from_millis(400));
+        assert_eq!(a.h2d_upload, Duration::from_millis(100));
+        assert_eq!(a.cache_write, Duration::from_millis(100));
+        assert_eq!(a.cache_hits, 5);
+        assert_eq!(a.cache_misses, 9);
+        assert_eq!(
+            a.format_summary(Duration::from_millis(650)),
+            "mmap_read=20ms quantize=400ms h2d_upload=100ms cache_write=100ms total=650ms (cache_hits=5 cache_misses=9)"
+        );
+
+        // Saturating overflow guard
+        let mut sat = LoadPhaseTimings {
+            mmap_read: Duration::MAX,
+            quantize: Duration::MAX,
+            h2d_upload: Duration::MAX,
+            cache_write: Duration::MAX,
+            cache_hits: usize::MAX,
+            cache_misses: usize::MAX,
+        };
+        sat.merge(&b);
+        assert_eq!(sat.mmap_read, Duration::MAX);
+        assert_eq!(sat.cache_hits, usize::MAX);
+        assert_eq!(sat.cache_misses, usize::MAX);
+    }
+
+    #[test]
+    fn test_cpu_layer_load_timings_cache_hit_miss_and_nocache() {
+        use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};
+        struct MiniLoader {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MiniLoader {
+            fn format(&self) -> ModelFormat { ModelFormat::SafeTensors }
+            fn metadata(&self) -> &ModelMetadata { &self.meta }
+            fn tensor_entries(&self) -> &[TensorEntry] { &self.entries }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self.entries.iter().find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                Ok(&self.data[e.data_offset as usize..e.data_offset as usize + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> { Ok(()) }
+        }
+        let hidden = 64usize;
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>| {
+            let byte_len = shape.iter().product::<usize>() * 2;
+            let offset = data.len() as u64;
+            data.resize(data.len() + byte_len, 0u8);
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::BF16,
+                shape,
+                data_offset: offset,
+                byte_len,
+                quant_meta: None,
+            });
+        };
+        push("layers.0.input_layernorm.weight", vec![hidden]);
+        push("layers.0.self_attn.q_proj.weight", vec![hidden, hidden]);
+        push("layers.0.self_attn.k_proj.weight", vec![hidden, hidden]);
+        push("layers.0.self_attn.v_proj.weight", vec![hidden, hidden]);
+        push("layers.0.self_attn.o_proj.weight", vec![hidden, hidden]);
+        push("layers.0.post_attention_layernorm.weight", vec![hidden]);
+        push("layers.0.mlp.gate_proj.weight", vec![hidden, hidden]);
+        push("layers.0.mlp.up_proj.weight", vec![hidden, hidden]);
+        push("layers.0.mlp.down_proj.weight", vec![hidden, hidden]);
+        let loader = MiniLoader {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "qwen3".to_string(),
+                hidden_size: hidden as u32,
+                layer_count: 1,
+                vocab_size: 32,
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
+                head_dim: Some(64),
+                rms_norm_eps: 1e-6,
+                rope_theta: 10000.0,
+                partial_rotary_factor: 1.0,
+                max_position_embeddings: Some(128),
+                tie_word_embeddings: true,
+                ..Default::default()
+            },
+            entries,
+            data,
+        };
+        // 1. No cache: cache_hits and cache_misses must both stay 0
+        let mut t_nocache = LoadPhaseTimings::default();
+        let _ = CpuLayer::load_with_cache_timings(
+            &loader,
+            0,
+            true,
+            None,
+            None,
+            Some(&mut t_nocache),
+        )
+        .expect("nocache load");
+        assert_eq!(t_nocache.cache_hits, 0);
+        assert_eq!(t_nocache.cache_misses, 0);
+
+        // 2. Populate cache via writer, then verify cache_hits > 0 on reload
+        let dir = std::env::temp_dir().join(format!("oktin_pr0_timings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("layer0.oktin");
+        let fp = oktin_loader::q4_cache::compute_fingerprint("pr0-test", 4096, 7);
+        let mut writer = oktin_loader::q4_cache::Q4CacheWriter::create(
+            &cache_path,
+            fp,
+            oktin_loader::q4_cache::Q4CacheMetadata::default(),
+        )
+        .unwrap();
+        let mut t_write = LoadPhaseTimings::default();
+        let _ = CpuLayer::load_with_cache_timings(
+            &loader,
+            0,
+            true,
+            None,
+            Some(&mut writer),
+            Some(&mut t_write),
+        )
+        .expect("write cache load");
+        writer.finish().unwrap();
+        assert_eq!(t_write.cache_hits, 0);
+        assert_eq!(t_write.cache_misses, 0);
+
+        let cache = oktin_loader::q4_cache::Q4CacheMmap::open(&cache_path, fp).unwrap();
+        let mut t_hit = LoadPhaseTimings::default();
+        let _ = CpuLayer::load_with_cache_timings(
+            &loader,
+            0,
+            true,
+            Some(&cache),
+            None,
+            Some(&mut t_hit),
+        )
+        .expect("hit cache load");
+        assert_eq!(t_hit.cache_hits, 7);
+        assert_eq!(t_hit.cache_misses, 0);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

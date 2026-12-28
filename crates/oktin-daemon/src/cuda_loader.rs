@@ -121,6 +121,8 @@ pub fn load_resident_cuda_with_options_and_label(
         default_q4_cache_dir,
     };
 
+    let t_load_start = std::time::Instant::now();
+    let timings = std::cell::RefCell::new(oktin_core::cpu_engine::LoadPhaseTimings::default());
     let entries = loader.tensor_entries();
     let meta = loader.metadata();
     let n_layers = meta.layer_count as usize;
@@ -160,11 +162,15 @@ pub fn load_resident_cuda_with_options_and_label(
 
     let upload_buf = |name_candidates: &[&str]| -> Result<DeviceBuf, String> {
         let e = find(name_candidates)?;
+        let t_read = std::time::Instant::now();
         let bytes = loader
             .weights_slice(&e.name)
             .map_err(|err| format!("read {}: {err}", e.name))?;
         let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
+        timings.borrow_mut().mmap_read += t_read.elapsed();
+        let t_up = std::time::Instant::now();
         let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {}: {err}", e.name));
+        timings.borrow_mut().h2d_upload += t_up.elapsed();
         let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
         res
     };
@@ -172,32 +178,48 @@ pub fn load_resident_cuda_with_options_and_label(
     let staging = std::cell::RefCell::new(oktin_cuda::resident::Q4UploadStaging::default());
     let upload_weight = |name_candidates: &[&str]| -> Result<DeviceWeight, String> {
         let e = find(name_candidates)?;
-        if use_q4
-            && e.shape.len() == 2
-            && let Some(ref cache) = q4_cache
-            && let Some((od, id, q4, scales)) = cache.get(&e.name)
-            && od == e.shape[0]
-            && id == e.shape[1]
-        {
-            let res = DeviceWeight::upload_q4_raw(q4, scales)
-                .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
-            cache.advise_dont_need(&e.name);
-            return res;
+        if use_q4 && e.shape.len() == 2 && let Some(ref cache) = q4_cache {
+            let t_hit = std::time::Instant::now();
+            let hit = cache
+                .get(&e.name)
+                .filter(|(od, id, _, _)| *od == e.shape[0] && *id == e.shape[1]);
+            timings.borrow_mut().mmap_read += t_hit.elapsed();
+            if let Some((_, _, q4, scales)) = hit {
+                let t_up = std::time::Instant::now();
+                let res = DeviceWeight::upload_q4_raw(q4, scales)
+                    .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
+                {
+                    let mut lt = timings.borrow_mut();
+                    lt.h2d_upload += t_up.elapsed();
+                    lt.cache_hits += 1;
+                }
+                cache.advise_dont_need(&e.name);
+                return res;
+            }
+            timings.borrow_mut().cache_misses += 1;
         }
+        let t_read = std::time::Instant::now();
         let bytes = loader
             .weights_slice(&e.name)
             .map_err(|err| format!("read {}: {err}", e.name))?;
         let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
+        timings.borrow_mut().mmap_read += t_read.elapsed();
         let res = if use_q4 && e.shape.len() == 2 {
             let mut st = staging.borrow_mut();
-            if oktin_cuda::resident::quantize_bf16_to_q4_g64_into(
+            let t_q = std::time::Instant::now();
+            let quantized = oktin_cuda::resident::quantize_bf16_to_q4_g64_into(
                 &bf16, e.shape[0], e.shape[1], &mut st,
-            ) {
+            );
+            timings.borrow_mut().quantize += t_q.elapsed();
+            if quantized {
+                let t_up = std::time::Instant::now();
                 let uploaded = DeviceWeight::upload_q4_raw(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {}: {err}", e.name));
+                timings.borrow_mut().h2d_upload += t_up.elapsed();
                 if uploaded.is_ok()
                     && let Some(writer) = cache_writer.borrow_mut().as_mut()
                 {
+                    let t_cw = std::time::Instant::now();
                     let _ = writer.write_entry(&Q4CacheEntry {
                         name: e.name.as_str(),
                         out_dim: e.shape[0],
@@ -205,14 +227,22 @@ pub fn load_resident_cuda_with_options_and_label(
                         q4_data: &st.packed,
                         scales_bf16: &st.scales_bf16,
                     });
+                    timings.borrow_mut().cache_write += t_cw.elapsed();
                 }
                 uploaded
             } else {
-                DeviceWeight::upload_bf16(&bf16)
-                    .map_err(|err| format!("upload bf16 {}: {err}", e.name))
+                let t_up = std::time::Instant::now();
+                let uploaded = DeviceWeight::upload_bf16(&bf16)
+                    .map_err(|err| format!("upload bf16 {}: {err}", e.name));
+                timings.borrow_mut().h2d_upload += t_up.elapsed();
+                uploaded
             }
         } else {
-            DeviceWeight::upload_bf16(&bf16).map_err(|err| format!("upload bf16 {}: {err}", e.name))
+            let t_up = std::time::Instant::now();
+            let uploaded = DeviceWeight::upload_bf16(&bf16)
+                .map_err(|err| format!("upload bf16 {}: {err}", e.name));
+            timings.borrow_mut().h2d_upload += t_up.elapsed();
+            uploaded
         };
         // Immediately advise OS to drop mmap backing pages so host VmRSS stays low (~500 MB)
         let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
@@ -251,25 +281,41 @@ pub fn load_resident_cuda_with_options_and_label(
                                out_dim: usize,
                                in_dim: usize|
      -> Result<DeviceWeight, String> {
-        if use_q4
-            && let Some(ref cache) = q4_cache
-            && let Some((od, id, q4, scales)) = cache.get(logical_name)
-            && od == out_dim
-            && id == in_dim
-        {
-            let res = DeviceWeight::upload_q4_raw(q4, scales)
-                .map_err(|err| format!("upload cached q4 {logical_name}: {err}"));
-            cache.advise_dont_need(logical_name);
-            return res;
+        if use_q4 && let Some(ref cache) = q4_cache {
+            let t_hit = std::time::Instant::now();
+            let hit = cache
+                .get(logical_name)
+                .filter(|(od, id, _, _)| *od == out_dim && *id == in_dim);
+            timings.borrow_mut().mmap_read += t_hit.elapsed();
+            if let Some((_, _, q4, scales)) = hit {
+                let t_up = std::time::Instant::now();
+                let res = DeviceWeight::upload_q4_raw(q4, scales)
+                    .map_err(|err| format!("upload cached q4 {logical_name}: {err}"));
+                {
+                    let mut lt = timings.borrow_mut();
+                    lt.h2d_upload += t_up.elapsed();
+                    lt.cache_hits += 1;
+                }
+                cache.advise_dont_need(logical_name);
+                return res;
+            }
+            timings.borrow_mut().cache_misses += 1;
         }
         if use_q4 {
             let mut st = staging.borrow_mut();
-            if oktin_cuda::resident::quantize_bf16_to_q4_g64_into(bf16, out_dim, in_dim, &mut st) {
+            let t_q = std::time::Instant::now();
+            let quantized =
+                oktin_cuda::resident::quantize_bf16_to_q4_g64_into(bf16, out_dim, in_dim, &mut st);
+            timings.borrow_mut().quantize += t_q.elapsed();
+            if quantized {
+                let t_up = std::time::Instant::now();
                 let uploaded = DeviceWeight::upload_q4_raw(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {logical_name}: {err}"));
+                timings.borrow_mut().h2d_upload += t_up.elapsed();
                 if uploaded.is_ok()
                     && let Some(writer) = cache_writer.borrow_mut().as_mut()
                 {
+                    let t_cw = std::time::Instant::now();
                     let _ = writer.write_entry(&Q4CacheEntry {
                         name: logical_name,
                         out_dim,
@@ -277,11 +323,16 @@ pub fn load_resident_cuda_with_options_and_label(
                         q4_data: &st.packed,
                         scales_bf16: &st.scales_bf16,
                     });
+                    timings.borrow_mut().cache_write += t_cw.elapsed();
                 }
                 return uploaded;
             }
         }
-        DeviceWeight::upload_bf16(bf16).map_err(|err| format!("upload bf16 {logical_name}: {err}"))
+        let t_up = std::time::Instant::now();
+        let uploaded = DeviceWeight::upload_bf16(bf16)
+            .map_err(|err| format!("upload bf16 {logical_name}: {err}"));
+        timings.borrow_mut().h2d_upload += t_up.elapsed();
+        uploaded
     };
 
     let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
@@ -489,12 +540,13 @@ pub fn load_resident_cuda_with_options_and_label(
         let mut cpu_progress = crate::LoadProgress::new("CPU", cpu_total);
         for l in gpu_layers..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
-            cpu_layers.push(oktin_core::cpu_engine::CpuLayer::load_with_cache(
+            cpu_layers.push(oktin_core::cpu_engine::CpuLayer::load_with_cache_timings(
                 loader,
                 l,
                 use_q4,
                 q4_cache.as_ref(),
                 writer_guard.as_mut(),
+                Some(&mut *timings.borrow_mut()),
             )?);
             cpu_progress.update(l - gpu_layers + 1);
         }
@@ -523,7 +575,9 @@ pub fn load_resident_cuda_with_options_and_label(
     };
 
     if let Some(writer) = cache_writer.into_inner() {
+        let t_cw = std::time::Instant::now();
         let _ = writer.finish();
+        timings.borrow_mut().cache_write += t_cw.elapsed();
     }
     if let Some(cache) = q4_cache {
         cache.evict_all();
@@ -581,5 +635,12 @@ pub fn load_resident_cuda_with_options_and_label(
         .verify_kernels_loaded()
         .map_err(|e| format!("CUDA kernel self-check failed: {e}"))?;
     let _ = engine.warmup_graphs();
+    oktin_protocol::oktin_log!(
+        oktin_protocol::LogLevel::Info,
+        "oktin-daemon",
+        "cuda_load_timings",
+        "{}",
+        timings.into_inner().format_summary(t_load_start.elapsed())
+    );
     Ok(engine)
 }

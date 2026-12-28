@@ -84,6 +84,8 @@ impl CpuResidentEngine {
         zdr_strict: bool,
         mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<Self, String> {
+        let t_load_start = std::time::Instant::now();
+        let timings = std::cell::RefCell::new(LoadPhaseTimings::default());
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
@@ -148,12 +150,16 @@ impl CpuResidentEngine {
                 .iter()
                 .find(|e| e.name == name)
                 .ok_or_else(|| format!("missing tensor: {name}"))?;
+            let t_read = std::time::Instant::now();
             let bytes = loader
                 .weights_slice(name)
                 .map_err(|err| format!("read {name}: {err}"))?;
             let bf16 = to_bf16_bytes(name, e.dtype, bytes)?;
+            timings.borrow_mut().mmap_read += t_read.elapsed();
             let tier = policy.resolve_tensor(name, n_layers);
+            let t_q = std::time::Instant::now();
             let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
+            timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(w)
         };
@@ -241,7 +247,15 @@ impl CpuResidentEngine {
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
-            layers.push(CpuLayer::load_with_policy(loader, l, n_layers, policy)?);
+            layers.push(CpuLayer::load_with_policy_and_cache_timings(
+                loader,
+                l,
+                n_layers,
+                policy,
+                None,
+                None,
+                Some(&mut *timings.borrow_mut()),
+            )?);
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(l + 1, n_layers);
             }
@@ -257,6 +271,13 @@ impl CpuResidentEngine {
             }
         }
         let rope = Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);
+        oktin_protocol::oktin_log!(
+            oktin_protocol::LogLevel::Info,
+            "oktin-core",
+            "cpu_load_timings",
+            "{}",
+            timings.into_inner().format_summary(t_load_start.elapsed())
+        );
         Ok(Self {
             cfg,
             embed,
