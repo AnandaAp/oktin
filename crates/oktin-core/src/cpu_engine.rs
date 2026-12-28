@@ -474,6 +474,13 @@ pub enum HostWeight {
     },
     Q4(Q4Matrix),
     Ladder(LadderMatrix),
+    /// Native BitNet b1.58 ternary weights (`{-1, 0, +1}`, 2 bits/weight + per-row absmean scale).
+    Ternary158 {
+        packed: Vec<u8>,
+        scales: Vec<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    },
 }
 
 impl HostWeight {
@@ -481,6 +488,7 @@ impl HostWeight {
     pub fn from_bf16(raw: &[u8], out_dim: usize, in_dim: usize, use_q4: bool) -> Self {
         let tier = if use_q4 { Some(QuantTier::Q4G64) } else { None };
         Self::from_bf16_with_tier(raw, out_dim, in_dim, tier)
+            .expect("invalid or truncated BF16 weight")
     }
 
     /// Builds a host weight using an explicit `.oktin` ladder tier (or BF16 when `None`).
@@ -490,24 +498,103 @@ impl HostWeight {
         out_dim: usize,
         in_dim: usize,
         tier: Option<QuantTier>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let need = out_dim
+            .checked_mul(in_dim)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| format!("BF16 weight size overflow ({out_dim}x{in_dim})"))?;
+        if raw.len() < need {
+            return Err(format!(
+                "BF16 weight truncated: got {} bytes, need {need} ({out_dim}x{in_dim})",
+                raw.len()
+            ));
+        }
+        let raw = &raw[..need];
         match tier {
             Some(QuantTier::Q4G64) if in_dim.is_multiple_of(Q4_GROUP_SIZE) => {
                 if let Some(m) = Q4Matrix::from_bf16_bytes(raw, out_dim, in_dim) {
-                    return Self::Q4(m);
+                    return Ok(Self::Q4(m));
                 }
             }
             Some(t) if in_dim.is_multiple_of(Q4_GROUP_SIZE) => {
                 if let Some(m) = LadderMatrix::from_bf16_bytes(t, raw, out_dim, in_dim) {
-                    return Self::Ladder(m);
+                    return Ok(Self::Ladder(m));
                 }
             }
             _ => {}
         }
-        Self::Bf16 {
-            data: raw[..out_dim * in_dim * 2].to_vec(),
+        Ok(Self::Bf16 {
+            data: raw.to_vec(),
             out_dim,
             in_dim,
+        })
+    }
+
+    /// Converts this weight matrix into native BitNet b1.58 ternary format (`{-1, 0, +1}`)
+    /// with per-row absmean scaling (`gamma = mean(|W|)`).
+    pub fn to_ternary_158(&self) -> Self {
+        if matches!(self, Self::Ternary158 { .. }) {
+            return match self {
+                Self::Ternary158 {
+                    packed,
+                    scales,
+                    out_dim,
+                    in_dim,
+                } => Self::Ternary158 {
+                    packed: packed.clone(),
+                    scales: scales.clone(),
+                    out_dim: *out_dim,
+                    in_dim: *in_dim,
+                },
+                _ => unreachable!(),
+            };
+        }
+        let od = self.out_dim();
+        let id = self.in_dim();
+        let row_bytes = id.div_ceil(4);
+        let mut packed = Vec::with_capacity(od * row_bytes);
+        let mut scales = Vec::with_capacity(od);
+        for r in 0..od {
+            let row = self.row_f32(r);
+            let mean_abs = if id == 0 {
+                0.0
+            } else {
+                row.iter().map(|v| v.abs()).sum::<f32>() / id as f32
+            };
+            let scale = if mean_abs > 0.0 && mean_abs.is_finite() {
+                mean_abs
+            } else {
+                1.0
+            };
+            let inv = 1.0 / scale;
+            let mut cur = 0u8;
+            for (c, &v) in row.iter().enumerate() {
+                let code = if v.is_finite() {
+                    match (v * inv).round().clamp(-1.0, 1.0) as i8 {
+                        1 => 1u8,
+                        -1 => 2u8,
+                        _ => 0u8,
+                    }
+                } else {
+                    0u8
+                };
+                cur |= code << ((c % 4) * 2);
+                if c % 4 == 3 || c + 1 == id {
+                    packed.push(cur);
+                    cur = 0;
+                }
+            }
+            scales.push(if mean_abs > 0.0 && mean_abs.is_finite() {
+                scale
+            } else {
+                0.0
+            });
+        }
+        Self::Ternary158 {
+            packed,
+            scales,
+            out_dim: od,
+            in_dim: id,
         }
     }
 
@@ -521,6 +608,7 @@ impl HostWeight {
             Self::Bf16 { out_dim, .. } => *out_dim,
             Self::Q4(m) => m.out_dim,
             Self::Ladder(m) => m.out_dim,
+            Self::Ternary158 { out_dim, .. } => *out_dim,
         }
     }
 
@@ -529,6 +617,7 @@ impl HostWeight {
             Self::Bf16 { in_dim, .. } => *in_dim,
             Self::Q4(m) => m.in_dim,
             Self::Ladder(m) => m.in_dim,
+            Self::Ternary158 { in_dim, .. } => *in_dim,
         }
     }
 
@@ -537,6 +626,7 @@ impl HostWeight {
             Self::Bf16 { data, .. } => data.len(),
             Self::Q4(m) => m.memory_bytes(),
             Self::Ladder(m) => m.memory_bytes(),
+            Self::Ternary158 { packed, scales, .. } => packed.len() + scales.len() * 4,
         }
     }
 
@@ -590,6 +680,28 @@ impl HostWeight {
             Self::Ladder(m) => m.dot_row(r, &x.x),
             Self::Bf16 { data, in_dim, .. } => {
                 crate::dot_bf16_row(&data[r * in_dim * 2..(r + 1) * in_dim * 2], &x.x)
+            }
+            Self::Ternary158 {
+                packed,
+                scales,
+                in_dim,
+                ..
+            } => {
+                let sc = scales[r];
+                if sc == 0.0 {
+                    return 0.0;
+                }
+                let row_bytes = in_dim.div_ceil(4);
+                let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+                let mut acc = 0.0f32;
+                for (c, &xv) in x.x.iter().take(*in_dim).enumerate() {
+                    match (row[c / 4] >> ((c % 4) * 2)) & 0x03 {
+                        1 => acc += xv,
+                        2 => acc -= xv,
+                        _ => {}
+                    }
+                }
+                acc * sc
             }
         }
     }
@@ -667,6 +779,23 @@ impl HostWeight {
                 .iter()
                 .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
                 .collect(),
+            Self::Ternary158 {
+                packed,
+                scales,
+                in_dim,
+                ..
+            } => {
+                let row_bytes = in_dim.div_ceil(4);
+                let row = &packed[r * row_bytes..(r + 1) * row_bytes];
+                let sc = scales[r];
+                (0..*in_dim)
+                    .map(|c| match (row[c / 4] >> ((c % 4) * 2)) & 0x03 {
+                        1 => sc,
+                        2 => -sc,
+                        _ => 0.0,
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -707,16 +836,25 @@ impl HostWeight {
                     if let Self::Q4(m) = self
                         && has_avx512_vnni()
                     {
-                        while i + 4 <= rows_in_chunk {
-                            for (j, x) in xs.iter().enumerate() {
-                                let mut tmp4 = [0.0f32; 4];
-                                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
-                                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp4) };
-                                for (k, &v) in tmp4.iter().enumerate() {
-                                    chunk[(i + k) * t + j] = v;
+                        let gpr = m.in_dim / Q4_GROUP_SIZE;
+                        let all_prep_ok = xs.iter().all(|x| {
+                            x.q8_eo.len() >= m.in_dim
+                                && x.q8_scales.len() >= gpr
+                                && x.q8_bias.len() >= gpr
+                        });
+                        if all_prep_ok {
+                            while i + 4 <= rows_in_chunk {
+                                for (j, x) in xs.iter().enumerate() {
+                                    let mut tmp4 = [0.0f32; 4];
+                                    // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`;
+                                    // Q8 input buffer lengths checked above.
+                                    unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp4) };
+                                    for (k, &v) in tmp4.iter().enumerate() {
+                                        chunk[(i + k) * t + j] = v;
+                                    }
                                 }
+                                i += 4;
                             }
-                            i += 4;
                         }
                     }
                     while i < rows_in_chunk {
@@ -740,6 +878,19 @@ impl HostWeight {
 pub(crate) fn gelu_tanh(g: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     0.5 * g * (1.0 + (SQRT_2_OVER_PI * (g + 0.044_715 * g * g * g)).tanh())
+}
+
+#[inline]
+pub(crate) fn layernorm_inplace(x: &mut [f32], gamma: &[f32], beta: Option<&[f32]>, eps: f32) {
+    let n = x.len().max(1) as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps.max(1e-12)).sqrt();
+    for (i, v) in x.iter_mut().enumerate() {
+        let g = gamma.get(i).copied().unwrap_or(1.0);
+        let b = beta.and_then(|bb| bb.get(i).copied()).unwrap_or(0.0);
+        *v = (*v - mean) * inv * g + b;
+    }
 }
 
 #[inline]
@@ -769,22 +920,44 @@ pub struct CpuModelConfig {
     pub attn_logit_softcapping: Option<f32>,
     pub final_logit_softcapping: Option<f32>,
     pub is_moe: bool,
+    pub is_causal: bool,
+    pub is_encoder_post_ln: bool,
 }
 
 impl CpuModelConfig {
+    /// Detects the per-layer tensor prefix across decoder and encoder SafeTensors layouts.
+    pub(crate) fn detect_layer_prefix(entries: &[oktin_loader::TensorEntry]) -> &'static str {
+        for cand in [
+            "model.layers.",
+            "encoder.layer.",
+            "roberta.encoder.layer.",
+            "bert.encoder.layer.",
+            "layers.",
+        ] {
+            if entries.iter().any(|e| e.name.starts_with(cand)) {
+                return cand;
+            }
+        }
+        "model.layers."
+    }
+
     /// Derives the model dimensions from SafeTensors / `.oktin` metadata and tensor shapes.
     /// Supports unfused Llama/Qwen2/Qwen3, fused Phi-3/4 (`qkv_proj`/`gate_up_proj`),
-    /// Gemma 2/3, and sparse MoE (Mixtral / Qwen2-MoE / Qwen3-MoE).
+    /// Gemma 2/3, sparse MoE (Mixtral / Qwen2-MoE / Qwen3-MoE), and post-LN encoders
+    /// (BERT / RoBERTa / XLM-RoBERTa / BGE-M3 / NomicBERT).
     pub fn from_loader(loader: &dyn ModelFormatLoader, max_seq: usize) -> Result<Self, String> {
         let meta = loader.metadata();
         let entries = loader.tensor_entries();
-        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
-            "model.layers."
-        } else {
-            "layers."
-        };
+        let layer_prefix = Self::detect_layer_prefix(entries);
         let arch_desc =
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
+        let is_encoder_post_ln =
+            arch_desc.arch.is_encoder_only() || layer_prefix.contains("encoder.layer.");
+        let is_causal = if is_encoder_post_ln {
+            false
+        } else {
+            meta.is_causal
+        };
         let shape0_opt = |name: &str| -> Option<usize> {
             entries
                 .iter()
@@ -802,6 +975,22 @@ impl CpuModelConfig {
                 num_heads_raw
             } else {
                 (qd / 128).max(1)
+            };
+            let hd = meta.head_dim.unwrap_or((qd / nh).max(1));
+            let nkv = if num_kv_heads_raw > 0 {
+                num_kv_heads_raw
+            } else {
+                (kvd / hd).max(1)
+            };
+            (qd, kvd, nh, nkv, hd)
+        } else if let (Some(qd), Some(kvd)) = (
+            shape0_opt(&format!("{layer_prefix}0.attention.self.query.weight")),
+            shape0_opt(&format!("{layer_prefix}0.attention.self.key.weight")),
+        ) {
+            let nh = if num_heads_raw > 0 {
+                num_heads_raw
+            } else {
+                (qd / 64).max(1)
             };
             let hd = meta.head_dim.unwrap_or((qd / nh).max(1));
             let nkv = if num_kv_heads_raw > 0 {
@@ -833,6 +1022,30 @@ impl CpuModelConfig {
                 ));
             }
             (qd, kvd, nh, nkv, hd)
+        } else if entries
+            .iter()
+            .any(|e| e.name == format!("{layer_prefix}0.linear_attn.in_proj_qkv.weight"))
+        {
+            let q_entry = entries.iter().find(|e| {
+                e.name.starts_with(layer_prefix) && e.name.ends_with(".self_attn.q_proj.weight")
+            });
+            let k_entry = entries.iter().find(|e| {
+                e.name.starts_with(layer_prefix) && e.name.ends_with(".self_attn.k_proj.weight")
+            });
+            let nh = num_heads_raw.max(1);
+            let nkv = if num_kv_heads_raw > 0 {
+                num_kv_heads_raw
+            } else {
+                nh
+            };
+            let hd = meta.head_dim.unwrap_or_else(|| (hidden / nh).max(1));
+            let qd = q_entry
+                .and_then(|e| e.shape.first().copied())
+                .unwrap_or(nh * hd);
+            let kvd = k_entry
+                .and_then(|e| e.shape.first().copied())
+                .unwrap_or(nkv * hd);
+            (qd, kvd, nh, nkv, hd)
         } else {
             return Err(format!(
                 "missing tensor: {layer_prefix}0.self_attn.q_proj.weight (or qkv_proj.weight)"
@@ -841,6 +1054,8 @@ impl CpuModelConfig {
         let (inter_dim, is_moe) = if let Some(id) =
             shape0_opt(&format!("{layer_prefix}0.mlp.gate_proj.weight"))
         {
+            (id, false)
+        } else if let Some(id) = shape0_opt(&format!("{layer_prefix}0.intermediate.dense.weight")) {
             (id, false)
         } else if let Some(gu) = shape0_opt(&format!("{layer_prefix}0.mlp.gate_up_proj.weight")) {
             if !gu.is_multiple_of(2) {
@@ -899,6 +1114,8 @@ impl CpuModelConfig {
             attn_logit_softcapping: meta.attn_logit_softcapping,
             final_logit_softcapping: meta.final_logit_softcapping,
             is_moe: is_moe || arch_desc.is_moe,
+            is_causal,
+            is_encoder_post_ln,
         })
     }
 }
@@ -1070,9 +1287,152 @@ impl CpuMoeBlock {
     }
 }
 
-/// One transformer decoder layer resident in RAM, with its own KV cache.
+/// CPU Gated DeltaNet (`Qwen3.5` / SSM) linear-attention layer with constant `O(1)` state.
+pub struct CpuLinearAttn {
+    pub in_proj_qkv: HostWeight,
+    pub in_proj_a: Option<HostWeight>,
+    pub in_proj_b: Option<HostWeight>,
+    pub conv1d_w: Vec<f32>,
+    pub conv1d_b: Option<Vec<f32>>,
+    pub out_proj: HostWeight,
+    pub a_log: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub state: crate::linear_attn::GatedDeltaNetState,
+    pub snapshot: Option<crate::linear_attn::GatedDeltaNetState>,
+}
+
+impl CpuLinearAttn {
+    pub fn memory_bytes(&self) -> usize {
+        self.in_proj_qkv.memory_bytes()
+            + self.in_proj_a.as_ref().map_or(0, HostWeight::memory_bytes)
+            + self.in_proj_b.as_ref().map_or(0, HostWeight::memory_bytes)
+            + self.out_proj.memory_bytes()
+            + (self.conv1d_w.len()
+                + self.conv1d_b.as_ref().map_or(0, Vec::len)
+                + self.a_log.len()
+                + self.dt_bias.len())
+                * 4
+            + self.state.memory_bytes()
+            + self
+                .snapshot
+                .as_ref()
+                .map_or(0, crate::linear_attn::GatedDeltaNetState::memory_bytes)
+    }
+
+    pub fn save_snapshot(&mut self) {
+        self.snapshot = Some(self.state.clone());
+    }
+
+    pub fn restore_snapshot(&mut self) -> bool {
+        if let Some(ref snap) = self.snapshot {
+            self.state = snap.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.state.clear();
+        if let Some(ref mut snap) = self.snapshot {
+            snap.clear();
+        }
+        self.snapshot = None;
+    }
+
+    pub fn forward_tokens_residual(
+        &mut self,
+        normed: &[f32],
+        hidden: &mut [f32],
+        t: usize,
+        hidden_dim: usize,
+        zdr_strict: bool,
+    ) {
+        let cfg = self.state.cfg;
+        let qkv_dim = cfg.qkv_dim();
+        let conv_dim = cfg.conv_dim();
+        let nh = cfg.num_heads;
+        let mut qkv = vec![0.0f32; conv_dim];
+        let mut conv_out = vec![0.0f32; conv_dim];
+        let mut attn_out = vec![0.0f32; qkv_dim];
+        let mut proj = vec![0.0f32; hidden_dim];
+        let mut a_raw = vec![0.0f32; nh];
+        let mut b_raw = vec![0.0f32; nh];
+        let need_qkv_prep = self.in_proj_qkv.needs_q4_prep();
+        let need_a_prep = self
+            .in_proj_a
+            .as_ref()
+            .is_some_and(HostWeight::needs_q4_prep);
+        let need_b_prep = self
+            .in_proj_b
+            .as_ref()
+            .is_some_and(HostWeight::needs_q4_prep);
+        let need_o_prep = self.out_proj.needs_q4_prep();
+        for j in 0..t {
+            let n_row = &normed[j * hidden_dim..(j + 1) * hidden_dim];
+            let inp = [PreparedInput::new_for(n_row.to_vec(), need_qkv_prep)];
+            self.in_proj_qkv.matmul(&inp, &mut qkv);
+            if let Some(ref wa) = self.in_proj_a {
+                if need_a_prep == need_qkv_prep {
+                    wa.matmul(&inp, &mut a_raw);
+                } else {
+                    let a_inp = [PreparedInput::new_for(n_row.to_vec(), need_a_prep)];
+                    wa.matmul(&a_inp, &mut a_raw);
+                }
+            }
+            if let Some(ref wb) = self.in_proj_b {
+                if need_b_prep == need_qkv_prep {
+                    wb.matmul(&inp, &mut b_raw);
+                } else {
+                    let b_inp = [PreparedInput::new_for(n_row.to_vec(), need_b_prep)];
+                    wb.matmul(&b_inp, &mut b_raw);
+                }
+            }
+            crate::linear_attn::causal_conv1d_silu_step(
+                &qkv,
+                &mut self.state.conv_state,
+                &self.conv1d_w,
+                self.conv1d_b.as_deref(),
+                conv_dim,
+                cfg.conv_kernel,
+                &mut conv_out,
+            );
+            let q = &conv_out[..qkv_dim];
+            let k = &conv_out[qkv_dim..2 * qkv_dim];
+            let v = &conv_out[2 * qkv_dim..3 * qkv_dim];
+            crate::linear_attn::deltanet_recurrent_step(
+                &mut self.state,
+                q,
+                k,
+                v,
+                &a_raw,
+                &b_raw,
+                &self.a_log,
+                &self.dt_bias,
+                &mut attn_out,
+            );
+            let o_inp = [PreparedInput::new_for(attn_out.clone(), need_o_prep)];
+            self.out_proj.matmul(&o_inp, &mut proj);
+            let dst_row = &mut hidden[j * hidden_dim..(j + 1) * hidden_dim];
+            for (dst, &pv) in dst_row.iter_mut().zip(&proj) {
+                *dst += pv;
+            }
+        }
+        if zdr_strict {
+            oktin_protocol::zeroize_f32(&mut qkv);
+            oktin_protocol::zeroize_f32(&mut conv_out);
+            oktin_protocol::zeroize_f32(&mut attn_out);
+            oktin_protocol::zeroize_f32(&mut proj);
+            oktin_protocol::zeroize_f32(&mut a_raw);
+            oktin_protocol::zeroize_f32(&mut b_raw);
+        }
+    }
+}
+
+/// One transformer decoder or encoder layer resident in RAM, with its own KV cache.
 pub struct CpuLayer {
     pub in_norm: Vec<f32>,
+    pub in_norm_b: Option<Vec<f32>>,
     pub q_w: HostWeight,
     pub q_b: Option<Vec<f32>>,
     pub q_norm: Option<Vec<f32>>,
@@ -1082,15 +1442,29 @@ pub struct CpuLayer {
     pub v_w: HostWeight,
     pub v_b: Option<Vec<f32>>,
     pub o_w: HostWeight,
+    pub o_b: Option<Vec<f32>>,
     pub post_norm: Vec<f32>,
+    pub post_norm_b: Option<Vec<f32>>,
     pub pre_ffn_norm: Option<Vec<f32>>,
     pub post_ffn_norm: Option<Vec<f32>>,
     pub gate_w: HostWeight,
     pub up_w: HostWeight,
+    pub up_b: Option<Vec<f32>>,
     pub down_w: HostWeight,
+    pub down_b: Option<Vec<f32>>,
+    pub has_gate: bool,
     pub moe: Option<CpuMoeBlock>,
+    pub linear_attn: Option<CpuLinearAttn>,
     k_cache: Vec<u16>,
     v_cache: Vec<u16>,
+    turbo_seed: u64,
+    turbo_n_kv: usize,
+    turbo_padded_hd: usize,
+    zdr_strict: bool,
+    k_turbo: Vec<i8>,
+    k_turbo_scale: Vec<f32>,
+    v_turbo: Vec<i8>,
+    v_turbo_scale: Vec<f32>,
 }
 
 impl CpuLayer {
@@ -1148,11 +1522,7 @@ impl CpuLayer {
             oktin_loader::arch::ModelArch::from_model_type(&meta.model_type).descriptor();
         let unit_offset = arch_desc.rmsnorm_unit_offset;
         let entries = loader.tensor_entries();
-        let layer_prefix = if entries.iter().any(|e| e.name.starts_with("model.layers.")) {
-            "model.layers."
-        } else {
-            "layers."
-        };
+        let layer_prefix = CpuModelConfig::detect_layer_prefix(entries);
         let layer_base = format!("{layer_prefix}{l}.");
         let read = |name: &str| -> Result<&[u8], String> {
             loader
@@ -1183,7 +1553,7 @@ impl CpuLayer {
                 [o, i] => (*o, *i),
                 _ => (1, bf16.len() / 2),
             };
-            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier);
+            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
             if let (Some(writer), HostWeight::Q4(m)) = (cache_writer.as_deref_mut(), &w) {
                 let scales_bf16 = m.scales_to_bf16_bytes();
                 let _ = writer.write_entry(&oktin_loader::q4_cache::Q4CacheEntry {
@@ -1218,8 +1588,172 @@ impl CpuLayer {
             norm_opt(suffix)?.ok_or_else(|| format!("missing tensor: {layer_base}{suffix}"))
         };
 
-        // Load Q/K/V (supports both unfused q_proj/k_proj/v_proj and Phi-3/4 fused qkv_proj)
-        let (q_w, q_b, k_w, k_b, v_w, v_b) = if entries
+        // Post-LN encoder path (BERT / RoBERTa / XLM-RoBERTa / BGE-M3).
+        if entries
+            .iter()
+            .any(|e| e.name == format!("{layer_base}attention.self.query.weight"))
+        {
+            let dummy_gate = HostWeight::Bf16 {
+                data: Vec::new(),
+                out_dim: 0,
+                in_dim: 0,
+            };
+            return Ok(Self {
+                in_norm: norm_req("attention.output.LayerNorm.weight")?,
+                in_norm_b: vec_opt("attention.output.LayerNorm.bias")?,
+                q_w: weight("attention.self.query.weight")?,
+                q_b: vec_opt("attention.self.query.bias")?,
+                q_norm: None,
+                k_w: weight("attention.self.key.weight")?,
+                k_b: vec_opt("attention.self.key.bias")?,
+                k_norm: None,
+                v_w: weight("attention.self.value.weight")?,
+                v_b: vec_opt("attention.self.value.bias")?,
+                o_w: weight("attention.output.dense.weight")?,
+                o_b: vec_opt("attention.output.dense.bias")?,
+                post_norm: norm_req("output.LayerNorm.weight")?,
+                post_norm_b: vec_opt("output.LayerNorm.bias")?,
+                pre_ffn_norm: None,
+                post_ffn_norm: None,
+                gate_w: dummy_gate,
+                up_w: weight("intermediate.dense.weight")?,
+                up_b: vec_opt("intermediate.dense.bias")?,
+                down_w: weight("output.dense.weight")?,
+                down_b: vec_opt("output.dense.bias")?,
+                has_gate: false,
+                moe: None,
+                linear_attn: None,
+                k_cache: Vec::new(),
+                v_cache: Vec::new(),
+                turbo_seed: 0,
+                turbo_n_kv: 0,
+                turbo_padded_hd: 0,
+                zdr_strict: false,
+                k_turbo: Vec::new(),
+                k_turbo_scale: Vec::new(),
+                v_turbo: Vec::new(),
+                v_turbo_scale: Vec::new(),
+            });
+        }
+
+        let has_gdn = entries
+            .iter()
+            .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_qkv.weight"))
+            && entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.conv1d.weight"))
+            && entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.out_proj.weight"));
+        let linear_attn = if has_gdn {
+            let in_proj_qkv = weight("linear_attn.in_proj_qkv.weight")?;
+            let out_proj = weight("linear_attn.out_proj.weight")?;
+            let c_name = format!("{layer_base}linear_attn.conv1d.weight");
+            let c_entry = entries
+                .iter()
+                .find(|e| e.name == c_name)
+                .ok_or_else(|| format!("missing tensor: {c_name}"))?;
+            let conv1d_w = decode_tensor_to_f32(&c_name, c_entry.dtype, read(&c_name)?)?;
+            let conv1d_b = vec_opt("linear_attn.conv1d.bias")?;
+            let conv_dim = in_proj_qkv.out_dim();
+            let conv_kernel = c_entry.shape.last().copied().unwrap_or(0);
+            if conv_dim < 3 || !conv_dim.is_multiple_of(3) || conv_kernel == 0 {
+                return Err(format!(
+                    "invalid GDN conv1d dimensions in {c_name}: conv_dim={conv_dim}, kernel={conv_kernel}"
+                ));
+            }
+            let qkv_dim = conv_dim / 3;
+            let head_dim = if let Some(hd) = meta.head_dim
+                && hd > 0
+                && qkv_dim.is_multiple_of(hd)
+            {
+                hd
+            } else if meta.num_attention_heads > 0
+                && qkv_dim.is_multiple_of(meta.num_attention_heads as usize)
+            {
+                qkv_dim / (meta.num_attention_heads as usize)
+            } else {
+                out_proj.in_dim().min(qkv_dim)
+            };
+            if head_dim == 0 || !qkv_dim.is_multiple_of(head_dim) {
+                return Err(format!(
+                    "invalid GDN head dimensions: qkv_dim={qkv_dim}, head_dim={head_dim}"
+                ));
+            }
+            let num_heads = qkv_dim / head_dim;
+            let in_proj_a = if entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_a.weight"))
+            {
+                let w = weight("linear_attn.in_proj_a.weight")?;
+                if w.out_dim() != num_heads {
+                    return Err(format!(
+                        "GDN in_proj_a out_dim={} != num_heads={num_heads}",
+                        w.out_dim()
+                    ));
+                }
+                Some(w)
+            } else {
+                None
+            };
+            let in_proj_b = if entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}linear_attn.in_proj_b.weight"))
+            {
+                let w = weight("linear_attn.in_proj_b.weight")?;
+                if w.out_dim() != num_heads {
+                    return Err(format!(
+                        "GDN in_proj_b out_dim={} != num_heads={num_heads}",
+                        w.out_dim()
+                    ));
+                }
+                Some(w)
+            } else {
+                None
+            };
+            let conv_w_need = conv_dim
+                .checked_mul(conv_kernel)
+                .ok_or_else(|| format!("GDN conv1d weight overflow in {c_name}"))?;
+            if conv1d_w.len() < conv_w_need {
+                return Err(format!("GDN conv1d weight truncated in {c_name}"));
+            }
+            let a_log = vec_opt("linear_attn.A_log")?.unwrap_or_else(|| vec![0.0; num_heads]);
+            let dt_bias = vec_opt("linear_attn.dt_bias")?.unwrap_or_else(|| vec![0.0; num_heads]);
+            if a_log.len() < num_heads || dt_bias.len() < num_heads {
+                return Err(format!(
+                    "GDN A_log/dt_bias shorter than num_heads={num_heads}"
+                ));
+            }
+            Some(CpuLinearAttn {
+                in_proj_qkv,
+                in_proj_a,
+                in_proj_b,
+                conv1d_w,
+                conv1d_b,
+                out_proj,
+                a_log,
+                dt_bias,
+                state: crate::linear_attn::GatedDeltaNetState::new(
+                    crate::linear_attn::GatedDeltaNetConfig {
+                        num_heads,
+                        head_dim,
+                        conv_kernel,
+                        rms_eps: loader.metadata().rms_norm_eps.max(1e-12),
+                    },
+                ),
+                snapshot: None,
+            })
+        } else {
+            None
+        };
+        let empty_w = || HostWeight::Bf16 {
+            data: Vec::new(),
+            out_dim: 0,
+            in_dim: 0,
+        };
+        let (q_w, q_b, k_w, k_b, v_w, v_b) = if has_gdn {
+            (empty_w(), None, empty_w(), None, empty_w(), None)
+        } else if entries
             .iter()
             .any(|e| e.name == format!("{layer_base}self_attn.q_proj.weight"))
         {
@@ -1248,10 +1782,29 @@ impl CpuLayer {
             let hd = meta.head_dim.unwrap_or_else(|| (hidden / nh.max(1)).max(1));
             let qd = nh * hd;
             let kvd = nkv * hd;
-            let row_b = hidden * 2;
-            let q_slice = &bf16[0..qd * row_b];
-            let k_slice = &bf16[qd * row_b..(qd + kvd) * row_b];
-            let v_slice = &bf16[(qd + kvd) * row_b..(qd + 2 * kvd) * row_b];
+            let row_b = hidden
+                .checked_mul(2)
+                .ok_or_else(|| "hidden*2 overflow".to_string())?;
+            let q_end = qd
+                .checked_mul(row_b)
+                .ok_or_else(|| "qkv q_end overflow".to_string())?;
+            let k_end = qd
+                .checked_add(kvd)
+                .and_then(|s| s.checked_mul(row_b))
+                .ok_or_else(|| "qkv k_end overflow".to_string())?;
+            let v_end = qd
+                .checked_add(kvd.saturating_mul(2))
+                .and_then(|s| s.checked_mul(row_b))
+                .ok_or_else(|| "qkv v_end overflow".to_string())?;
+            if bf16.len() < v_end {
+                return Err(format!(
+                    "fused qkv_proj {name} too short: got {} bytes, need {v_end}",
+                    bf16.len()
+                ));
+            }
+            let q_slice = &bf16[0..q_end];
+            let k_slice = &bf16[q_end..k_end];
+            let v_slice = &bf16[k_end..v_end];
             let q_t = policy.resolve_tensor(
                 &format!("{layer_base}self_attn.q_proj.weight"),
                 total_layers,
@@ -1266,21 +1819,31 @@ impl CpuLayer {
             );
             let qkv_b = vec_opt("self_attn.qkv_proj.bias")?;
             let (qb, kb, vb) = if let Some(b) = qkv_b {
+                let total_b = kvd
+                    .checked_mul(2)
+                    .and_then(|v| qd.checked_add(v))
+                    .ok_or_else(|| "fused qkv_proj.bias size overflow".to_string())?;
+                if b.len() < total_b {
+                    return Err(format!(
+                        "fused qkv_proj.bias too short: got {}, need {total_b}",
+                        b.len()
+                    ));
+                }
                 (
                     Some(b[0..qd].to_vec()),
                     Some(b[qd..qd + kvd].to_vec()),
-                    Some(b[qd + kvd..qd + 2 * kvd].to_vec()),
+                    Some(b[qd + kvd..total_b].to_vec()),
                 )
             } else {
                 (None, None, None)
             };
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (
-                HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t),
+                HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t)?,
                 qb,
-                HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t),
+                HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t)?,
                 kb,
-                HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t),
+                HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t)?,
                 vb,
             )
         };
@@ -1313,15 +1876,27 @@ impl CpuLayer {
                 _ => return Err(format!("invalid gate_up_proj shape in {name}")),
             };
             let id = total_rows / 2;
-            let mid = id * in_dim * 2;
+            let mid = id
+                .checked_mul(in_dim)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| format!("gate_up_proj size overflow in {name}"))?;
+            let total_b = mid
+                .checked_mul(2)
+                .ok_or_else(|| format!("gate_up_proj total overflow in {name}"))?;
+            if bf16.len() < total_b {
+                return Err(format!(
+                    "fused gate_up_proj {name} too short: got {} bytes, need {total_b}",
+                    bf16.len()
+                ));
+            }
             let gt =
                 policy.resolve_tensor(&format!("{layer_base}mlp.gate_proj.weight"), total_layers);
             let ut =
                 policy.resolve_tensor(&format!("{layer_base}mlp.up_proj.weight"), total_layers);
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (
-                HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt),
-                HostWeight::from_bf16_with_tier(&bf16[mid..], id, in_dim, ut),
+                HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt)?,
+                HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut)?,
                 weight("mlp.down_proj.weight")?,
                 None,
             )
@@ -1401,6 +1976,7 @@ impl CpuLayer {
 
         Ok(Self {
             in_norm: norm_req("input_layernorm.weight")?,
+            in_norm_b: None,
             q_w,
             q_b,
             q_norm: norm_opt("self_attn.q_norm.weight")?,
@@ -1409,16 +1985,34 @@ impl CpuLayer {
             k_norm: norm_opt("self_attn.k_norm.weight")?,
             v_w,
             v_b,
-            o_w: weight("self_attn.o_proj.weight")?,
+            o_w: if has_gdn {
+                empty_w()
+            } else {
+                weight("self_attn.o_proj.weight")?
+            },
+            o_b: None,
             post_norm: norm_req("post_attention_layernorm.weight")?,
+            post_norm_b: None,
             pre_ffn_norm: norm_opt("pre_feedforward_layernorm.weight")?,
             post_ffn_norm: norm_opt("post_feedforward_layernorm.weight")?,
             gate_w,
             up_w,
+            up_b: None,
             down_w,
+            down_b: None,
+            has_gate: true,
             moe,
+            linear_attn,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
+            turbo_seed: 0,
+            turbo_n_kv: 0,
+            turbo_padded_hd: 0,
+            zdr_strict: false,
+            k_turbo: Vec::new(),
+            k_turbo_scale: Vec::new(),
+            v_turbo: Vec::new(),
+            v_turbo_scale: Vec::new(),
         })
     }
 
@@ -1436,10 +2030,49 @@ impl CpuLayer {
         .map(|w| w.memory_bytes())
         .sum::<usize>()
             + self.moe.as_ref().map_or(0, CpuMoeBlock::memory_bytes)
+            + self
+                .linear_attn
+                .as_ref()
+                .map_or(0, CpuLinearAttn::memory_bytes)
+    }
+
+    pub fn set_zdr_strict(&mut self, strict: bool) {
+        self.zdr_strict = strict;
+    }
+
+    /// Converts all dense projection matrices in this layer to native BitNet b1.58 ternary format.
+    pub fn convert_weights_to_ternary_158(&mut self) {
+        self.q_w = self.q_w.to_ternary_158();
+        self.k_w = self.k_w.to_ternary_158();
+        self.v_w = self.v_w.to_ternary_158();
+        self.o_w = self.o_w.to_ternary_158();
+        self.gate_w = self.gate_w.to_ternary_158();
+        self.up_w = self.up_w.to_ternary_158();
+        self.down_w = self.down_w.to_ternary_158();
+    }
+
+    pub fn set_turbo_kv(&mut self, enabled: bool, layer_idx: usize) {
+        let new_seed = if enabled {
+            0x517c_c1b7_2722_0a95u64 ^ (layer_idx as u64)
+        } else {
+            0
+        };
+        if self.turbo_seed != new_seed {
+            self.clear_and_shrink();
+            self.turbo_seed = new_seed;
+            self.turbo_n_kv = 0;
+            self.turbo_padded_hd = 0;
+        }
     }
 
     pub fn kv_cache_bytes(&self) -> usize {
-        (self.k_cache.capacity() + self.v_cache.capacity()) * 2
+        if self.turbo_seed != 0 {
+            self.k_turbo.capacity()
+                + self.v_turbo.capacity()
+                + (self.k_turbo_scale.capacity() + self.v_turbo_scale.capacity()) * 4
+        } else {
+            (self.k_cache.capacity() + self.v_cache.capacity()) * 2
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -1448,20 +2081,73 @@ impl CpuLayer {
 
     /// Drops cached positions `>= len` (longest-common-prefix KV reuse).
     pub fn truncate(&mut self, len: usize, kv_dim: usize) {
-        self.k_cache.truncate(len * kv_dim);
-        self.v_cache.truncate(len * kv_dim);
+        let new_len = len.saturating_mul(kv_dim);
+        if self.zdr_strict {
+            if new_len < self.k_cache.len() {
+                self.k_cache[new_len..].fill(0);
+            }
+            if new_len < self.v_cache.len() {
+                self.v_cache[new_len..].fill(0);
+            }
+        }
+        self.k_cache.truncate(new_len);
+        self.v_cache.truncate(new_len);
+        if self.turbo_seed != 0 && self.turbo_n_kv > 0 && self.turbo_padded_hd > 0 {
+            self.truncate_turbo(len, self.turbo_n_kv, self.turbo_padded_hd);
+        }
+    }
+
+    pub fn truncate_turbo(&mut self, len: usize, n_kv: usize, padded_hd: usize) {
+        let kv_len = len.saturating_mul(n_kv).saturating_mul(padded_hd);
+        let sc_len = len.saturating_mul(n_kv);
+        if self.zdr_strict {
+            if kv_len < self.k_turbo.len() {
+                self.k_turbo[kv_len..].fill(0);
+            }
+            if kv_len < self.v_turbo.len() {
+                self.v_turbo[kv_len..].fill(0);
+            }
+            if sc_len < self.k_turbo_scale.len() {
+                self.k_turbo_scale[sc_len..].fill(0.0);
+            }
+            if sc_len < self.v_turbo_scale.len() {
+                self.v_turbo_scale[sc_len..].fill(0.0);
+            }
+        }
+        self.k_turbo.truncate(kv_len);
+        self.v_turbo.truncate(kv_len);
+        self.k_turbo_scale.truncate(sc_len);
+        self.v_turbo_scale.truncate(sc_len);
     }
 
     pub fn clear(&mut self) {
+        if self.zdr_strict {
+            self.k_cache.fill(0);
+            self.v_cache.fill(0);
+            self.k_turbo.fill(0);
+            self.v_turbo.fill(0);
+            self.k_turbo_scale.fill(0.0);
+            self.v_turbo_scale.fill(0.0);
+        }
         self.k_cache.clear();
         self.v_cache.clear();
+        self.k_turbo.clear();
+        self.v_turbo.clear();
+        self.k_turbo_scale.clear();
+        self.v_turbo_scale.clear();
+        if let Some(ref mut gdn) = self.linear_attn {
+            gdn.clear();
+        }
     }
 
     pub fn clear_and_shrink(&mut self) {
-        self.k_cache.clear();
+        self.clear();
         self.k_cache.shrink_to_fit();
-        self.v_cache.clear();
         self.v_cache.shrink_to_fit();
+        self.k_turbo.shrink_to_fit();
+        self.v_turbo.shrink_to_fit();
+        self.k_turbo_scale.shrink_to_fit();
+        self.v_turbo_scale.shrink_to_fit();
     }
 
     /// Runs this layer over `hidden = [t, cfg.hidden]` for positions `start_pos..start_pos + t`.
@@ -1485,15 +2171,110 @@ impl CpuLayer {
         rope: &Rope,
         scratch: &mut CpuDecodeScratch,
     ) {
+        self.forward_with_scratch_moe(hidden, start_pos, cfg, rope, scratch, None);
+    }
+
+    /// Runs this layer with optional sparse-MoE activation tracking into [`crate::moe_cache::MoeExpertCache`].
+    pub fn forward_with_scratch_moe(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        scratch: &mut CpuDecodeScratch,
+        mut moe_ctx: Option<(
+            &mut crate::moe_cache::MoeExpertCache,
+            usize,
+            oktin_hw::governor::TrimLevel,
+        )>,
+    ) {
         let h = cfg.hidden;
         let t = hidden.len() / h;
+        if let Some(ref mut gdn) = self.linear_attn {
+            let mut normed = hidden.to_vec();
+            for row in normed.chunks_exact_mut(h) {
+                rmsnorm_inplace(row, &self.in_norm, cfg.rms_eps);
+            }
+            gdn.forward_tokens_residual(&normed, hidden, t, h, self.zdr_strict);
+            if self.zdr_strict {
+                oktin_protocol::zeroize_f32(&mut normed);
+            }
+            let mlp_norm = self.pre_ffn_norm.as_deref().unwrap_or(&self.post_norm);
+            if let Some(ref moe_block) = self.moe {
+                for row in hidden.chunks_exact_mut(h) {
+                    let normed_row = rmsnorm(row, mlp_norm, cfg.rms_eps);
+                    let (mut e_out, active) =
+                        moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                    if let Some((ref mut cache, layer_idx, trim_level)) = moe_ctx {
+                        for (expert_id, gate_weight) in active {
+                            cache.record_activation(layer_idx, expert_id, gate_weight, trim_level);
+                        }
+                    }
+                    if let Some(ref pfn) = self.post_ffn_norm {
+                        rmsnorm_inplace(&mut e_out, pfn, cfg.rms_eps);
+                    }
+                    for (x, p) in row.iter_mut().zip(&e_out) {
+                        *x += p;
+                    }
+                }
+                return;
+            }
+            let need_ffn_prep = self.gate_w.needs_q4_prep() || self.up_w.needs_q4_prep();
+            let need_down_prep = self.down_w.needs_q4_prep();
+            let id = cfg.inter_dim;
+            let post: Vec<PreparedInput> = hidden
+                .chunks_exact(h)
+                .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
+                .collect();
+            let mut gate = vec![0.0f32; t * id];
+            let mut up = vec![0.0f32; t * id];
+            self.gate_w.matmul(&post, &mut gate);
+            self.up_w.matmul(&post, &mut up);
+            let act: Vec<PreparedInput> = gate
+                .chunks_exact(id)
+                .zip(up.chunks_exact(id))
+                .map(|(g, u)| {
+                    let v: Vec<f32> = g
+                        .iter()
+                        .zip(u)
+                        .map(|(&gv, &uv)| {
+                            let a = if cfg.use_gelu_tanh {
+                                gelu_tanh(gv)
+                            } else {
+                                gv / (1.0 + (-gv).exp())
+                            };
+                            a * uv
+                        })
+                        .collect();
+                    PreparedInput::new_for(v, need_down_prep)
+                })
+                .collect();
+            let mut out = vec![0.0f32; t * h];
+            self.down_w.matmul(&act, &mut out);
+            if let Some(ref pfn) = self.post_ffn_norm {
+                for row in out.chunks_exact_mut(h) {
+                    rmsnorm_inplace(row, pfn, cfg.rms_eps);
+                }
+            }
+            for (x, p) in hidden.iter_mut().zip(&out) {
+                *x += p;
+            }
+            return;
+        }
         let (qd, kvd, hd) = (cfg.q_dim, cfg.kv_dim, cfg.head_dim);
 
         let need_qkv_prep =
             self.q_w.needs_q4_prep() || self.k_w.needs_q4_prep() || self.v_w.needs_q4_prep();
         let normed: Vec<PreparedInput> = hidden
             .chunks_exact(h)
-            .map(|x| PreparedInput::new_for(rmsnorm(x, &self.in_norm, cfg.rms_eps), need_qkv_prep))
+            .map(|x| {
+                let v = if cfg.is_encoder_post_ln {
+                    x.to_vec()
+                } else {
+                    rmsnorm(x, &self.in_norm, cfg.rms_eps)
+                };
+                PreparedInput::new_for(v, need_qkv_prep)
+            })
             .collect();
         let mut q = std::mem::take(&mut scratch.q);
         q.resize(t * qd, 0.0);
@@ -1567,84 +2348,98 @@ impl CpuLayer {
                 rmsnorm_inplace(head_slice, kn, cfg.rms_eps);
             }
         }
-        for j in 0..t {
-            rope.apply(&mut q[j * qd..(j + 1) * qd], start_pos + j);
-            rope.apply(&mut k[j * kvd..(j + 1) * kvd], start_pos + j);
+        if !cfg.is_encoder_post_ln {
+            for j in 0..t {
+                rope.apply(&mut q[j * qd..(j + 1) * qd], start_pos + j);
+                rope.apply(&mut k[j * kvd..(j + 1) * kvd], start_pos + j);
+            }
         }
 
-        self.truncate(start_pos, kvd);
-        if self.k_cache.capacity() == 0 {
-            let init_seq = cfg.max_seq.min(256);
-            self.k_cache.reserve(init_seq * kvd);
-            self.v_cache.reserve(init_seq * kvd);
-        }
-        self.k_cache
-            .extend(k.iter().map(|&val| f32_to_bf16_bits(val)));
-        self.v_cache
-            .extend(v.iter().map(|&val| f32_to_bf16_bits(val)));
-
-        // Causal GQA attention, parallel over (token, head).
         let n_kv = cfg.num_kv_heads.max(1);
         let n_h = cfg.num_heads.max(1);
+        let padded_hd = hd.next_power_of_two();
+        let turbo_seed = self.turbo_seed;
         let scale = 1.0 / cfg.query_pre_attn_scalar.unwrap_or(hd as f32).sqrt();
         let attn_softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
         let mut attn = std::mem::take(&mut scratch.attn);
         attn.resize(t * qd, 0.0);
         attn.fill(0.0);
-        let (kc, vc) = (&self.k_cache, &self.v_cache);
         let q_ref = &q;
-        run_in_cpu_pool(|| {
-            attn.par_chunks_mut(hd)
-                .enumerate()
-                .for_each(|(idx, out_h)| {
-                    let j = idx / n_h;
-                    let head = idx % n_h;
-                    let kv_h = (head * n_kv) / n_h;
-                    let seq = start_pos + j + 1;
-                    let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
-                    // Single-pass online softmax (FlashAttention-style): zero `scores` Vec alloc.
-                    let mut max_s = f32::NEG_INFINITY;
-                    let mut sum_exp = 0.0f32;
-                    for p in 0..seq {
-                        let kh = &kc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let vh = &vc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
-                        let mut s = qh
-                            .iter()
-                            .zip(kh)
-                            .map(|(&a, &b)| a * f32::from_bits((b as u32) << 16))
-                            .sum::<f32>()
-                            * scale;
-                        if attn_softcap > 0.0 {
-                            s = softcap(s, attn_softcap);
-                        }
-                        if !s.is_finite() {
-                            continue;
-                        }
-                        if s > max_s {
-                            let corr = if max_s.is_finite() {
-                                (max_s - s).exp()
-                            } else {
-                                0.0
-                            };
-                            sum_exp = sum_exp * corr + 1.0;
-                            for (o, &vb) in out_h.iter_mut().zip(vh) {
-                                *o = *o * corr + f32::from_bits((vb as u32) << 16);
-                            }
-                            max_s = s;
+        if turbo_seed != 0 {
+            self.turbo_n_kv = n_kv;
+            self.turbo_padded_hd = padded_hd;
+            self.append_and_attend_turbo(
+                &k,
+                &v,
+                q_ref,
+                &mut attn,
+                start_pos,
+                t,
+                cfg,
+                n_h,
+                n_kv,
+                hd,
+                padded_hd,
+                scale,
+                attn_softcap,
+            );
+        } else {
+            self.truncate(start_pos, kvd);
+            if self.k_cache.capacity() == 0 {
+                let init_seq = cfg.max_seq.min(256);
+                self.k_cache.reserve(init_seq * kvd);
+                self.v_cache.reserve(init_seq * kvd);
+            }
+            self.k_cache
+                .extend(k.iter().map(|&val| f32_to_bf16_bits(val)));
+            self.v_cache
+                .extend(v.iter().map(|&val| f32_to_bf16_bits(val)));
+
+            let (kc, vc) = (&self.k_cache, &self.v_cache);
+            run_in_cpu_pool(|| {
+                attn.par_chunks_mut(hd)
+                    .enumerate()
+                    .for_each(|(idx, out_h)| {
+                        let j = idx / n_h;
+                        let head = idx % n_h;
+                        let kv_h = (head * n_kv) / n_h;
+                        let seq = if cfg.is_causal {
+                            start_pos + j + 1
                         } else {
-                            let w = (s - max_s).exp();
-                            sum_exp += w;
-                            for (o, &vb) in out_h.iter_mut().zip(vh) {
-                                *o += w * f32::from_bits((vb as u32) << 16);
+                            start_pos + t
+                        };
+                        let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
+                        let mut max_s = f32::NEG_INFINITY;
+                        let mut sum_exp = 0.0f32;
+                        for p in 0..seq {
+                            let kh = &kc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
+                            let vh = &vc[p * kvd + kv_h * hd..p * kvd + (kv_h + 1) * hd];
+                            let s = qh
+                                .iter()
+                                .zip(kh)
+                                .map(|(&a, &b)| a * f32::from_bits((b as u32) << 16))
+                                .sum::<f32>()
+                                * scale;
+                            let s = if attn_softcap > 0.0 {
+                                softcap(s, attn_softcap)
+                            } else {
+                                s
+                            };
+                            if let Some((corr, w)) =
+                                online_softmax_step(s, &mut max_s, &mut sum_exp)
+                            {
+                                for (o, &vb) in out_h.iter_mut().zip(vh) {
+                                    *o = *o * corr + w * f32::from_bits((vb as u32) << 16);
+                                }
                             }
                         }
-                    }
-                    let inv = 1.0 / sum_exp.max(1e-12);
-                    for o in out_h.iter_mut() {
-                        *o *= inv;
-                    }
-                });
-        });
+                        let inv = 1.0 / sum_exp.max(1e-12);
+                        for o in out_h.iter_mut() {
+                            *o *= inv;
+                        }
+                    });
+            });
+        }
 
         let need_o_prep = self.o_w.needs_q4_prep();
         let attn_in: Vec<PreparedInput> = attn
@@ -1654,6 +2449,13 @@ impl CpuLayer {
         let mut proj = std::mem::take(&mut scratch.proj);
         proj.resize(t * h, 0.0);
         self.o_w.matmul(&attn_in, &mut proj);
+        if let Some(ref b) = self.o_b {
+            for row in proj.chunks_exact_mut(h) {
+                for (x, &bi) in row.iter_mut().zip(b) {
+                    *x += bi;
+                }
+            }
+        }
         // Gemma 2/3 sandwich norm: normalize attention output with post_attention_layernorm
         // before adding to residual, then use pre_feedforward_layernorm before MLP.
         if self.pre_ffn_norm.is_some() {
@@ -1664,12 +2466,73 @@ impl CpuLayer {
         for (x, p) in hidden.iter_mut().zip(&proj) {
             *x += p;
         }
+        if cfg.is_encoder_post_ln {
+            for row in hidden.chunks_exact_mut(h) {
+                layernorm_inplace(row, &self.in_norm, self.in_norm_b.as_deref(), cfg.rms_eps);
+            }
+            let id = cfg.inter_dim;
+            let need_up_prep = self.up_w.needs_q4_prep();
+            let need_down_prep = self.down_w.needs_q4_prep();
+            let ffn_in: Vec<PreparedInput> = hidden
+                .chunks_exact(h)
+                .map(|x| PreparedInput::new_for(x.to_vec(), need_up_prep))
+                .collect();
+            let mut inter = vec![0.0f32; t * id];
+            self.up_w.matmul(&ffn_in, &mut inter);
+            for row in inter.chunks_exact_mut(id) {
+                if let Some(ref b) = self.up_b {
+                    for (x, &bi) in row.iter_mut().zip(b) {
+                        *x += bi;
+                    }
+                }
+                for x in row.iter_mut() {
+                    *x = gelu_tanh(*x);
+                }
+            }
+            let down_in: Vec<PreparedInput> = inter
+                .chunks_exact(id)
+                .map(|x| PreparedInput::new_for(x.to_vec(), need_down_prep))
+                .collect();
+            self.down_w.matmul(&down_in, &mut proj);
+            if let Some(ref b) = self.down_b {
+                for row in proj.chunks_exact_mut(h) {
+                    for (x, &bi) in row.iter_mut().zip(b) {
+                        *x += bi;
+                    }
+                }
+            }
+            for (x, p) in hidden.iter_mut().zip(&proj) {
+                *x += p;
+            }
+            for row in hidden.chunks_exact_mut(h) {
+                layernorm_inplace(
+                    row,
+                    &self.post_norm,
+                    self.post_norm_b.as_deref(),
+                    cfg.rms_eps,
+                );
+            }
+            scratch.q = q;
+            scratch.k = k;
+            scratch.v = v;
+            scratch.attn = attn;
+            scratch.proj = proj;
+            return;
+        }
 
         let mlp_norm = self.pre_ffn_norm.as_deref().unwrap_or(&self.post_norm);
         if let Some(ref moe_block) = self.moe {
             for row in hidden.chunks_exact_mut(h) {
                 let normed_row = rmsnorm(row, mlp_norm, cfg.rms_eps);
-                let (e_out, _active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                let (mut e_out, active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
+                if let Some((ref mut cache, layer_idx, trim_level)) = moe_ctx {
+                    for (expert_id, gate_weight) in active {
+                        cache.record_activation(layer_idx, expert_id, gate_weight, trim_level);
+                    }
+                }
+                if let Some(ref pfn) = self.post_ffn_norm {
+                    rmsnorm_inplace(&mut e_out, pfn, cfg.rms_eps);
+                }
                 for (x, p) in row.iter_mut().zip(&e_out) {
                     *x += p;
                 }
@@ -1882,9 +2745,9 @@ mod v014_arch_tests {
             .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
             .collect();
         let make_ex = |w: &[u8], d: &[u8]| CpuMoeExpert {
-            gate_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None),
-            up_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None),
-            down_w: HostWeight::from_bf16_with_tier(d, hidden, inter, None),
+            gate_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None).expect("gate_w"),
+            up_w: HostWeight::from_bf16_with_tier(w, inter, hidden, None).expect("up_w"),
+            down_w: HostWeight::from_bf16_with_tier(d, hidden, inter, None).expect("down_w"),
         };
         // Router strongly selects experts 1 and 2 over expert 0
         let router = vec![
@@ -2001,6 +2864,405 @@ mod v014_arch_tests {
         assert_eq!(cfg.inter_dim, inter);
         let layer = CpuLayer::load(&loader, 0, false).expect("unprefixed layer 0 must load");
         assert_eq!(layer.in_norm.len(), hidden);
+    }
+
+    #[test]
+    fn bidirectional_attention_differs_from_causal() {
+        let h = 4usize;
+        let id = 4usize;
+        let make_eye = |dim: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(dim * dim * 2);
+            for r in 0..dim {
+                for c in 0..dim {
+                    let v = if r == c { 1.0f32 } else { 0.0f32 };
+                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            out
+        };
+        let eye = make_eye(h);
+        let mk_w = || HostWeight::from_bf16_with_tier(&eye, h, h, None).expect("eye");
+        let mut layer = CpuLayer {
+            in_norm: vec![1.0; h],
+            in_norm_b: None,
+            q_w: mk_w(),
+            q_b: None,
+            q_norm: None,
+            k_w: mk_w(),
+            k_b: None,
+            k_norm: None,
+            v_w: mk_w(),
+            v_b: None,
+            o_w: mk_w(),
+            o_b: None,
+            post_norm: vec![1.0; h],
+            post_norm_b: None,
+            pre_ffn_norm: None,
+            post_ffn_norm: None,
+            gate_w: mk_w(),
+            up_w: mk_w(),
+            up_b: None,
+            down_w: mk_w(),
+            down_b: None,
+            has_gate: true,
+            moe: None,
+            linear_attn: None,
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            turbo_seed: 0,
+            turbo_n_kv: 0,
+            turbo_padded_hd: 0,
+            zdr_strict: false,
+            k_turbo: Vec::new(),
+            k_turbo_scale: Vec::new(),
+            v_turbo: Vec::new(),
+            v_turbo_scale: Vec::new(),
+        };
+        let rope = Rope::new_partial(h, h, 10000.0);
+        let base_cfg = CpuModelConfig {
+            hidden: h,
+            q_dim: h,
+            kv_dim: h,
+            inter_dim: id,
+            vocab: 8,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: h,
+            rotary_dim: h,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_seq: 16,
+            rmsnorm_unit_offset: false,
+            scale_embeddings: false,
+            use_gelu_tanh: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            is_moe: false,
+            is_causal: true,
+            is_encoder_post_ln: false,
+        };
+        let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let b = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0];
+        let (mut ca, mut cb) = (a.clone(), b.clone());
+        layer.forward(&mut ca, 0, &base_cfg, &rope);
+        layer.clear();
+        layer.forward(&mut cb, 0, &base_cfg, &rope);
+        // Causal: token 0 must be invariant to token 1 changes.
+        for i in 0..h {
+            assert!((ca[i] - cb[i]).abs() < 1e-5);
+        }
+        let mut bi_cfg = base_cfg;
+        bi_cfg.is_causal = false;
+        let (mut ba, mut bb) = (a, b);
+        layer.clear();
+        layer.forward(&mut ba, 0, &bi_cfg, &rope);
+        layer.clear();
+        layer.forward(&mut bb, 0, &bi_cfg, &rope);
+        // Bidirectional: token 0 must depend on token 1.
+        let diff: f32 = (0..h).map(|i| (ba[i] - bb[i]).abs()).sum();
+        assert!(
+            diff > 1e-3,
+            "expected bidirectional diff > 1e-3, got {diff}"
+        );
+    }
+
+    #[test]
+    fn test_gdn_constant_state_and_zeroize_clear() {
+        let gdn_cfg = crate::linear_attn::GatedDeltaNetConfig {
+            num_heads: 1,
+            head_dim: 4,
+            conv_kernel: 2,
+            rms_eps: 1e-5,
+        };
+        let qkv_w = HostWeight::Bf16 {
+            data: vec![0u8; 12 * 4 * 2],
+            out_dim: 12,
+            in_dim: 4,
+        };
+        let out_w = HostWeight::Bf16 {
+            data: vec![0u8; 4 * 4 * 2],
+            out_dim: 4,
+            in_dim: 4,
+        };
+        let mut gdn = CpuLinearAttn {
+            in_proj_qkv: qkv_w,
+            in_proj_a: None,
+            in_proj_b: None,
+            conv1d_w: vec![0.1; 12 * 2],
+            conv1d_b: None,
+            out_proj: out_w,
+            a_log: vec![0.0; 1],
+            dt_bias: vec![0.0; 1],
+            state: crate::linear_attn::GatedDeltaNetState::new(gdn_cfg),
+            snapshot: None,
+        };
+        let b0 = gdn.memory_bytes();
+        let normed = vec![1.0, 2.0, 3.0, 4.0, 0.5, -0.5, 1.5, -1.5];
+        let mut hidden = normed.clone();
+        gdn.forward_tokens_residual(&normed, &mut hidden, 2, 4, true);
+        assert_eq!(gdn.memory_bytes(), b0);
+        gdn.save_snapshot();
+        assert!(gdn.restore_snapshot());
+        gdn.clear();
+        assert!(gdn.state.state.iter().all(|&v| v == 0.0));
+        assert!(gdn.state.conv_state.iter().all(|&v| v == 0.0));
+        assert!(gdn.snapshot.is_none());
+    }
+
+    #[test]
+    fn test_gdn_layer_loads_without_self_attn_and_runs_mlp() {
+        use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};
+        struct MockGdn {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MockGdn {
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                let s = e.data_offset as usize;
+                Ok(&self.data[s..s + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
+        }
+        let (h, id) = (4usize, 4usize);
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>, val: f32| {
+            let n: usize = shape.iter().product();
+            let offset = data.len() as u64;
+            for _ in 0..n {
+                data.extend_from_slice(&val.to_le_bytes());
+            }
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::F32,
+                shape,
+                data_offset: offset,
+                byte_len: n * 4,
+                quant_meta: None,
+            });
+        };
+        push("model.layers.0.input_layernorm.weight", vec![h], 1.0);
+        push(
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![h],
+            1.0,
+        );
+        push(
+            "model.layers.0.linear_attn.in_proj_qkv.weight",
+            vec![12, h],
+            0.1,
+        );
+        push("model.layers.0.linear_attn.conv1d.weight", vec![12, 2], 0.2);
+        push(
+            "model.layers.0.linear_attn.out_proj.weight",
+            vec![h, 4],
+            0.1,
+        );
+        push("model.layers.0.mlp.gate_proj.weight", vec![id, h], 0.2);
+        push("model.layers.0.mlp.up_proj.weight", vec![id, h], 0.2);
+        push("model.layers.0.mlp.down_proj.weight", vec![h, id], 0.2);
+        let loader = MockGdn {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "qwen3_5".to_string(),
+                hidden_size: h as u32,
+                layer_count: 1,
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
+                intermediate_size: id as u32,
+                rms_norm_eps: 1e-5,
+                ..ModelMetadata::default()
+            },
+            entries,
+            data,
+        };
+        let mut layer = CpuLayer::load(&loader, 0, false).expect("GDN layer without self_attn");
+        assert!(layer.linear_attn.is_some());
+        let b0 = layer.memory_bytes();
+        let cfg = CpuModelConfig::from_loader(&loader, 16).expect("cfg");
+        let rope = Rope::new_partial(h, h, 10000.0);
+        let orig = vec![1.0, -0.5, 0.25, 0.75, -1.0, 0.5, 0.0, 1.0];
+        let mut hidden = orig.clone();
+        layer.forward(&mut hidden, 0, &cfg, &rope);
+        assert_eq!(layer.memory_bytes(), b0);
+        assert!(hidden.iter().all(|v| v.is_finite()));
+        assert!(hidden.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-4));
+    }
+}
+
+/// Applies one online-softmax step; returns `(old_scale, new_weight)` when `s` is finite.
+#[inline(always)]
+fn online_softmax_step(s: f32, max_s: &mut f32, sum_exp: &mut f32) -> Option<(f32, f32)> {
+    if !s.is_finite() {
+        return None;
+    }
+    if s > *max_s {
+        let corr = if max_s.is_finite() {
+            (*max_s - s).exp()
+        } else {
+            0.0
+        };
+        *sum_exp = *sum_exp * corr + 1.0;
+        *max_s = s;
+        Some((corr, 1.0))
+    } else {
+        let w = (s - *max_s).exp();
+        *sum_exp += w;
+        Some((1.0, w))
+    }
+}
+
+impl CpuLayer {
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn append_and_attend_turbo(
+        &mut self,
+        k: &[f32],
+        v: &[f32],
+        q_ref: &[f32],
+        attn: &mut [f32],
+        start_pos: usize,
+        t: usize,
+        cfg: &CpuModelConfig,
+        n_h: usize,
+        n_kv: usize,
+        hd: usize,
+        padded_hd: usize,
+        scale: f32,
+        attn_softcap: f32,
+    ) {
+        let kvd = cfg.kv_dim;
+        let qd = cfg.q_dim;
+        let turbo_seed = self.turbo_seed;
+        self.truncate_turbo(start_pos, n_kv, padded_hd);
+        if self.k_turbo.capacity() == 0 {
+            let init_seq = cfg.max_seq.min(256);
+            self.k_turbo.reserve(init_seq * n_kv * padded_hd);
+            self.v_turbo.reserve(init_seq * n_kv * padded_hd);
+            self.k_turbo_scale.reserve(init_seq * n_kv);
+            self.v_turbo_scale.reserve(init_seq * n_kv);
+        }
+        let mut stack_rot = [0.0f32; 256];
+        let mut heap_rot = if padded_hd > 256 {
+            vec![0.0f32; padded_hd]
+        } else {
+            Vec::new()
+        };
+        let rot_buf: &mut [f32] = if padded_hd <= 256 {
+            &mut stack_rot[..padded_hd]
+        } else {
+            &mut heap_rot
+        };
+        for j in 0..t {
+            for kv_h in 0..n_kv {
+                let k_head = &k[j * kvd + kv_h * hd..j * kvd + (kv_h + 1) * hd];
+                crate::kv_turbo::turbo_rotate_into(k_head, turbo_seed, rot_buf);
+                let sk = crate::kv_turbo::quantize_rotated_i8_into(rot_buf, &mut self.k_turbo);
+                self.k_turbo_scale.push(sk);
+
+                let v_head = &v[j * kvd + kv_h * hd..j * kvd + (kv_h + 1) * hd];
+                crate::kv_turbo::turbo_rotate_into(v_head, turbo_seed, rot_buf);
+                let sv = crate::kv_turbo::quantize_rotated_i8_into(rot_buf, &mut self.v_turbo);
+                self.v_turbo_scale.push(sv);
+            }
+        }
+        if self.zdr_strict {
+            oktin_protocol::zeroize_f32(rot_buf);
+        }
+
+        let (kt, ks, vt, vs) = (
+            &self.k_turbo,
+            &self.k_turbo_scale,
+            &self.v_turbo,
+            &self.v_turbo_scale,
+        );
+        run_in_cpu_pool(|| {
+            attn.par_chunks_mut(hd)
+                .enumerate()
+                .for_each(|(idx, out_h)| {
+                    let j = idx / n_h;
+                    let head = idx % n_h;
+                    let kv_h = (head * n_kv) / n_h;
+                    let seq = if cfg.is_causal {
+                        start_pos + j + 1
+                    } else {
+                        start_pos + t
+                    };
+                    let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
+                    let mut rq_stack = [0.0f32; 256];
+                    let mut acc_stack = [0.0f32; 256];
+                    let mut scr_stack = [0.0f32; 256];
+                    let mut rq_heap;
+                    let mut acc_heap;
+                    let mut scr_heap;
+                    let (rq, acc, scr): (&mut [f32], &mut [f32], &mut [f32]) = if padded_hd <= 256 {
+                        (
+                            &mut rq_stack[..padded_hd],
+                            &mut acc_stack[..padded_hd],
+                            &mut scr_stack[..padded_hd],
+                        )
+                    } else {
+                        rq_heap = vec![0.0f32; padded_hd];
+                        acc_heap = vec![0.0f32; padded_hd];
+                        scr_heap = vec![0.0f32; padded_hd];
+                        (&mut rq_heap, &mut acc_heap, &mut scr_heap)
+                    };
+                    crate::kv_turbo::turbo_rotate_into(qh, turbo_seed, rq);
+                    let mut max_s = f32::NEG_INFINITY;
+                    let mut sum_exp = 0.0f32;
+                    for p in 0..seq {
+                        let h_idx = p * n_kv + kv_h;
+                        let kh = &kt[h_idx * padded_hd..(h_idx + 1) * padded_hd];
+                        let vh = &vt[h_idx * padded_hd..(h_idx + 1) * padded_hd];
+                        let s = rq
+                            .iter()
+                            .zip(kh)
+                            .map(|(&a, &b)| a * (b as f32))
+                            .sum::<f32>()
+                            * ks[h_idx]
+                            * scale;
+                        let s = if attn_softcap > 0.0 {
+                            softcap(s, attn_softcap)
+                        } else {
+                            s
+                        };
+                        if let Some((corr, w)) = online_softmax_step(s, &mut max_s, &mut sum_exp) {
+                            let ws = w * vs[h_idx];
+                            for (o, &vb) in acc.iter_mut().zip(vh) {
+                                *o = *o * corr + ws * (vb as f32);
+                            }
+                        }
+                    }
+                    let inv = 1.0 / sum_exp.max(1e-12);
+                    for o in acc.iter_mut() {
+                        *o *= inv;
+                    }
+                    crate::kv_turbo::turbo_unrotate_into(acc, hd, turbo_seed, scr, out_h);
+                    if self.zdr_strict {
+                        oktin_protocol::zeroize_f32(rq);
+                        oktin_protocol::zeroize_f32(acc);
+                        oktin_protocol::zeroize_f32(scr);
+                    }
+                });
+        });
     }
 }
 

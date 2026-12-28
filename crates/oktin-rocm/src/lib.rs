@@ -414,13 +414,22 @@ impl RocmTransformerModel {
             let mut q = layer.q_w.gemv(&normed)?;
             let mut k = layer.k_w.gemv(&normed)?;
             let v = layer.v_w.gemv(&normed)?;
+            if k.len() != kv_dim || v.len() != kv_dim {
+                return Err(RocmError::LoadError("KV projection dim mismatch".into()));
+            }
             if let Some(qn) = &layer.q_norm {
+                if qn.len() != self.head_dim {
+                    return Err(RocmError::LoadError("q_norm dim mismatch".into()));
+                }
                 for head in q.chunks_exact_mut(self.head_dim) {
                     let normed_h = rmsnorm_f32(head, qn, self.rms_eps)?;
                     head.copy_from_slice(&normed_h);
                 }
             }
             if let Some(kn) = &layer.k_norm {
+                if kn.len() != self.head_dim {
+                    return Err(RocmError::LoadError("k_norm dim mismatch".into()));
+                }
                 for head in k.chunks_exact_mut(self.head_dim) {
                     let normed_h = rmsnorm_f32(head, kn, self.rms_eps)?;
                     head.copy_from_slice(&normed_h);
@@ -552,14 +561,16 @@ impl oktin_backend::ComputeBackend for RocmTransformerModel {
     }
 }
 
-/// Returns honest compile/runtime status for `--device rocm` diagnostics.
+/// Returns honest compile/runtime status for `--device rocm` diagnostics,
+/// including Windows Vulkan fallback guidance when ROCm/HIP is unavailable.
 pub fn backend_status_report() -> String {
     if !is_compiled() {
-        return "ROCm/HIP: not compiled (rebuild with --features rocm on an AMD host)".to_string();
+        return "ROCm/HIP: not compiled (rebuild with --features rocm and HIP_PATH/ROCM_PATH; on Windows without HIP SDK use --device vulkan or --device cpu fallback)".to_string();
     }
     let count = device_count();
     if count == 0 {
-        "ROCm/HIP: compiled, no AMD GPU detected".to_string()
+        "ROCm/HIP: compiled, no AMD GPU detected (fallback: --device vulkan or --device cpu)"
+            .to_string()
     } else {
         format!("ROCm/HIP: compiled, {count} AMD GPU device(s) detected")
     }

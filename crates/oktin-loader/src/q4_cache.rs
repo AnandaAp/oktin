@@ -292,11 +292,38 @@ pub struct Q4CacheWriter {
 
 impl Q4CacheWriter {
     pub fn create(path: &Path, fingerprint: u64, metadata: Q4CacheMetadata) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("oktin-q4-cache-"))
+                {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
+            }
+            #[cfg(not(unix))]
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = path.with_extension(format!("oktin.{}.tmp", std::process::id()));
-        let file = File::create(&tmp_path)?;
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("oktin.{}.{nonce}.tmp", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
         writer.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
         Ok(Self {
@@ -408,6 +435,16 @@ pub fn default_q4_cache_dir() -> PathBuf {
             .join("oktin")
             .join("q4_cache");
     }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: POSIX `geteuid()` takes no arguments, has no side effects, and cannot fail.
+        let uid = unsafe { geteuid() };
+        std::env::temp_dir().join(format!("oktin-q4-cache-{uid}"))
+    }
+    #[cfg(not(unix))]
     std::env::temp_dir().join("oktin-q4-cache")
 }
 
@@ -584,10 +621,11 @@ mod tests {
 
         // Unfinished streaming writer removes its temp file on drop
         let aborted_path = dir.join("aborted.oktin");
-        let tmp_path = aborted_path.with_extension(format!("oktin.{}.tmp", std::process::id()));
+        let tmp_path;
         {
             let mut w = Q4CacheWriter::create(&aborted_path, fp, Q4CacheMetadata::default())
                 .expect("create streaming writer");
+            tmp_path = w.tmp_path.clone();
             w.write_entry(&entries[0]).expect("write streaming entry");
             assert!(tmp_path.exists());
         }

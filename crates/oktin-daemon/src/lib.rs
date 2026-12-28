@@ -1,5 +1,6 @@
 pub mod calibrate;
 pub mod cuda_loader;
+pub mod profiles;
 
 use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
@@ -13,7 +14,7 @@ use oktin_protocol::{LogLevel, RunReceipt, ZdrMode, ZdrPolicy, oktin_log};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,12 +57,14 @@ pub struct DaemonState {
     #[cfg(feature = "cuda")]
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
+    pub pending_session_configs: Mutex<HashMap<String, String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
     pub live_prefill_chunk: AtomicUsize,
     pub live_yield_ms: AtomicU64,
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub batch_scheduler: BatchScheduler,
+    pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
     pub load_ms: AtomicU64,
@@ -93,6 +96,25 @@ impl DaemonState {
             .filter(|a| *a != oktin_loader::arch::ModelArch::Unknown)
             .map(|a| a.descriptor())
             .unwrap_or_else(|| Self::detect_arch(&model_name));
+        // Default to 1 because resident engines share a single mutable KV cache and
+        // sampling config per daemon instance; callers may opt into 2..=16 explicitly.
+        let max_concurrent = std::env::var("OKTIN_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(1);
+        let mut profile_registry = profiles::ModelProfileRegistry::default();
+        if let Some(cfg_path) = std::env::var_os("OKTIN_PROFILES_FILE")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|home| Path::new(&home).join(".oktin").join("profiles.conf"))
+            })
+        {
+            let _ = profile_registry.load_from_file(&cfg_path);
+        }
         Self {
             profile,
             model,
@@ -104,12 +126,14 @@ impl DaemonState {
             #[cfg(feature = "cuda")]
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
+            pending_session_configs: Mutex::new(HashMap::new()),
             governor_mode: Mutex::new(oktin_hw::governor::GovernorMode::Auto),
             live_prefill_chunk: AtomicUsize::new(32),
             live_yield_ms: AtomicU64::new(0),
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
-            batch_scheduler: BatchScheduler::new(1, 32),
+            batch_scheduler: BatchScheduler::new(max_concurrent, 32),
+            profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
             load_ms: AtomicU64::new(0),
@@ -173,6 +197,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         thread::spawn(move || {
             let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
+            let mut last_trim_level = oktin_hw::governor::TrimLevel::L0Normal;
             loop {
                 thread::sleep(Duration::from_millis(500));
                 let mode = state
@@ -189,6 +214,14 @@ impl DaemonState {
                 state
                     .live_trim_level
                     .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+
+                if plan.trim_level != last_trim_level
+                    && let Ok(mut cq) = state.cpu_q4_engine.try_lock()
+                    && let Some(ref mut ce) = *cq
+                {
+                    ce.set_trim_level(plan.trim_level);
+                    last_trim_level = plan.trim_level;
+                }
 
                 if plan.trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
@@ -359,8 +392,10 @@ pub fn read_sidecar_bounded(path: &Path, max_bytes: usize) -> Option<String> {
 
 /// Atomically writes a small private sidecar file (`0600` on Unix) without following symlinks.
 pub fn write_sidecar_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    static SIDECAR_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = SIDECAR_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    tmp_os.push(format!(".tmp.{}.{nonce}", std::process::id()));
     let tmp_path = std::path::PathBuf::from(tmp_os);
     let _ = std::fs::remove_file(&tmp_path);
 
@@ -402,13 +437,10 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
     };
     let mut reader = BufReader::new(stream);
     let writer = Arc::new(Mutex::new(writer_stream));
-    let mut line = String::new();
-
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {
+        match oktin_ipc::read_bounded_ipc_line(&mut reader, oktin_ipc::MAX_IPC_FRAME_BYTES) {
+            Ok(None) => break, // EOF
+            Ok(Some(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
