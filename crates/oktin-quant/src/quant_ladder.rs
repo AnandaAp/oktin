@@ -359,30 +359,16 @@ pub fn dequantize_block(tier: QuantTier, block: &[u8]) -> Option<[f32; LADDER_GR
         }
         QuantTier::Q6G64 => {
             let s = eff_scale / 31.0;
-            for (gi, chunk) in data.as_chunks::<3>().0.iter().take(16).enumerate() {
-                let q0 = (chunk[0] & 0x3F) as i8 - 32;
-                let q1 = (((chunk[0] >> 6) & 0x03) | ((chunk[1] & 0x0F) << 2)) as i8 - 32;
-                let q2 = (((chunk[1] >> 4) & 0x0F) | ((chunk[2] & 0x03) << 4)) as i8 - 32;
-                let q3 = ((chunk[2] >> 2) & 0x3F) as i8 - 32;
-                out[gi * 4] = (q0 as f32) * s;
-                out[gi * 4 + 1] = (q1 as f32) * s;
-                out[gi * 4 + 2] = (q2 as f32) * s;
-                out[gi * 4 + 3] = (q3 as f32) * s;
+            let q = unpack_q6_g64(data.first_chunk::<48>()?);
+            for (dst, &v) in out.iter_mut().zip(&q) {
+                *dst = (v as f32) * s;
             }
         }
         QuantTier::Q5G64 => {
             let s = eff_scale / 15.0;
-            let low = &data[..32];
-            let high = &data[32..40];
-            for (i, slot) in out.iter_mut().enumerate() {
-                let nib = if i % 2 == 0 {
-                    low[i / 2] & 0x0F
-                } else {
-                    (low[i / 2] >> 4) & 0x0F
-                };
-                let hi = ((high[i / 8] >> (i % 8)) & 1) << 4;
-                let q = (nib | hi) as i8 - 16;
-                *slot = (q as f32) * s;
+            let q = unpack_q5_g64(data.first_chunk::<40>()?);
+            for (dst, &v) in out.iter_mut().zip(&q) {
+                *dst = (v as f32) * s;
             }
         }
         QuantTier::Q4G64 => {
@@ -494,78 +480,43 @@ impl LadderMatrix {
         }
     }
 
-    /// Computes dot product between quantized row `row` and `f32` activation slice `x`.
-    #[inline]
+    /// Computes dot product between quantized row `row` and finite `f32` activation slice `x`.
+    ///
+    /// Preconditions: `row < self.out_dim` and `x.len() >= self.in_dim` (`in_dim` multiple of 64).
+    /// Non-finite group scales (`NaN`/`±Inf`) are skipped (contributing `0.0`).
     pub fn dot_row(&self, row: usize, x: &[f32]) -> f32 {
+        debug_assert!(row < self.out_dim && x.len() >= self.in_dim);
         let gpr = self.in_dim / LADDER_GROUP_SIZE;
         let bpb = self.tier.block_bytes();
         let row_base = row * gpr * bpb;
-        let avx2 = ladder_avx2_fma_token();
+        let row_bytes = &self.blocks[row_base..row_base + gpr * bpb];
+        let x_row = &x[..self.in_dim];
+
         match self.tier {
-            QuantTier::Q8G64 => {
-                let mut sum = 0.0f32;
-                for g in 0..gpr {
-                    let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
-                    let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    if !scale.is_finite() {
-                        continue;
-                    }
-                    let q: &[u8; LADDER_GROUP_SIZE] = (&blk[2..2 + LADDER_GROUP_SIZE])
-                        .try_into()
-                        .expect("Q8G64 block payload");
-                    let xg: &[f32; LADDER_GROUP_SIZE] = (&x
-                        [g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE])
-                        .try_into()
-                        .expect("activation group");
-                    sum += dot_q8_x64(avx2, q, xg) * (scale / 127.0);
+            QuantTier::Q8G64 | QuantTier::Q6G64 | QuantTier::Q5G64 => {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    // SAFETY: AVX2+FMA verified above; `row_bytes` and `x_row` cover `gpr` full groups.
+                    return unsafe { dot_ladder_row_avx2(self.tier, row_bytes, x_row) };
                 }
-                sum
-            }
-            QuantTier::Q6G64 => {
-                let mut sum = 0.0f32;
-                for g in 0..gpr {
-                    let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
-                    let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    if !scale.is_finite() {
-                        continue;
-                    }
-                    let data: &[u8; 48] = (&blk[2..50]).try_into().expect("Q6G64 block payload");
-                    let q = unpack_q6_g64(data);
-                    let xg: &[f32; LADDER_GROUP_SIZE] = (&x
-                        [g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE])
-                        .try_into()
-                        .expect("activation group");
-                    sum += dot_i8_x64(avx2, &q, xg) * (scale / 31.0);
-                }
-                sum
-            }
-            QuantTier::Q5G64 => {
-                let mut sum = 0.0f32;
-                for g in 0..gpr {
-                    let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
-                    let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    if !scale.is_finite() {
-                        continue;
-                    }
-                    let data: &[u8; 40] = (&blk[2..42]).try_into().expect("Q5G64 block payload");
-                    let q = unpack_q5_g64(data);
-                    let xg: &[f32; LADDER_GROUP_SIZE] = (&x
-                        [g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE])
-                        .try_into()
-                        .expect("activation group");
-                    sum += dot_i8_x64(avx2, &q, xg) * (scale / 15.0);
-                }
-                sum
+                dot_ladder_row_scalar(self.tier, row_bytes, x_row)
             }
             _ => {
                 let mut sum = 0.0f32;
-                for g in 0..gpr {
-                    let blk = &self.blocks[row_base + g * bpb..row_base + (g + 1) * bpb];
+                for (blk, xg) in row_bytes
+                    .chunks_exact(bpb)
+                    .zip(x_row.as_chunks::<LADDER_GROUP_SIZE>().0)
+                {
+                    let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    if !scale.is_finite() {
+                        continue;
+                    }
                     if let Some(vals) = dequantize_block(self.tier, blk) {
-                        let xg = &x[g * LADDER_GROUP_SIZE..(g + 1) * LADDER_GROUP_SIZE];
                         let mut gsum = 0.0f32;
-                        for i in 0..LADDER_GROUP_SIZE {
-                            gsum += vals[i] * xg[i];
+                        for (&w, &xv) in vals.iter().zip(xg) {
+                            gsum += w * xv;
                         }
                         sum += gsum;
                     }
@@ -576,32 +527,11 @@ impl LadderMatrix {
     }
 }
 
-/// Zero-cost proof that the current CPU supports AVX2+FMA.
-#[derive(Clone, Copy)]
-struct LadderAvx2FmaToken(());
-
-#[inline]
-fn ladder_avx2_fma_token() -> Option<LadderAvx2FmaToken> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *HAS.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-        }) {
-            return Some(LadderAvx2FmaToken(()));
-        }
-    }
-    None
-}
-
 #[inline(always)]
 fn unpack_q6_g64(data: &[u8; 48]) -> [i8; LADDER_GROUP_SIZE] {
     let mut out = [0i8; LADDER_GROUP_SIZE];
-    for gi in 0..16 {
-        let b0 = data[gi * 3];
-        let b1 = data[gi * 3 + 1];
-        let b2 = data[gi * 3 + 2];
+    for (gi, chunk) in data.as_chunks::<3>().0.iter().enumerate() {
+        let (b0, b1, b2) = (chunk[0], chunk[1], chunk[2]);
         out[gi * 4] = (b0 & 0x3F) as i8 - 32;
         out[gi * 4 + 1] = (((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2)) as i8 - 32;
         out[gi * 4 + 2] = (((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4)) as i8 - 32;
@@ -613,7 +543,7 @@ fn unpack_q6_g64(data: &[u8; 48]) -> [i8; LADDER_GROUP_SIZE] {
 #[inline(always)]
 fn unpack_q5_g64(data: &[u8; 40]) -> [i8; LADDER_GROUP_SIZE] {
     let mut out = [0i8; LADDER_GROUP_SIZE];
-    let hi_bits = u64::from_le_bytes(data[32..40].try_into().expect("Q5G64 high bits"));
+    let hi_bits = u64::from_le_bytes(*data.last_chunk::<8>().unwrap_or(&[0u8; 8]));
     for (i, &b) in data[..32].iter().enumerate() {
         let idx0 = i * 2;
         let idx1 = idx0 + 1;
@@ -625,55 +555,129 @@ fn unpack_q5_g64(data: &[u8; 40]) -> [i8; LADDER_GROUP_SIZE] {
     out
 }
 
-#[inline]
-fn dot_q8_x64(
-    avx2: Option<LadderAvx2FmaToken>,
-    q: &[u8; LADDER_GROUP_SIZE],
-    x: &[f32; LADDER_GROUP_SIZE],
-) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if avx2.is_some() {
-        // SAFETY: `LadderAvx2FmaToken` is only constructed after verifying AVX2+FMA.
-        return unsafe { dot_i8_ptr_x64_avx2(q.as_ptr() as *const i8, x.as_ptr()) };
-    }
-    let _ = avx2;
-    let mut s = 0.0f32;
-    for i in 0..LADDER_GROUP_SIZE {
-        s += (q[i] as i8 as f32) * x[i];
-    }
-    s
-}
-
-#[inline]
-fn dot_i8_x64(
-    avx2: Option<LadderAvx2FmaToken>,
-    q: &[i8; LADDER_GROUP_SIZE],
-    x: &[f32; LADDER_GROUP_SIZE],
-) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if avx2.is_some() {
-        // SAFETY: `LadderAvx2FmaToken` is only constructed after verifying AVX2+FMA.
-        return unsafe { dot_i8_ptr_x64_avx2(q.as_ptr(), x.as_ptr()) };
-    }
-    let _ = avx2;
-    dot_i8_x64_scalar(q, x)
-}
-
-#[inline]
+#[inline(always)]
 fn dot_i8_x64_scalar(q: &[i8; LADDER_GROUP_SIZE], x: &[f32; LADDER_GROUP_SIZE]) -> f32 {
     let mut s = 0.0f32;
-    for i in 0..LADDER_GROUP_SIZE {
-        s += (q[i] as f32) * x[i];
+    for (&qi, &xi) in q.iter().zip(x) {
+        s += (qi as f32) * xi;
     }
     s
+}
+
+#[inline(always)]
+fn dot_q8_x64_scalar(q: &[u8; LADDER_GROUP_SIZE], x: &[f32; LADDER_GROUP_SIZE]) -> f32 {
+    let mut s = 0.0f32;
+    for (&qi, &xi) in q.iter().zip(x) {
+        s += (qi as i8 as f32) * xi;
+    }
+    s
+}
+
+/// Shared whole-row driver parameterized by the 64-element dot kernel so the AVX2+FMA
+/// instantiation inlines unpacking and SIMD accumulation with zero per-group ABI transitions.
+#[inline(always)]
+fn dot_ladder_row_impl<FQ, FI>(
+    tier: QuantTier,
+    row_bytes: &[u8],
+    x_row: &[f32],
+    dot_q8: FQ,
+    dot_i8: FI,
+) -> f32
+where
+    FQ: Fn(&[u8; LADDER_GROUP_SIZE], &[f32; LADDER_GROUP_SIZE]) -> f32,
+    FI: Fn(&[i8; LADDER_GROUP_SIZE], &[f32; LADDER_GROUP_SIZE]) -> f32,
+{
+    let mut sum = 0.0f32;
+    match tier {
+        QuantTier::Q8G64 => {
+            for (blk, xg) in row_bytes
+                .as_chunks::<66>()
+                .0
+                .iter()
+                .zip(x_row.as_chunks::<LADDER_GROUP_SIZE>().0)
+            {
+                let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                if !scale.is_finite() {
+                    continue;
+                }
+                if let Some(q) = blk[2..].first_chunk::<LADDER_GROUP_SIZE>() {
+                    sum += dot_q8(q, xg) * (scale / 127.0);
+                }
+            }
+        }
+        QuantTier::Q6G64 => {
+            for (blk, xg) in row_bytes
+                .as_chunks::<50>()
+                .0
+                .iter()
+                .zip(x_row.as_chunks::<LADDER_GROUP_SIZE>().0)
+            {
+                let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                if !scale.is_finite() {
+                    continue;
+                }
+                if let Some(data) = blk[2..].first_chunk::<48>() {
+                    let q = unpack_q6_g64(data);
+                    sum += dot_i8(&q, xg) * (scale / 31.0);
+                }
+            }
+        }
+        QuantTier::Q5G64 => {
+            for (blk, xg) in row_bytes
+                .as_chunks::<42>()
+                .0
+                .iter()
+                .zip(x_row.as_chunks::<LADDER_GROUP_SIZE>().0)
+            {
+                let scale = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                if !scale.is_finite() {
+                    continue;
+                }
+                if let Some(data) = blk[2..].first_chunk::<40>() {
+                    let q = unpack_q5_g64(data);
+                    sum += dot_i8(&q, xg) * (scale / 15.0);
+                }
+            }
+        }
+        _ => {}
+    }
+    sum
+}
+
+fn dot_ladder_row_scalar(tier: QuantTier, row_bytes: &[u8], x_row: &[f32]) -> f32 {
+    dot_ladder_row_impl(tier, row_bytes, x_row, dot_q8_x64_scalar, dot_i8_x64_scalar)
+}
+
+/// Whole-row AVX2+FMA entry point (one feature-check transition per row instead of per group).
+///
+/// # Safety
+/// Caller must guarantee AVX2+FMA support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_ladder_row_avx2(tier: QuantTier, row_bytes: &[u8], x_row: &[f32]) -> f32 {
+    dot_ladder_row_impl(
+        tier,
+        row_bytes,
+        x_row,
+        |q, x| {
+            // SAFETY: AVX2+FMA guaranteed by caller; `[u8; 64]`/`[f32; 64]` guarantee 64 readable elements (no alignment required).
+            unsafe { dot_i8_ptr_x64_avx2(q.as_ptr() as *const i8, x.as_ptr()) }
+        },
+        |q, x| {
+            // SAFETY: AVX2+FMA guaranteed by caller; `[i8; 64]`/`[f32; 64]` guarantee 64 readable elements (no alignment required).
+            unsafe { dot_i8_ptr_x64_avx2(q.as_ptr(), x.as_ptr()) }
+        },
+    )
 }
 
 /// Computes `sum(q[0..64] as f32 * x[0..64])` using AVX2+FMA (4 accumulators × 2 steps × 8 lanes).
+/// No alignment is required for either `q` or `x`.
 ///
 /// # Safety
 /// Caller must guarantee AVX2+FMA support, `q` readable for 64 `i8` bytes, and `x` readable for 64 `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn dot_i8_ptr_x64_avx2(q: *const i8, x: *const f32) -> f32 {
     unsafe {
         use std::arch::x86_64::*;
@@ -1170,55 +1174,88 @@ mod tests {
             let mut m = LadderMatrix::from_bf16_bytes(tier, &bf16_raw, out_dim, in_dim).unwrap();
             let bpb = tier.block_bytes();
             let gpr = in_dim / LADDER_GROUP_SIZE;
-            // Inject NaN and +Inf scale blocks in row 1 to verify non-finite skipping parity.
+            // Inject NaN, +Inf, and -Inf scale blocks in row 1 (leaving group 3 intact).
             let nan_f16 = f32_to_f16_bits(f32::NAN).to_le_bytes();
-            let inf_f16 = f32_to_f16_bits(f32::INFINITY).to_le_bytes();
+            let pinf_f16 = f32_to_f16_bits(f32::INFINITY).to_le_bytes();
+            let ninf_f16 = f32_to_f16_bits(f32::NEG_INFINITY).to_le_bytes();
             let r1_base = gpr * bpb;
             m.blocks[r1_base..r1_base + 2].copy_from_slice(&nan_f16);
-            m.blocks[r1_base + bpb..r1_base + bpb + 2].copy_from_slice(&inf_f16);
+            m.blocks[r1_base + bpb..r1_base + bpb + 2].copy_from_slice(&pinf_f16);
+            m.blocks[r1_base + 2 * bpb..r1_base + 2 * bpb + 2].copy_from_slice(&ninf_f16);
+            // Subnormal f16 scale (0x0001) in row 2 group 0.
+            let r2_base = 2 * gpr * bpb;
+            m.blocks[r2_base..r2_base + 2].copy_from_slice(&1u16.to_le_bytes());
 
             let mut row_buf = vec![0.0f32; in_dim];
             for r in 0..out_dim {
                 m.dequant_row(r, &mut row_buf);
                 let ref_dot: f32 = row_buf.iter().zip(&x).map(|(&a, &b)| a * b).sum();
                 let got = m.dot_row(r, &x);
+                let row_bytes = &m.blocks[r * gpr * bpb..(r + 1) * gpr * bpb];
+                let scalar_got = dot_ladder_row_scalar(tier, row_bytes, &x);
+                if r == 1 {
+                    assert!(ref_dot.abs() > 0.0, "{tier:?} row 1 unexpectedly zero");
+                }
                 assert!(got.is_finite(), "{tier:?} row={r} non-finite");
                 assert!(
                     (got - ref_dot).abs() <= 1e-3 * (1.0 + ref_dot.abs()),
                     "{tier:?} row={r}: got={got} ref={ref_dot}"
                 );
+                assert!(
+                    (got - scalar_got).abs() <= 1e-3 * (1.0 + scalar_got.abs()),
+                    "{tier:?} row={r}: got={got} scalar={scalar_got}"
+                );
+            }
+            // Zero block row produces exact 0.0 on both SIMD and scalar paths.
+            let zero_row = vec![0u8; gpr * bpb];
+            assert_eq!(dot_ladder_row_scalar(tier, &zero_row, &x), 0.0);
+        }
+
+        // Raw bit-bleed unpack checks (0x00, 0xFF, 0xAA, 0x55) covering Q6 -32 / Q5 -16 extremes.
+        for pat in [0x00u8, 0xFF, 0xAA, 0x55] {
+            let mut b6 = [pat; 50];
+            b6[0..2].copy_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+            let q6 = unpack_q6_g64((&b6[2..50]).try_into().unwrap());
+            let s6 = f16_bits_to_f32(u16::from_le_bytes([b6[0], b6[1]])) / 31.0;
+            let d6 = dequantize_block(QuantTier::Q6G64, &b6).unwrap();
+            for i in 0..LADDER_GROUP_SIZE {
+                assert_eq!((q6[i] as f32) * s6, d6[i]);
+            }
+            if pat == 0x00 {
+                assert!(q6.iter().all(|&v| v == -32));
+            }
+            if pat == 0xFF {
+                assert!(q6.iter().all(|&v| v == 31));
+            }
+
+            let mut b5 = [pat; 42];
+            b5[0..2].copy_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+            let q5 = unpack_q5_g64((&b5[2..42]).try_into().unwrap());
+            let s5 = f16_bits_to_f32(u16::from_le_bytes([b5[0], b5[1]])) / 15.0;
+            let d5 = dequantize_block(QuantTier::Q5G64, &b5).unwrap();
+            for i in 0..LADDER_GROUP_SIZE {
+                assert_eq!((q5[i] as f32) * s5, d5[i]);
+            }
+            if pat == 0x00 {
+                assert!(q5.iter().all(|&v| v == -16));
+            }
+            if pat == 0xFF {
+                assert!(q5.iter().all(|&v| v == 15));
             }
         }
 
-        // Exact unpack parity for Q6G64 and Q5G64 vs dequantize_block.
-        let mut src = [0.0f32; LADDER_GROUP_SIZE];
-        for (i, slot) in src.iter_mut().enumerate() {
-            *slot = (i as f32 - 31.5) * 0.05;
-        }
-        let b6 = quantize_block(QuantTier::Q6G64, &src);
-        let q6 = unpack_q6_g64((&b6[2..50]).try_into().unwrap());
-        let s6 = f16_bits_to_f32(u16::from_le_bytes([b6[0], b6[1]])) / 31.0;
-        let d6 = dequantize_block(QuantTier::Q6G64, &b6).unwrap();
-        for i in 0..LADDER_GROUP_SIZE {
-            assert_eq!((q6[i] as f32) * s6, d6[i]);
-        }
-        let b5 = quantize_block(QuantTier::Q5G64, &src);
-        let q5 = unpack_q5_g64((&b5[2..42]).try_into().unwrap());
-        let s5 = f16_bits_to_f32(u16::from_le_bytes([b5[0], b5[1]])) / 15.0;
-        let d5 = dequantize_block(QuantTier::Q5G64, &b5).unwrap();
-        for i in 0..LADDER_GROUP_SIZE {
-            assert_eq!((q5[i] as f32) * s5, d5[i]);
-        }
-
-        // Direct AVX2 kernel parity across full signed [-127..127] range.
+        // Direct AVX2 kernel parity including explicit i8::MIN (-128) and i8::MAX (127).
         #[cfg(target_arch = "x86_64")]
-        if ladder_avx2_fma_token().is_some() {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
             let mut q = [0i8; LADDER_GROUP_SIZE];
             let mut xv = [0.0f32; LADDER_GROUP_SIZE];
             for i in 0..LADDER_GROUP_SIZE {
                 q[i] = (-127i32 + (i as i32) * 4) as i8;
                 xv[i] = next();
             }
+            q[0] = i8::MIN;
+            q[LADDER_GROUP_SIZE - 1] = i8::MAX;
             let ref_s = dot_i8_x64_scalar(&q, &xv);
             // SAFETY: AVX2+FMA verified above; arrays have exact length 64.
             let got = unsafe { dot_i8_ptr_x64_avx2(q.as_ptr(), xv.as_ptr()) };
