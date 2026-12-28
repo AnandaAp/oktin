@@ -631,8 +631,7 @@ fn handle_http_connection(
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
         let model = extract_json_string(&body_str, "model");
-        let is_stream =
-            body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let system = extract_json_string(&body_str, "system");
         let user_prompt = extract_prompt_from_messages(&body_str);
         if user_prompt.is_empty() {
@@ -719,7 +718,13 @@ fn handle_http_connection(
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
-            while let Ok(Some(line)) = ipc.read_line() {
+            let mut terminated = false;
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
@@ -782,9 +787,8 @@ fn handle_http_connection(
                                 let _ = stream.write_all(ev.as_bytes());
                             }
                         }
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        terminated = true;
                         let end_ev = format!(
                             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output_tok}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                         );
@@ -793,6 +797,7 @@ fn handle_http_connection(
                         break;
                     }
                     Some("cancelled") => {
+                        terminated = true;
                         let _ = stream.write_all(
                             b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                         );
@@ -800,6 +805,7 @@ fn handle_http_connection(
                         break;
                     }
                     Some("error") => {
+                        terminated = true;
                         let msg = extract_json_string(&line, "message")
                             .unwrap_or_else(|| "daemon inference error".to_string());
                         let err_ev = format!(
@@ -813,6 +819,12 @@ fn handle_http_connection(
                     _ => break,
                 }
             }
+            if !terminated {
+                let _ = stream.write_all(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"daemon stream ended before completion\"}}\n\n",
+                );
+                let _ = stream.flush();
+            }
             stream_done.store(true, Ordering::Release);
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
@@ -822,7 +834,16 @@ fn handle_http_connection(
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut ipc_err: Option<String> = None;
-            while let Ok(Some(line)) = ipc.read_line() {
+            let mut done = false;
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        ipc_err = Some(format!("IPC read failed: {e}"));
+                        break;
+                    }
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         if let Some(t) = extract_json_string(&line, "text") {
@@ -830,9 +851,8 @@ fn handle_http_connection(
                         }
                     }
                     Some("done") => {
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        done = true;
                         break;
                     }
                     Some("error") => {
@@ -848,6 +868,9 @@ fn handle_http_connection(
                     }
                     _ => break,
                 }
+            }
+            if ipc_err.is_none() && !done {
+                ipc_err = Some("daemon stream ended before completion".to_string());
             }
             if let Some(msg) = ipc_err {
                 let err_json = format!(
@@ -1472,7 +1495,16 @@ fn handle_http_connection(
         let mut full_text = String::new();
         let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
         let mut daemon_err: Option<String> = None;
-        while let Ok(Some(line)) = ipc.read_line() {
+        let mut done = false;
+        loop {
+            let line = match ipc.read_line() {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) => {
+                    daemon_err = Some(format!("IPC read failed: {e}"));
+                    break;
+                }
+            };
             match extract_json_string(&line, "event").as_deref() {
                 Some("delta") => {
                     if let Some(t) = extract_json_string(&line, "text") {
@@ -1480,9 +1512,8 @@ fn handle_http_connection(
                     }
                 }
                 Some("done") => {
-                    prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                    cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                    output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                    (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                    done = true;
                     break;
                 }
                 Some("error") => {
@@ -1498,6 +1529,9 @@ fn handle_http_connection(
                 }
                 _ => {}
             }
+        }
+        if daemon_err.is_none() && !done {
+            daemon_err = Some("daemon stream ended before completion".to_string());
         }
         oktin_protocol::zeroize_bytes(&mut body_bytes);
         if let Some(msg) = daemon_err {
@@ -1572,7 +1606,7 @@ fn handle_http_connection(
         let body_str = String::from_utf8_lossy(&body_bytes);
 
         let model = extract_json_string(&body_str, "model");
-        let is_stream = oktin_ipc::extract_json_bool(&body_str, "stream").unwrap_or(false);
+        let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let return_progress = is_stream && wants_return_progress(&body_str);
         let include_stream_usage = is_stream && wants_stream_usage(&body_str);
         let parse_reasoning = extract_json_string(&body_str, "reasoning_format")
@@ -1678,8 +1712,14 @@ fn handle_http_connection(
                 parse_tool_calls,
             );
             let mut tool_call_idx: usize = 0;
+            let mut terminated = false;
 
-            while let Ok(Some(line)) = ipc.read_line() {
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         let text = extract_json_string(&line, "text").unwrap_or_default();
@@ -1782,9 +1822,8 @@ fn handle_http_connection(
                         } else {
                             "stop"
                         };
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        terminated = true;
                         let stop_chunk = format!(
                             "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
                             req_id,
@@ -1813,11 +1852,13 @@ fn handle_http_connection(
                         break;
                     }
                     Some("cancelled") => {
+                        terminated = true;
                         let _ = stream.write_all(b"data: [DONE]\n\n");
                         let _ = stream.flush();
                         break;
                     }
                     Some("error") => {
+                        terminated = true;
                         let msg = extract_json_string(&line, "message")
                             .unwrap_or_else(|| "daemon inference error".to_string());
                         let err_chunk = format!(
@@ -1832,6 +1873,12 @@ fn handle_http_connection(
                 }
             }
 
+            if !terminated {
+                let _ = stream.write_all(
+                    b"data: {\"error\":{\"message\":\"daemon stream ended before completion\",\"type\":\"api_error\"}}\n\ndata: [DONE]\n\n",
+                );
+                let _ = stream.flush();
+            }
             stream_done.store(true, Ordering::Release);
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
@@ -1842,8 +1889,17 @@ fn handle_http_connection(
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut ipc_err: Option<String> = None;
+            let mut done = false;
 
-            while let Ok(Some(line)) = ipc.read_line() {
+            loop {
+                let line = match ipc.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        ipc_err = Some(format!("IPC read failed: {e}"));
+                        break;
+                    }
+                };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
                         if let Some(text) = extract_json_string(&line, "text") {
@@ -1851,9 +1907,8 @@ fn handle_http_connection(
                         }
                     }
                     Some("done") => {
-                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
-                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
-                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        (prompt_tok, cached_tok, output_tok) = parse_done_usage(&line);
+                        done = true;
                         break;
                     }
                     Some("error") => {
@@ -1867,6 +1922,9 @@ fn handle_http_connection(
                 }
             }
 
+            if ipc_err.is_none() && !done {
+                ipc_err = Some("daemon stream ended before completion".to_string());
+            }
             if let Some(msg) = ipc_err {
                 let err_json = format!(
                     "{{\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}",

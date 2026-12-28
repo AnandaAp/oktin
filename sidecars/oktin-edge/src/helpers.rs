@@ -583,6 +583,32 @@ pub(crate) fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
     num_str.parse().ok()
 }
 
+/// Reads a top-level boolean, ignoring same-named keys inside nested objects
+/// or string literals (e.g. a `"stream":true` field inside a chat message).
+pub(crate) fn parse_top_level_bool(json: &str, key: &str) -> Option<bool> {
+    let rest = find_top_level_key(json, key)?;
+    if is_json_bool_prefix(rest, "true") {
+        Some(true)
+    } else if is_json_bool_prefix(rest, "false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extracts the daemon's `done` counters. They are nested under `"usage"`
+/// (`oktin_ipc::format_done`), so a top-level-only parse always returned 0.
+pub(crate) fn parse_done_usage(line: &str) -> (u64, u64, u64) {
+    let usage = find_top_level_key(line, "usage")
+        .and_then(slice_balanced_object)
+        .unwrap_or(line);
+    (
+        parse_u64_field(usage, "prompt_tokens").unwrap_or(0),
+        parse_u64_field(usage, "cached_tokens").unwrap_or(0),
+        parse_u64_field(usage, "output_tokens").unwrap_or(0),
+    )
+}
+
 pub(crate) fn parse_num_field(json: &str, key: &str) -> Option<String> {
     let rest = find_top_level_key(json, key)?;
     let num_str: String = rest
