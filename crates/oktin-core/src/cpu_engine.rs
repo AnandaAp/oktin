@@ -945,6 +945,111 @@ unsafe fn dot_q4_g64_avx2_4rows(
     }
 }
 
+/// Processes 4 output rows × 2 tokens simultaneously in AVX2 integer `Q4_G64` × `q8_eo`,
+/// unpacking each Q4 weight row once per 2 tokens (halving weight loads and mask/shift work).
+///
+/// # Safety
+/// Caller must guarantee AVX2+FMA support, `r0 + 3 < m.out_dim`, and `x0`/`x1` prepared with
+/// `q8_eo` buffers for `m.in_dim`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_g64_avx2_4x2(
+    m: &Q4Matrix,
+    r0: usize,
+    x0: PreparedInputRef<'_>,
+    x1: PreparedInputRef<'_>,
+    out: &mut [[f32; 2]; 4],
+) {
+    debug_assert!(r0 + 3 < m.out_dim);
+    let gpr = m.in_dim / Q4_GROUP_SIZE;
+    debug_assert!(x0.q8_eo.len() >= m.in_dim && x1.q8_eo.len() >= m.in_dim);
+    debug_assert!(x0.q8_scales.len() >= gpr && x1.q8_scales.len() >= gpr);
+    debug_assert!(x0.q8_bias.len() >= gpr && x1.q8_bias.len() >= gpr);
+    unsafe {
+        use std::arch::x86_64::*;
+        let ppr = m.in_dim / 2;
+        let mask0f = _mm256_set1_epi8(0x0F);
+        let ones16 = _mm256_set1_epi16(1);
+
+        let p0 = m.packed.as_ptr().add(r0 * ppr);
+        let p1 = p0.add(ppr);
+        let p2 = p1.add(ppr);
+        let p3 = p2.add(ppr);
+        let s0 = m.scales.as_ptr().add(r0 * gpr);
+        let s1 = s0.add(gpr);
+        let s2 = s1.add(gpr);
+        let s3 = s2.add(gpr);
+        let xp0 = x0.q8_eo.as_ptr();
+        let xp1 = x1.q8_eo.as_ptr();
+
+        let mut a00 = _mm256_setzero_ps();
+        let mut a01 = _mm256_setzero_ps();
+        let mut a10 = _mm256_setzero_ps();
+        let mut a11 = _mm256_setzero_ps();
+        let mut a20 = _mm256_setzero_ps();
+        let mut a21 = _mm256_setzero_ps();
+        let mut a30 = _mm256_setzero_ps();
+        let mut a31 = _mm256_setzero_ps();
+        let mut b = [0.0f32; 8];
+
+        for g in 0..gpr {
+            let xgp0 = xp0.add(g * 64);
+            let xgp1 = xp1.add(g * 64);
+            let xe0 = _mm256_loadu_si256(xgp0 as *const __m256i);
+            let xo0 = _mm256_loadu_si256(xgp0.add(32) as *const __m256i);
+            let xe1 = _mm256_loadu_si256(xgp1 as *const __m256i);
+            let xo1 = _mm256_loadu_si256(xgp1.add(32) as *const __m256i);
+            let xs0 = *x0.q8_scales.get_unchecked(g);
+            let xs1 = *x1.q8_scales.get_unchecked(g);
+            let xb0 = *x0.q8_bias.get_unchecked(g);
+            let xb1 = *x1.q8_bias.get_unchecked(g);
+            let goff = g * 32;
+
+            macro_rules! step_row {
+                ($pp:expr, $sp:expr, $acc0:expr, $acc1:expr, $bi:expr) => {{
+                    let pv = _mm256_loadu_si256($pp.add(goff) as *const __m256i);
+                    let lo = _mm256_and_si256(pv, mask0f);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                    let sw = *$sp.add(g);
+                    let d0 = _mm256_madd_epi16(
+                        _mm256_add_epi16(
+                            _mm256_maddubs_epi16(lo, xe0),
+                            _mm256_maddubs_epi16(hi, xo0),
+                        ),
+                        ones16,
+                    );
+                    let d1 = _mm256_madd_epi16(
+                        _mm256_add_epi16(
+                            _mm256_maddubs_epi16(lo, xe1),
+                            _mm256_maddubs_epi16(hi, xo1),
+                        ),
+                        ones16,
+                    );
+                    $acc0 =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps(sw * xs0), $acc0);
+                    $acc1 =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(sw * xs1), $acc1);
+                    b[$bi] += sw * xb0;
+                    b[$bi + 1] += sw * xb1;
+                }};
+            }
+            step_row!(p0, s0, a00, a01, 0);
+            step_row!(p1, s1, a10, a11, 2);
+            step_row!(p2, s2, a20, a21, 4);
+            step_row!(p3, s3, a30, a31, 6);
+        }
+
+        out[0][0] = hsum_avx2_ps(a00) + b[0];
+        out[0][1] = hsum_avx2_ps(a01) + b[1];
+        out[1][0] = hsum_avx2_ps(a10) + b[2];
+        out[1][1] = hsum_avx2_ps(a11) + b[3];
+        out[2][0] = hsum_avx2_ps(a20) + b[4];
+        out[2][1] = hsum_avx2_ps(a21) + b[5];
+        out[3][0] = hsum_avx2_ps(a30) + b[6];
+        out[3][1] = hsum_avx2_ps(a31) + b[7];
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn dot_q4_g64_vnni(
@@ -1449,11 +1554,30 @@ impl HostWeight {
                             }
                         } else if avx2 {
                             while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
-                                for (j, x) in xs.iter().enumerate() {
+                                let mut j = 0usize;
+                                while j + 2 <= t {
+                                    let mut tmp4x2 = [[0.0f32; 2]; 4];
+                                    // SAFETY: AVX2+FMA and `all_q8` verified; `r0 + i + 3 < m.out_dim`, `j + 1 < t`.
+                                    unsafe {
+                                        dot_q4_g64_avx2_4x2(
+                                            m,
+                                            r0 + i,
+                                            xs[j].as_ref(),
+                                            xs[j + 1].as_ref(),
+                                            &mut tmp4x2,
+                                        )
+                                    };
+                                    for (k, row_pair) in tmp4x2.iter().enumerate() {
+                                        chunk[(i + k) * t + j] = row_pair[0];
+                                        chunk[(i + k) * t + j + 1] = row_pair[1];
+                                    }
+                                    j += 2;
+                                }
+                                if j < t {
                                     let mut tmp4 = [0.0f32; 4];
                                     // SAFETY: AVX2+FMA and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
                                     unsafe {
-                                        dot_q4_g64_avx2_4rows(m, r0 + i, x.as_ref(), &mut tmp4)
+                                        dot_q4_g64_avx2_4rows(m, r0 + i, xs[j].as_ref(), &mut tmp4)
                                     };
                                     for (k, &v) in tmp4.iter().enumerate() {
                                         chunk[(i + k) * t + j] = v;
@@ -1472,9 +1596,19 @@ impl HostWeight {
                     }
                 });
         });
-        for r in 0..od {
-            for j in 0..t {
-                out[j * od + r] = tmp[r * t + j];
+        if od * t >= 32 * 1024 {
+            run_in_cpu_pool(|| {
+                out.par_chunks_mut(od).enumerate().for_each(|(j, out_row)| {
+                    for (r, slot) in out_row.iter_mut().enumerate() {
+                        *slot = tmp[r * t + j];
+                    }
+                });
+            });
+        } else {
+            for r in 0..od {
+                for j in 0..t {
+                    out[j * od + r] = tmp[r * t + j];
+                }
             }
         }
     }
@@ -3183,6 +3317,27 @@ mod v014_arch_tests {
         for (r, &single_val) in got.iter().enumerate() {
             assert!((batched_q8[r] - single_val).abs() < 1e-4);
             assert!((batched_q8[out_dim + r] - (-0.5 * single_val)).abs() < 0.05);
+        }
+
+        // Odd batch (t = 5) exercises multiple AVX2 4x2 pairs + final 4x1 tail.
+        let factors = [1.0f32, -0.5, 0.25, 0.75, -0.25];
+        let xs_5: Vec<PreparedInput> = factors
+            .iter()
+            .map(|&f| PreparedInput::new(x.iter().map(|v| v * f).collect()))
+            .collect();
+        let mut batched_5 = vec![0.0f32; 5 * out_dim];
+        w.matmul(&xs_5, &mut batched_5);
+        for (j, xj) in xs_5.iter().enumerate() {
+            let mut single = vec![0.0f32; out_dim];
+            w.matmul_single(xj.as_ref(), &mut single);
+            for r in 0..out_dim {
+                assert!(
+                    (batched_5[j * out_dim + r] - single[r]).abs() < 1e-4,
+                    "t=5 j={j} r={r}: got={} ref={}",
+                    batched_5[j * out_dim + r],
+                    single[r]
+                );
+            }
         }
 
         // Mixed batch with new_plain exercises scalar fallback cleanly.
