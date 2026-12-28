@@ -33,6 +33,67 @@ pub struct CpuResidentEngine {
     has_linear_attention: bool,
 }
 
+
+/// Minimum available host RAM (MiB) required before issuing speculative `MADV_WILLNEED`
+/// readahead for the next layer. Below this threshold we skip prefetching to avoid page-cache
+/// thrashing or OOM pressure on memory-constrained devices.
+const WILLNEED_MIN_AVAIL_RAM_MB: u64 = 1024;
+
+/// Parses the layer index from a tensor name across all supported architecture naming schemes
+/// without heap allocation.
+#[inline]
+pub(crate) fn parse_tensor_layer_index(name: &str) -> Option<usize> {
+    const PREFIXES: &[&str] = &[
+        "model.layers.",
+        "layers.",
+        "encoder.layer.",
+        "roberta.encoder.layer.",
+        "bert.encoder.layer.",
+        "blk.",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && let Some((num, _)) = rest.split_once('.')
+            && let Ok(idx) = num.parse::<usize>()
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Groups tensor names by layer index in a single `O(n_tensors)` pass with zero `String` allocations.
+pub(crate) fn index_tensors_by_layer<'a>(
+    entries: &'a [oktin_loader::TensorEntry],
+    n_layers: usize,
+) -> Vec<Vec<&'a str>> {
+    let mut by_layer = vec![Vec::new(); n_layers];
+    for e in entries {
+        if let Some(idx) = parse_tensor_layer_index(&e.name)
+            && idx < n_layers
+        {
+            by_layer[idx].push(e.name.as_str());
+        }
+    }
+    by_layer
+}
+
+/// Issues `AdviceHint::WillNeed` (`madvise(MADV_WILLNEED)`) for every pre-indexed tensor in
+/// `layer_tensors` when available RAM headroom permits.
+pub(crate) fn advise_layer_slice_willneed(
+    loader: &dyn ModelFormatLoader,
+    layer_tensors: &[&str],
+) -> usize {
+    let avail_mb = oktin_hw::available_ram_mb();
+    if avail_mb > 0 && avail_mb < WILLNEED_MIN_AVAIL_RAM_MB {
+        return 0;
+    }
+    for &name in layer_tensors {
+        let _ = loader.advise_tensor(name, AdviceHint::WillNeed);
+    }
+    layer_tensors.len()
+}
+
 impl CpuResidentEngine {
     /// Loads every tensor into RAM (`Q4_G64` when `use_q4`, otherwise BF16).
     pub fn load(
@@ -254,9 +315,17 @@ impl CpuResidentEngine {
                 None
             }
         });
+        let layer_tensors = index_tensors_by_layer(entries, n_layers);
+        if n_layers > 0 {
+            advise_layer_slice_willneed(loader, &layer_tensors[0]);
+        }
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
+            // Overlap OS page-cache readahead for layer l+1 with rayon quantization of layer l.
+            if l + 1 < n_layers {
+                advise_layer_slice_willneed(loader, &layer_tensors[l + 1]);
+            }
             layers.push(CpuLayer::load_with_policy_and_cache_timings(
                 loader,
                 l,
@@ -1927,5 +1996,52 @@ mod tests {
         assert_eq!(logits.len(), vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
         assert!(logits.iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn test_pr4_layer_willneed_indexing_and_prefixes() {
+        let make_entry = |name: &str| oktin_loader::TensorEntry {
+            name: name.to_string(),
+            dtype: oktin_loader::TensorDtype::BF16,
+            shape: vec![64, 64],
+            data_offset: 0,
+            byte_len: 64 * 64 * 2,
+            quant_meta: None,
+        };
+        let entries = vec![
+            make_entry("model.embed_tokens.weight"),
+            make_entry("model.layers.0.self_attn.q_proj.weight"),
+            make_entry("model.layers.1.mlp.down_proj.weight"),
+            make_entry("layers.1.self_attn.k_proj.weight"),
+            make_entry("blk.0.attn_q.weight"),
+            make_entry("roberta.encoder.layer.2.attention.self.query.weight"),
+            make_entry("bert.encoder.layer.2.output.dense.weight"),
+            make_entry("encoder.layer.0.intermediate.dense.weight"),
+            make_entry("model.layers.10.self_attn.v_proj.weight"),
+        ];
+
+        // n_layers == 0
+        assert!(index_tensors_by_layer(&entries, 0).is_empty());
+
+        // n_layers == 1
+        let one = index_tensors_by_layer(&entries, 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].len(), 3); // model.layers.0, blk.0, encoder.layer.0
+
+        // n_layers == 3 (ensures layer 10 is excluded and doesn't prefix-match layer 1)
+        let three = index_tensors_by_layer(&entries, 3);
+        assert_eq!(three[0].len(), 3);
+        assert_eq!(three[1].len(), 2);
+        assert_eq!(three[2].len(), 2); // roberta + bert
+        assert_eq!(parse_tensor_layer_index("model.embed_tokens.weight"), None);
+        assert_eq!(parse_tensor_layer_index("blk.7.ffn_down.weight"), Some(7));
+        assert_eq!(
+            parse_tensor_layer_index("roberta.encoder.layer.4.output.dense.weight"),
+            Some(4)
+        );
+        assert_eq!(
+            parse_tensor_layer_index("bert.encoder.layer.11.attention.self.key.weight"),
+            Some(11)
+        );
     }
 }
