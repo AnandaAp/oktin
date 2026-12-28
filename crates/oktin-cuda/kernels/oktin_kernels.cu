@@ -4292,6 +4292,7 @@ int oktin_gqa_attention_kv_q8_batch(
         (((uintptr_t)d_out & 15u) == 0);
     if (flash_aligned && batch_m >= 2) {
         int q_tiles = (int)(((unsigned int)batch_m + 7u) >> 3);
+        if (q_tiles > 65535) return -1;
         if ((num_heads / num_kv_heads) == 2) {
             dim3 fgrid(num_kv_heads, q_tiles);
             kernel_gqa_attention_kv_q8_flash_hd128_batch<true><<<fgrid, 256, 0, decode_stream()>>>(
@@ -5162,6 +5163,7 @@ int oktin_gqa_attention_kv_k8v4_batch(
         (((uintptr_t)d_out & 15u) == 0);
     if (flash_aligned && batch_m >= 2) {
         int q_tiles = (int)(((unsigned int)batch_m + 7u) >> 3);
+        if (q_tiles > 65535) return -1;
         if ((num_heads / num_kv_heads) == 2) {
             dim3 fgrid(num_kv_heads, q_tiles);
             kernel_gqa_attention_kv_k8v4_flash_hd128_batch<true><<<fgrid, 256, 0, decode_stream()>>>(

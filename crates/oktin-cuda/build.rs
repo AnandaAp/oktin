@@ -68,8 +68,23 @@ fn nvcc_supports_compress_mode(nvcc: &Path) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .any(|l| l.contains("--compress-mode") && l.contains("size"))
+    let mut in_block = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--compress-mode") {
+            if trimmed.contains("size") {
+                return true;
+            }
+            in_block = true;
+        } else if in_block {
+            if trimmed.is_empty() || trimmed.starts_with("--") {
+                in_block = false;
+            } else if trimmed.contains("size") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn supported_nvcc_archs(nvcc: &Path) -> Vec<String> {
