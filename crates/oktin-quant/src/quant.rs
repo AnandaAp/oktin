@@ -23,50 +23,229 @@ fn bf16_bytes_to_f32(lo: u8, hi: u8) -> f32 {
     f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
 }
 
+
+/// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
+#[inline]
+pub fn f32_to_bf16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let exp = (bits >> 23) & 0xFF;
+    if exp == 0xFF {
+        return if (bits & 0x007F_FFFF) != 0 {
+            ((bits >> 16) as u16) | 0x0040
+        } else {
+            (bits >> 16) as u16
+        };
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
+#[inline]
+fn quantize_group64_scalar_core<const BF16_SCALE: bool>(
+    group_bf16: &[u8],
+    out_packed: &mut [u8],
+) -> (u16, f32) {
+    debug_assert_eq!(group_bf16.len(), 128);
+    debug_assert_eq!(out_packed.len(), 32);
+    let mut max_abs = 0.0f32;
+    for k in 0..Q4_GROUP_SIZE {
+        let b = k * 2;
+        let vf = bf16_bytes_to_f32(group_bf16[b], group_bf16[b + 1]);
+        let v = if vf.is_finite() { vf.abs() } else { 0.0 };
+        if v > max_abs {
+            max_abs = v;
+        }
+    }
+    let raw_scale = if max_abs > 0.0 {
+        (max_abs / 7.0).max(1e-30)
+    } else {
+        1.0
+    };
+    let (scale_bf16, eff_scale) = if BF16_SCALE {
+        let bf = f32_to_bf16_bits(raw_scale);
+        (bf, f32::from_bits((bf as u32) << 16).max(1e-30))
+    } else {
+        (0u16, raw_scale)
+    };
+    let inv_scale = 1.0 / eff_scale;
+
+    for pair in 0..(Q4_GROUP_SIZE / 2) {
+        let b0 = pair * 4;
+        let b1 = pair * 4 + 2;
+        let v0_raw = bf16_bytes_to_f32(group_bf16[b0], group_bf16[b0 + 1]);
+        let v1_raw = bf16_bytes_to_f32(group_bf16[b1], group_bf16[b1 + 1]);
+        let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
+        let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
+        let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
+        let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
+        out_packed[pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+    }
+    (scale_bf16, eff_scale)
+}
+
+#[inline]
+fn quantize_group64_scalar(group_bf16: &[u8], out_packed: &mut [u8]) -> f32 {
+    quantize_group64_scalar_core::<false>(group_bf16, out_packed).1
+}
+
+/// AVX2 implementation of `Q4_G64` 64-weight group quantization with bit-exact
+/// round-half-away-from-zero parity against `quantize_group64_scalar_core`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_group64_avx2_core<const BF16_SCALE: bool>(
+    group_bf16: &[u8],
+    out_packed: &mut [u8],
+) -> (u16, f32) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(group_bf16.len(), 128);
+    debug_assert_eq!(out_packed.len(), 32);
+
+    let sign_bit = _mm256_set1_ps(-0.0);
+    let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF);
+    let exp_inf = _mm256_set1_epi32(0x7F80_0000);
+    let mut vals = [_mm256_setzero_ps(); 8];
+    let mut vmax = _mm256_setzero_ps();
+
+    let src_ptr = group_bf16.as_ptr();
+    for (i, slot) in vals.iter_mut().enumerate() {
+        // SAFETY: group_bf16 has 128 bytes; i * 16 + 16 <= 128.
+        let raw = unsafe { _mm_loadu_si128(src_ptr.add(i * 16) as *const __m128i) };
+        let bits = _mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16);
+        let abs_bits = _mm256_and_si256(bits, abs_mask);
+        let finite_mask = _mm256_cmpgt_epi32(exp_inf, abs_bits);
+        let vf = _mm256_and_ps(_mm256_castsi256_ps(bits), _mm256_castsi256_ps(finite_mask));
+        *slot = vf;
+        let av = _mm256_andnot_ps(sign_bit, vf);
+        vmax = _mm256_max_ps(vmax, av);
+    }
+
+    // Horizontal max across 8 lanes of vmax
+    let hi128 = _mm256_extractf128_ps(vmax, 1);
+    let lo128 = _mm256_castps256_ps128(vmax);
+    let m4 = _mm_max_ps(lo128, hi128);
+    let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 0x01));
+    let max_abs = _mm_cvtss_f32(m1);
+
+    let raw_scale = if max_abs > 0.0 {
+        (max_abs / 7.0).max(1e-30)
+    } else {
+        1.0
+    };
+    let (scale_bf16, eff_scale) = if BF16_SCALE {
+        let bf = f32_to_bf16_bits(raw_scale);
+        (bf, f32::from_bits((bf as u32) << 16).max(1e-30))
+    } else {
+        (0u16, raw_scale)
+    };
+    let inv_scale_v = _mm256_set1_ps(1.0 / eff_scale);
+    let lo_clamp = _mm256_set1_ps(-8.0);
+    let hi_clamp = _mm256_set1_ps(7.0);
+    // 0.5 - 2^-25: matches Rust f32::round() (round-half-away-from-zero) for all values in [-8.0, 7.0].
+    let half_down = _mm256_set1_ps(f32::from_bits(0x3EFF_FFFF));
+    let bias8 = _mm256_set1_epi32(8);
+    let nibble_mul = _mm_set1_epi16(0x1001);
+
+    let dst_ptr = out_packed.as_mut_ptr();
+    for chunk in 0..4 {
+        let a_scaled = _mm256_mul_ps(vals[chunk * 2], inv_scale_v);
+        let a_clamped = _mm256_min_ps(_mm256_max_ps(a_scaled, lo_clamp), hi_clamp);
+        let a_round_off = _mm256_or_ps(_mm256_and_ps(a_clamped, sign_bit), half_down);
+        let qa = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_add_ps(a_clamped, a_round_off)), bias8);
+
+        let b_scaled = _mm256_mul_ps(vals[chunk * 2 + 1], inv_scale_v);
+        let b_clamped = _mm256_min_ps(_mm256_max_ps(b_scaled, lo_clamp), hi_clamp);
+        let b_round_off = _mm256_or_ps(_mm256_and_ps(b_clamped, sign_bit), half_down);
+        let qb = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_add_ps(b_clamped, b_round_off)), bias8);
+
+        let p16 = _mm256_packus_epi32(qa, qb);
+        let p16_ord = _mm256_permute4x64_epi64(p16, 0xD8);
+        let u8_16 = _mm_packus_epi16(
+            _mm256_castsi256_si128(p16_ord),
+            _mm256_extracti128_si256(p16_ord, 1),
+        );
+        let nib16 = _mm_maddubs_epi16(u8_16, nibble_mul);
+        let packed8 = _mm_packus_epi16(nib16, nib16);
+        // SAFETY: out_packed has 32 bytes; chunk * 8 + 8 <= 32.
+        unsafe { _mm_storel_epi64(dst_ptr.add(chunk * 8) as *mut __m128i, packed8) };
+    }
+
+    (scale_bf16, eff_scale)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_group64_avx2(group_bf16: &[u8], out_packed: &mut [u8]) -> f32 {
+    unsafe { quantize_group64_avx2_core::<false>(group_bf16, out_packed).1 }
+}
+
+/// Quantizes one 64-weight BF16 group (`128` bytes -> `32` packed nibble bytes) using BF16-rounded
+/// scale (round-to-nearest-even), returning `(scale_bf16_bits, eff_scale_f32)`.
+#[inline]
+pub fn quantize_group64_bf16scale(
+    group_bf16: &[u8],
+    out_packed: &mut [u8],
+    use_avx2: bool,
+) -> (u16, f32) {
+    assert_eq!(group_bf16.len(), 128);
+    assert_eq!(out_packed.len(), 32);
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is runtime-verified above; slice lengths are 128 and 32.
+        return unsafe { quantize_group64_avx2_core::<true>(group_bf16, out_packed) };
+    }
+    let _ = use_avx2;
+    quantize_group64_scalar_core::<true>(group_bf16, out_packed)
+}
+
 impl Q4Matrix {
     /// Quantizes a row-major BF16 weight matrix `[out_dim, in_dim]` into `Q4_G64`.
     pub fn from_bf16_bytes(raw_bf16: &[u8], out_dim: usize, in_dim: usize) -> Option<Self> {
-        if !in_dim.is_multiple_of(Q4_GROUP_SIZE) || raw_bf16.len() < out_dim * in_dim * 2 {
+        if !in_dim.is_multiple_of(Q4_GROUP_SIZE) {
+            return None;
+        }
+        let required_bytes = out_dim.checked_mul(in_dim)?.checked_mul(2)?;
+        if raw_bf16.len() < required_bytes {
             return None;
         }
         let groups_per_row = in_dim / Q4_GROUP_SIZE;
         let packed_per_row = in_dim / 2;
-        let mut packed = vec![0u8; out_dim * packed_per_row];
-        let mut scales = vec![0.0f32; out_dim * groups_per_row];
-
-        for row in 0..out_dim {
-            let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
-            let row_packed = &mut packed[row * packed_per_row..(row + 1) * packed_per_row];
-            let row_scales = &mut scales[row * groups_per_row..(row + 1) * groups_per_row];
-
-            for g in 0..groups_per_row {
-                let base = g * Q4_GROUP_SIZE;
-                let mut max_abs = 0.0f32;
-                for k in 0..Q4_GROUP_SIZE {
-                    let b = (base + k) * 2;
-                    let vf = bf16_bytes_to_f32(row_bytes[b], row_bytes[b + 1]);
-                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
-                    if v > max_abs {
-                        max_abs = v;
-                    }
-                }
-                let scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let inv_scale = 1.0 / scale;
-                row_scales[g] = scale;
-
-                for pair in 0..(Q4_GROUP_SIZE / 2) {
-                    let b0 = (base + pair * 2) * 2;
-                    let b1 = (base + pair * 2 + 1) * 2;
-                    let v0_raw = bf16_bytes_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1_raw = bf16_bytes_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
-                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
-                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
-                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
-                }
-            }
+        if out_dim == 0 || in_dim == 0 {
+            return Some(Self {
+                out_dim,
+                in_dim,
+                packed: Vec::new(),
+                scales: Vec::new(),
+            });
         }
+        let mut packed = vec![0u8; out_dim.checked_mul(packed_per_row)?];
+        let mut scales = vec![0.0f32; out_dim.checked_mul(groups_per_row)?];
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        use rayon::prelude::*;
+        packed
+            .par_chunks_mut(packed_per_row)
+            .zip(scales.par_chunks_mut(groups_per_row))
+            .enumerate()
+            .for_each(|(row, (row_packed, row_scales))| {
+                let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
+                for g in 0..groups_per_row {
+                    let group_in = &row_bytes[g * 128..(g + 1) * 128];
+                    let group_out = &mut row_packed[g * 32..(g + 1) * 32];
+                    #[cfg(target_arch = "x86_64")]
+                    let scale = if use_avx2 {
+                        // SAFETY: AVX2 is runtime-verified above; slice lengths are exactly 128 and 32.
+                        unsafe { quantize_group64_avx2(group_in, group_out) }
+                    } else {
+                        quantize_group64_scalar(group_in, group_out)
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let scale = quantize_group64_scalar(group_in, group_out);
+                    row_scales[g] = scale;
+                }
+            });
 
         Some(Self {
             out_dim,
@@ -591,4 +770,110 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_quantize_group64_avx2_bit_exact_parity() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut test_groups: Vec<[u16; 64]> = Vec::new();
+        // 1. All zeros and signed -0.0
+        test_groups.push([0x0000u16; 64]);
+        test_groups.push([0x8000u16; 64]);
+        // 2. Non-finite (NaN, +Inf, -Inf) mixed with normal values
+        let mut nonfinite = [0x3F80u16; 64]; // 1.0
+        nonfinite[0] = 0x7F80; // +Inf
+        nonfinite[1] = 0xFF80; // -Inf
+        nonfinite[2] = 0x7FC0; // qNaN
+        nonfinite[3] = 0xFFC1; // -qNaN
+        nonfinite[4] = 0x8000; // -0.0
+        nonfinite[5] = 0xBF80; // -1.0
+        test_groups.push(nonfinite);
+        // 3. Exact tie-breaking and half-step boundaries (scale = 1.0 via max_abs = 7.0)
+        let mut ties = [0u16; 64];
+        let special_f32: &[f32] = &[
+            7.0, -7.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5, 4.5, -4.5, 5.5, -5.5,
+            6.5, -6.5, 0.49999997, -0.49999997, 0.49609375, -0.49609375, 0.50390625,
+            -0.50390625, 6.96875, -6.96875, -0.0, 0.0, 1e-30, -1e-30,
+        ];
+        for (i, &val) in special_f32.iter().enumerate() {
+            ties[i] = (val.to_bits() >> 16) as u16;
+        }
+        test_groups.push(ties);
+        // 3b. All-subnormal groups (0x0001..=0x0080) where un-clamped 1/scale would be +inf
+        let mut sub_lo = [0u16; 64];
+        sub_lo[0] = 0x0001;
+        sub_lo[1] = 0x8001;
+        sub_lo[2] = 0x007F;
+        sub_lo[3] = 0x0080;
+        test_groups.push(sub_lo);
+        test_groups.push([0x0001u16; 64]);
+        test_groups.push([0x0080u16; 64]);
+        // 4. Deterministic pseudo-random groups across scales including subnormals & extreme magnitudes
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..256 {
+            let mut g = [0u16; 64];
+            for slot in &mut g {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *slot = (seed >> 48) as u16;
+            }
+            test_groups.push(g);
+        }
+
+        for (idx, group_u16) in test_groups.iter().enumerate() {
+            let mut raw = [0u8; 128];
+            for (i, &bits) in group_u16.iter().enumerate() {
+                raw[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+            let mut out_scalar = [0u8; 32];
+            let mut out_avx2 = [0u8; 32];
+            let s_scalar = quantize_group64_scalar(&raw, &mut out_scalar);
+            let s_avx2 = unsafe { quantize_group64_avx2(&raw, &mut out_avx2) };
+            assert_eq!(
+                s_scalar.to_bits(),
+                s_avx2.to_bits(),
+                "scale mismatch on group {idx}: scalar={s_scalar} avx2={s_avx2}"
+            );
+            assert_eq!(
+                out_scalar, out_avx2,
+                "packed nibble mismatch on group {idx}"
+            );
+            let mut out_bf_s = [0u8; 32];
+            let mut out_bf_a = [0u8; 32];
+            let (bf_s, ef_s) = quantize_group64_scalar_core::<true>(&raw, &mut out_bf_s);
+            let (bf_a, ef_a) = unsafe { quantize_group64_avx2_core::<true>(&raw, &mut out_bf_a) };
+            assert_eq!(bf_s, bf_a, "bf16 scale mismatch on group {idx}");
+            assert_eq!(
+                ef_s.to_bits(),
+                ef_a.to_bits(),
+                "bf16 eff_scale mismatch on group {idx}"
+            );
+            assert_eq!(
+                out_bf_s, out_bf_a,
+                "bf16 packed nibble mismatch on group {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_q4_from_bf16_bytes_edge_dims() {
+        // in_dim == 0 and out_dim == 0 must not panic in rayon::par_chunks_mut(0)
+        let empty_in = Q4Matrix::from_bf16_bytes(&[], 4, 0).expect("in_dim=0");
+        assert_eq!(empty_in.out_dim, 4);
+        assert_eq!(empty_in.in_dim, 0);
+        assert!(empty_in.packed.is_empty());
+        assert!(empty_in.scales.is_empty());
+
+        let empty_out = Q4Matrix::from_bf16_bytes(&[], 0, 64).expect("out_dim=0");
+        assert_eq!(empty_out.out_dim, 0);
+        assert_eq!(empty_out.in_dim, 64);
+        assert!(empty_out.packed.is_empty());
+        assert!(empty_out.scales.is_empty());
+
+        // Overflowing dimensions must return None cleanly instead of wrapping/panicking
+        assert!(Q4Matrix::from_bf16_bytes(&[], usize::MAX, 64).is_none());
+        assert!(Q4Matrix::from_bf16_bytes(&[], 64, usize::MAX - 63).is_none());
+    }
 }
+

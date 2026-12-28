@@ -122,22 +122,7 @@ impl Drop for DeviceBuf {
     }
 }
 
-/// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
-#[cfg(feature = "cuda")]
-#[inline]
-pub fn f32_to_bf16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let exp = (bits >> 23) & 0xFF;
-    if exp == 0xFF {
-        return if (bits & 0x007F_FFFF) != 0 {
-            ((bits >> 16) as u16) | 0x0040
-        } else {
-            (bits >> 16) as u16
-        };
-    }
-    let lsb = (bits >> 16) & 1;
-    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
-}
+pub use oktin_quant::quant::f32_to_bf16_bits;
 
 /// Symmetric group-wise Q4 (group_size = 64) quantizer for BF16 weight bytes `[out_dim, in_dim]`.
 /// Returns `(packed_u8, scales_f32)` with scales pre-rounded to BF16 (round-to-nearest-even) so
@@ -148,18 +133,25 @@ pub fn quantize_bf16_to_q4_g64(
     out_dim: usize,
     in_dim: usize,
 ) -> (Vec<u8>, Vec<f32>) {
+    if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(64) {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(required) = out_dim.checked_mul(in_dim).and_then(|v| v.checked_mul(2)) else {
+        return (Vec::new(), Vec::new());
+    };
+    if raw_bf16.len() < required {
+        return (Vec::new(), Vec::new());
+    }
     let groups_per_row = in_dim / 64;
     let packed_per_row = in_dim / 2;
     let mut packed = vec![0u8; out_dim * packed_per_row];
     let mut scales = vec![0.0f32; out_dim * groups_per_row];
 
-    let bf16_to_f32 = |lo: u8, hi: u8| -> f32 {
-        let bits = (u16::from_le_bytes([lo, hi]) as u32) << 16;
-        f32::from_bits(bits)
-    };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
 
-    // Parallelize row quantization across physical CPU cores to slash cold-start latency
-    // on larger models (3B/7B+).
     use rayon::prelude::*;
     packed
         .par_chunks_mut(packed_per_row)
@@ -168,33 +160,11 @@ pub fn quantize_bf16_to_q4_g64(
         .for_each(|(row, (row_packed, row_scales))| {
             let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
             for g in 0..groups_per_row {
-                let base = g * 64;
-                let mut max_abs = 0.0f32;
-                for k in 0..64 {
-                    let b = (base + k) * 2;
-                    let vf = bf16_to_f32(row_bytes[b], row_bytes[b + 1]);
-                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
-                    if v > max_abs {
-                        max_abs = v;
-                    }
-                }
-                let raw_scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let scale_bf16 = f32_to_bf16_bits(raw_scale);
-                let eff_scale = f32::from_bits((scale_bf16 as u32) << 16).max(1e-30);
-                let inv_scale = 1.0 / eff_scale;
+                let group_in = &row_bytes[g * 128..(g + 1) * 128];
+                let group_out = &mut row_packed[g * 32..(g + 1) * 32];
+                let (_, eff_scale) =
+                    oktin_quant::quant::quantize_group64_bf16scale(group_in, group_out, use_avx2);
                 row_scales[g] = eff_scale;
-
-                for pair in 0..32 {
-                    let b0 = (base + pair * 2) * 2;
-                    let b1 = (base + pair * 2 + 1) * 2;
-                    let v0_raw = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1_raw = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
-                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
-                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
-                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
-                }
             }
         });
     (packed, scales)
@@ -219,8 +189,19 @@ pub fn quantize_bf16_to_q4_g64_into(
     in_dim: usize,
     staging: &mut Q4UploadStaging,
 ) -> bool {
-    if !in_dim.is_multiple_of(64) || raw_bf16.len() != out_dim * in_dim * 2 {
+    if !in_dim.is_multiple_of(64) {
         return false;
+    }
+    let Some(expected_bytes) = out_dim.checked_mul(in_dim).and_then(|v| v.checked_mul(2)) else {
+        return false;
+    };
+    if raw_bf16.len() != expected_bytes {
+        return false;
+    }
+    if out_dim == 0 || in_dim == 0 {
+        staging.packed.clear();
+        staging.scales_bf16.clear();
+        return true;
     }
     let groups_per_row = in_dim / 64;
     let packed_per_row = in_dim / 2;
@@ -230,8 +211,10 @@ pub fn quantize_bf16_to_q4_g64_into(
         .scales_bf16
         .resize(out_dim * scales_bytes_per_row, 0);
 
-    let bf16_to_f32 =
-        |lo: u8, hi: u8| -> f32 { f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16) };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
 
     use rayon::prelude::*;
     staging
@@ -242,33 +225,11 @@ pub fn quantize_bf16_to_q4_g64_into(
         .for_each(|(row, (row_packed, row_scales))| {
             let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
             for g in 0..groups_per_row {
-                let base = g * 64;
-                let mut max_abs = 0.0f32;
-                for k in 0..64 {
-                    let b = (base + k) * 2;
-                    let vf = bf16_to_f32(row_bytes[b], row_bytes[b + 1]);
-                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
-                    if v > max_abs {
-                        max_abs = v;
-                    }
-                }
-                let raw_scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let scale_bf16 = f32_to_bf16_bits(raw_scale);
+                let group_in = &row_bytes[g * 128..(g + 1) * 128];
+                let group_out = &mut row_packed[g * 32..(g + 1) * 32];
+                let (scale_bf16, _) =
+                    oktin_quant::quant::quantize_group64_bf16scale(group_in, group_out, use_avx2);
                 row_scales[g * 2..g * 2 + 2].copy_from_slice(&scale_bf16.to_le_bytes());
-                let eff_scale = f32::from_bits((scale_bf16 as u32) << 16).max(1e-30);
-                let inv_scale = 1.0 / eff_scale;
-
-                for pair in 0..32 {
-                    let b0 = (base + pair * 2) * 2;
-                    let b1 = (base + pair * 2 + 1) * 2;
-                    let v0_raw = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1_raw = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
-                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
-                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
-                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
-                }
             }
         });
     true
