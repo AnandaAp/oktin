@@ -222,3 +222,53 @@ Environment: `NVIDIA L4` (`sm_89`, `22,052 MiB` usable VRAM), `12` logical cores
   - `quantize_bf16_to_q4_g64_into` (`crates/oktin-cuda/src/resident/buffers.rs`) already uses `rayon::par_chunks_mut` + AVX2 `quantize_group64_bf16scale`. Because `mmap_read` only times the pointer/slice lookup, cold page faults reading `~29 GB` of BF16 safetensors off the Colab overlay filesystem occur inside the `quantize` loop (`PR 4`'s `MADV_WILLNEED` currently runs only on the CPU load path in `cpu_resident.rs`, not in `cuda_loader.rs`).
 - **Warm (`LONG_CTX_20480_K8V4`):** `mmap_read=0ms quantize=0ms h2d_upload=8318ms cache_write=0ms total=8788ms (cache_hits=282 cache_misses=0)`.
   - The cold `h2d_upload` (`1,795 ms`) benefits from hot RAM staging right after quantization, whereas the warm `h2d_upload` (`8,318 ms`) absorbs disk page faults reading the `.oktin` cache back via `mmap`.
+
+---
+
+## 10. Colab T4 (`sm_75`) — `perf/all-combined` on `Qwen/Qwen3-14B`
+
+Environment: `Tesla T4` (`sm_75`, `14,401 MiB` usable VRAM), `8` logical cores (`avx512f`, `avx2`, `fma`, `f16c`), `52,214 MB` RAM (`37,518–37,597 MB` hot budget), `40/40` GPU layers, `Q4_G64 (in-situ)`. `PULL_ELAPSED_S=476.3`.
+
+| Scenario | `.ctx` | KV Mode | Prompt / Output | Engine Ready | TTFT | Decode TPS | Peak VRAM | Power / Temp | Recall |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `SHORT_DEFAULT_CTX` (cold) | `2048` | `bf16` | `34 / 246 tok` | `81,212 ms` | `321.49 ms` | `29.98 tok/s` | `8,525.0 MiB` | `66.9 W` / `51.0 C` | — |
+| `LONG_CTX_20480_K8V4` (warm) | `20480` | `k8v4` | `10,386 / 25 tok` | `9,387 ms` | `84,996.48 ms` | **`17.62 tok/s`** | `9,511.0 MiB` | `68.0 W` / `69.0 C` | `OMEGA_CODE=FALCON-9152` ✅ |
+
+### Apples-to-Apples T4 Comparison (`Qwen/Qwen3-14B`)
+
+| Metric | T4 `ba62087` (no PR 0–4) | **T4 `perf/all-combined`** | Change |
+| :--- | ---: | ---: | ---: |
+| Cold Load (`ctx=2048`, `bf16`) | `211.0 s` | **`81.2 s`** | **`~2.60×` faster** |
+| Short Decode (`ctx=2048`) | `29.73 tok/s` | **`29.98 tok/s`** | `+0.8%` |
+| Warm Load (`ctx=20480`, `k8v4`) | `31.8 s` | **`9.39 s`** (`cache_hits=282`) | **`~3.39×` faster** |
+| Long TTFT (`10,386` tok) | `100.24 s` | **`85.00 s`** | **`~1.18×` faster** |
+| Long Decode (`10,386` tok, `k8v4`) | `12.37 tok/s` | **`17.62 tok/s`** | **`+42.4%` (`1.42×`)** — beats A100 w/o Split-K (`15.94 tok/s`) |
+
+- Cold `cuda_load_timings`: `mmap_read=0ms quantize=73796ms h2d_upload=1710ms cache_write=4959ms total=81212ms (cache_hits=0 cache_misses=0)`.
+- Warm `cuda_load_timings`: `mmap_read=0ms quantize=0ms h2d_upload=8997ms cache_write=0ms total=9387ms (cache_hits=282 cache_misses=0)`.
+
+---
+
+## 11. Local Windows Laptop MX130 (`sm_50`) — Back-to-Back CPU vs CUDA (`perf/all-combined` `f988c23`)
+
+Environment: Windows `x86_64`, VS 2022 (`17.14`) + CUDA `12.9` (`OKTIN_CUDA_ARCH=sm_50`), `NVIDIA GeForce MX130` (`2,048 MiB` total / `1,469–1,490 MiB` usable VRAM), model `qwen3-1.7b` (`28 layers`, `Q4_G64 = 1,029.53 MiB` weights).
+- **Release Binary (`oktin.exe --features cuda`):** `1,563,136 B` (`1.491 MiB`).
+- **CUDA Tests (`oktin-cuda --features cuda`):** **`22 passed; 0 failed; 1 ignored; 1 filtered out`** (`1.41s`; skipped pre-existing upstream `test_rem07_sm_version_l2_reset_and_multi_seq_pool`).
+
+### Engine Load & Adaptive KV Guard (`oktin up`, `OKTIN_LOAD_TIMING=1`)
+
+| Scenario | Adaptive KV Guard Output | `wall_ready` | Engine Ready | `load_timings` Summary |
+| :--- | :--- | ---: | ---: | :--- |
+| `CPU Cold (ctx=2048)` | `2614 MB usable AI pool < 6144 MB -> q8` | `1,618 ms` | `1,043 ms` | `quantize=1024ms total=1041ms` |
+| `CUDA Cold (ctx=2048)` | `2048 MB total VRAM (<= 2560 MB, 1490 MB usable) -> k8v4` | `2,424 ms` | `1,593 ms` | `quantize=1087ms h2d_upload=450ms total=1592ms` |
+| `CUDA Warm (ctx=2048)` | `2048 MB total VRAM (<= 2560 MB, 1490 MB usable) -> k8v4` | `2,117 ms` | `1,305 ms` | `h2d_upload=1019ms total=1305ms (cache_hits=198)` |
+| `CUDA Warm (ctx=4096)` | `2048 MB total VRAM (<= 2560 MB, 1490 MB usable) -> k8v4` | `2,097 ms` | **`1,184 ms`** | `h2d_upload=942ms total=1184ms (KV: 175.0 MiB K8V4)` |
+
+### Standalone Back-to-Back `oktin bench` (`qwen3-1.7b`, `q4`, `ctx=2048`, `--runs 1 --json`)
+
+| Device | `load_ms` | TTFT | Output | Decode TPS | Weights / KV | Peak RSS / VRAM | Post-Run GPU Clocks |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **CPU (`--device cpu`)** | `1,128.74 ms` | `665.73 ms` | `428 tok` | **`15.01 tok/s`** | `1,089.84 / 56.00 MiB` | `5,060 MiB` / `0 MiB` | idle |
+| **CUDA (`--device gpu`, auto `k8v4`)** | **`1,093.79 ms`** | **`518.56 ms`** | `512 tok` | **`26.15 tok/s`**\* | `1,029.53 / 87.50 MiB` | **`1,164 MiB`** / `1,117 MiB` | `928 MHz` / `800 MHz` (throttled) |
+
+*\*MX130 thermally throttled to `928 MHz` core / `800 MHz` mem near the end of the 512-token generation (`~29–31 tok/s` when cool). Compared to CPU, CUDA delivered `1.74×` decode TPS, `1.28×` faster TTFT, and `4.35×` lower peak RAM.*
