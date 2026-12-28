@@ -187,6 +187,9 @@ version = "0.1.4"
 [[package]]
 name = "oktin-quant"
 version = "0.1.4"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "oktin-rocm"
