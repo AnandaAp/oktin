@@ -259,16 +259,6 @@ impl Q4CacheMmap {
         self.entries.is_empty()
     }
 
-    /// Advises the OS to asynchronously prefetch mmap backing pages for a cached tensor.
-    pub fn advise_will_need(&self, name: &str) {
-        if let Some(s) = self.entries.get(name) {
-            let end = s.scales_offset.saturating_add(s.scales_len);
-            let len = end.saturating_sub(s.q4_offset);
-            let _ =
-                crate::apply_mmap_advice(&self.mmap, s.q4_offset, len, crate::AdviceHint::WillNeed);
-        }
-    }
-
     /// Advises the OS to drop mmap backing pages for a single cached tensor after copy/upload.
     pub fn advise_dont_need(&self, name: &str) {
         if let Some(s) = self.entries.get(name) {
