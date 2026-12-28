@@ -123,7 +123,9 @@ impl ResidentCudaEngine {
                     .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
 
                 match self.kv_quant {
-                    oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
+                    oktin_protocol::KvMode::K8V4
+                    | oktin_protocol::KvMode::Turbo
+                    | oktin_protocol::KvMode::Affine4 => {
                         chk(oktin_rope_kv_append_k8v4_batch(
                             self.d_q.as_f32_ptr(),
                             self.d_k.as_f32_ptr(),
@@ -158,7 +160,7 @@ impl ResidentCudaEngine {
                             scale,
                         ))?;
                     }
-                    oktin_protocol::KvMode::Q8 => {
+                    oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
                         chk(oktin_rope_kv_append_q8_batch(
                             self.d_q.as_f32_ptr(),
                             self.d_k.as_f32_ptr(),

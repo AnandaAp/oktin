@@ -106,10 +106,20 @@ impl BpeTokenizer {
                     if let (Some(id), Some(content)) = (id, content) {
                         vocab_to_id.insert(content.to_string(), id);
                         match content {
-                            "<|im_start|>" | "<s>" | "<|begin_of_text|>" => bos_token_id = Some(id),
+                            "<|im_start|>" | "<s>" | "<|begin_of_text|>" | "<bos>"
+                                if bos_token_id.is_none() =>
+                            {
+                                bos_token_id = Some(id);
+                            }
                             "<|im_end|>" | "<|endoftext|>" | "</s>" | "<|end_of_text|>"
-                            | "<eos>" => eos_token_id = Some(id),
-                            "<|pad|>" | "<pad>" => pad_token_id = Some(id),
+                            | "<eos>" | "<|eot_id|>" | "<end_of_turn>" | "<|end|>"
+                                if eos_token_id.is_none() =>
+                            {
+                                eos_token_id = Some(id);
+                            }
+                            "<|pad|>" | "<pad>" if pad_token_id.is_none() => {
+                                pad_token_id = Some(id);
+                            }
                             _ => {}
                         }
                     }
@@ -130,20 +140,43 @@ impl BpeTokenizer {
 
         let mut insert_piece = |id: u32, piece: &str, extra_flags: u8| -> Result<(), String> {
             let mut flags = extra_flags;
-            if piece.starts_with("<|") && piece.ends_with("|>") {
+            if (piece.starts_with("<|") && piece.ends_with("|>"))
+                || matches!(
+                    piece,
+                    "<start_of_turn>"
+                        | "<end_of_turn>"
+                        | "<bos>"
+                        | "<eos>"
+                        | "<s>"
+                        | "</s>"
+                        | "<pad>"
+                )
+            {
                 flags |= TOKEN_FLAG_SPECIAL;
             }
             if Some(id) == eos_token_id {
                 flags |= TOKEN_FLAG_EOS;
             }
             scratch.clear();
-            for ch in piece.chars() {
-                if uses_gpt2_space && let Some(b) = gpt2_char_to_byte(ch) {
-                    scratch.push(b);
-                    continue;
+            if piece.len() == 6
+                && piece.starts_with("<0x")
+                && piece.ends_with('>')
+                && let Ok(byte) = u8::from_str_radix(&piece[3..5], 16)
+            {
+                scratch.push(byte);
+            } else {
+                for ch in piece.chars() {
+                    if !uses_gpt2_space && ch == '▁' {
+                        scratch.push(b' ');
+                        continue;
+                    }
+                    if uses_gpt2_space && let Some(b) = gpt2_char_to_byte(ch) {
+                        scratch.push(b);
+                        continue;
+                    }
+                    let mut buf = [0u8; 4];
+                    scratch.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
-                let mut buf = [0u8; 4];
-                scratch.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             }
             let off = piece_bytes.len();
             if off >= u32::MAX as usize {
@@ -356,18 +389,14 @@ impl BpeTokenizer {
     }
 
     pub fn decode(&self, tokens: &[u32]) -> String {
-        let uses_gpt2_space = self.uses_gpt2_space;
         let mut raw_bytes = Vec::with_capacity(tokens.len().saturating_mul(6));
-        for (i, &tok) in tokens.iter().enumerate() {
+        for &tok in tokens {
             if Some(tok) == self.eos_token_id {
                 break;
             }
             if let Some((bytes, flags)) = self.token_raw_bytes(tok) {
                 if (flags & (TOKEN_FLAG_SPECIAL | TOKEN_FLAG_EOS)) != 0 {
                     continue;
-                }
-                if !uses_gpt2_space && i > 0 {
-                    raw_bytes.push(b' ');
                 }
                 raw_bytes.extend_from_slice(bytes);
             }
@@ -407,10 +436,22 @@ impl BpeTokenizer {
             "<|start_header_id|>",
             "<|end_header_id|>",
             "<|eot_id|>",
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|pad|>",
+            "<pad>",
+            "<bos>",
+            "<eos>",
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "<｜User｜>",
+            "<｜Assistant｜>",
         ];
 
         while !remaining.is_empty() {
-            let mut earliest = None;
+            let mut earliest: Option<(usize, &str)> = None;
             for &sp in SPECIALS {
                 if !self.vocab_to_id.contains_key(sp) {
                     continue;
@@ -418,7 +459,11 @@ impl BpeTokenizer {
                 if let Some(pos) = remaining.find(sp) {
                     match earliest {
                         None => earliest = Some((pos, sp)),
-                        Some((cur_pos, _)) if pos < cur_pos => earliest = Some((pos, sp)),
+                        Some((cur_pos, cur_sp))
+                            if pos < cur_pos || (pos == cur_pos && sp.len() > cur_sp.len()) =>
+                        {
+                            earliest = Some((pos, sp));
+                        }
                         _ => {}
                     }
                 }
