@@ -485,7 +485,11 @@ impl LadderMatrix {
     /// Preconditions: `row < self.out_dim` and `x.len() >= self.in_dim` (`in_dim` multiple of 64).
     /// Non-finite group scales (`NaN`/`±Inf`) are skipped (contributing `0.0`).
     pub fn dot_row(&self, row: usize, x: &[f32]) -> f32 {
-        debug_assert!(row < self.out_dim && x.len() >= self.in_dim);
+        debug_assert!(
+            row < self.out_dim
+                && x.len() >= self.in_dim
+                && self.in_dim.is_multiple_of(LADDER_GROUP_SIZE)
+        );
         let gpr = self.in_dim / LADDER_GROUP_SIZE;
         let bpb = self.tier.block_bytes();
         let row_base = row * gpr * bpb;
@@ -543,7 +547,8 @@ fn unpack_q6_g64(data: &[u8; 48]) -> [i8; LADDER_GROUP_SIZE] {
 #[inline(always)]
 fn unpack_q5_g64(data: &[u8; 40]) -> [i8; LADDER_GROUP_SIZE] {
     let mut out = [0i8; LADDER_GROUP_SIZE];
-    let hi_bits = u64::from_le_bytes(*data.last_chunk::<8>().unwrap_or(&[0u8; 8]));
+    let &[.., h0, h1, h2, h3, h4, h5, h6, h7] = data;
+    let hi_bits = u64::from_le_bytes([h0, h1, h2, h3, h4, h5, h6, h7]);
     for (i, &b) in data[..32].iter().enumerate() {
         let idx0 = i * 2;
         let idx1 = idx0 + 1;
@@ -674,7 +679,7 @@ unsafe fn dot_ladder_row_avx2(tier: QuantTier, row_bytes: &[u8], x_row: &[f32]) 
 /// No alignment is required for either `q` or `x`.
 ///
 /// # Safety
-/// Caller must guarantee AVX2+FMA support, `q` readable for 64 `i8` bytes, and `x` readable for 64 `f32` elements.
+/// Caller must guarantee AVX2+FMA support, `q` readable for 64 initialized `i8` bytes, and `x` readable for 64 initialized `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
@@ -1182,9 +1187,12 @@ mod tests {
             m.blocks[r1_base..r1_base + 2].copy_from_slice(&nan_f16);
             m.blocks[r1_base + bpb..r1_base + bpb + 2].copy_from_slice(&pinf_f16);
             m.blocks[r1_base + 2 * bpb..r1_base + 2 * bpb + 2].copy_from_slice(&ninf_f16);
-            // Subnormal f16 scale (0x0001) in row 2 group 0.
+            // Dedicated all-subnormal f16 scale (0x0001) row 2 so FTZ is not masked by normal groups.
             let r2_base = 2 * gpr * bpb;
-            m.blocks[r2_base..r2_base + 2].copy_from_slice(&1u16.to_le_bytes());
+            for g in 0..gpr {
+                m.blocks[r2_base + g * bpb..r2_base + g * bpb + 2]
+                    .copy_from_slice(&1u16.to_le_bytes());
+            }
 
             let mut row_buf = vec![0.0f32; in_dim];
             for r in 0..out_dim {
@@ -1193,54 +1201,63 @@ mod tests {
                 let got = m.dot_row(r, &x);
                 let row_bytes = &m.blocks[r * gpr * bpb..(r + 1) * gpr * bpb];
                 let scalar_got = dot_ladder_row_scalar(tier, row_bytes, &x);
-                if r == 1 {
-                    assert!(ref_dot.abs() > 0.0, "{tier:?} row 1 unexpectedly zero");
+                if r == 1 || r == 2 {
+                    assert!(ref_dot.abs() > 0.0, "{tier:?} row {r} unexpectedly zero");
                 }
                 assert!(got.is_finite(), "{tier:?} row={r} non-finite");
+                let tol = if r == 2 {
+                    1e-3 * ref_dot.abs()
+                } else {
+                    1e-3 * (1.0 + ref_dot.abs())
+                };
                 assert!(
-                    (got - ref_dot).abs() <= 1e-3 * (1.0 + ref_dot.abs()),
+                    (got - ref_dot).abs() <= tol,
                     "{tier:?} row={r}: got={got} ref={ref_dot}"
                 );
                 assert!(
-                    (got - scalar_got).abs() <= 1e-3 * (1.0 + scalar_got.abs()),
+                    (got - scalar_got).abs() <= tol,
                     "{tier:?} row={r}: got={got} scalar={scalar_got}"
                 );
             }
-            // Zero block row produces exact 0.0 on both SIMD and scalar paths.
+            // Zero block row produces exact 0.0 on both scalar and AVX2 paths.
             let zero_row = vec![0u8; gpr * bpb];
             assert_eq!(dot_ladder_row_scalar(tier, &zero_row, &x), 0.0);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA verified above; `zero_row` has `gpr * bpb` bytes.
+                assert_eq!(unsafe { dot_ladder_row_avx2(tier, &zero_row, &x) }, 0.0);
+            }
         }
 
-        // Raw bit-bleed unpack checks (0x00, 0xFF, 0xAA, 0x55) covering Q6 -32 / Q5 -16 extremes.
+        // Raw bit-bleed unpack checks (0x00, 0xFF, 0xAA, 0x55) with independent literal expectations.
         for pat in [0x00u8, 0xFF, 0xAA, 0x55] {
             let mut b6 = [pat; 50];
             b6[0..2].copy_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
             let q6 = unpack_q6_g64((&b6[2..50]).try_into().unwrap());
-            let s6 = f16_bits_to_f32(u16::from_le_bytes([b6[0], b6[1]])) / 31.0;
-            let d6 = dequantize_block(QuantTier::Q6G64, &b6).unwrap();
-            for i in 0..LADDER_GROUP_SIZE {
-                assert_eq!((q6[i] as f32) * s6, d6[i]);
-            }
-            if pat == 0x00 {
-                assert!(q6.iter().all(|&v| v == -32));
-            }
-            if pat == 0xFF {
-                assert!(q6.iter().all(|&v| v == 31));
-            }
+            let expect_q6 = match pat {
+                0x00 => -32i8,
+                0xFF => 31,
+                0xAA => 10,
+                0x55 => -11,
+                _ => unreachable!(),
+            };
+            assert!(q6.iter().all(|&v| v == expect_q6), "q6 pat={pat:#x}");
 
             let mut b5 = [pat; 42];
             b5[0..2].copy_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
             let q5 = unpack_q5_g64((&b5[2..42]).try_into().unwrap());
-            let s5 = f16_bits_to_f32(u16::from_le_bytes([b5[0], b5[1]])) / 15.0;
-            let d5 = dequantize_block(QuantTier::Q5G64, &b5).unwrap();
-            for i in 0..LADDER_GROUP_SIZE {
-                assert_eq!((q5[i] as f32) * s5, d5[i]);
-            }
-            if pat == 0x00 {
-                assert!(q5.iter().all(|&v| v == -16));
-            }
-            if pat == 0xFF {
-                assert!(q5.iter().all(|&v| v == 15));
+            let (exp_even, exp_odd) = match pat {
+                0x00 => (-16i8, -16i8),
+                0xFF => (15, 15),
+                0xAA => (-6, 10),
+                0x55 => (5, -11),
+                _ => unreachable!(),
+            };
+            for (i, &v) in q5.iter().enumerate() {
+                let want = if i % 2 == 0 { exp_even } else { exp_odd };
+                assert_eq!(v, want, "q5 pat={pat:#x} i={i}");
             }
         }
 
