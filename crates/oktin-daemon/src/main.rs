@@ -225,23 +225,35 @@ fn cmd_up(args: &[String]) {
     }
     #[cfg(feature = "cuda")]
     if explicit_kv_quant.is_none() {
-        let pool_mb = if device_mode != DeviceMode::Cpu {
+        let is_gpu = device_mode != DeviceMode::Cpu;
+        let (total_vram_mb, usable_vram_mb, pool_mb) = if is_gpu {
             let gpu = CudaDeviceInfo::detect();
             let usable = VramBudget::from_info(&gpu, 512).usable_vram_mb;
-            if usable > 0 {
+            let pool = if usable > 0 {
                 usable
             } else {
                 gpu.total_vram_mb
-            }
+            };
+            (gpu.total_vram_mb, usable, pool)
         } else {
-            profile.budget.hot_ram_budget_mb
+            (0, 0, profile.budget.hot_ram_budget_mb)
         };
-        if pool_mb < 6144 {
-            kv_quant = oktin_protocol::KvMode::Q8;
-            println!(
-                "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant q8",
-                pool_mb
-            );
+        match oktin_daemon::select_adaptive_kv_mode(is_gpu, total_vram_mb, pool_mb) {
+            oktin_protocol::KvMode::K8V4 => {
+                kv_quant = oktin_protocol::KvMode::K8V4;
+                println!(
+                    "Adaptive KV Guard  : {} MB total / {} MB usable VRAM <= 2560 MB -> auto-selecting --kv-quant k8v4",
+                    total_vram_mb, usable_vram_mb
+                );
+            }
+            oktin_protocol::KvMode::Q8 => {
+                kv_quant = oktin_protocol::KvMode::Q8;
+                println!(
+                    "Adaptive KV Guard  : {} MB usable AI pool < 6144 MB -> auto-selecting --kv-quant q8",
+                    pool_mb
+                );
+            }
+            _ => {}
         }
     }
     println!("{}", profile.format_report());

@@ -1294,3 +1294,58 @@ mod load_progress_tests {
         assert!(should_emit_load_progress(false, 2, 40, 0, 2_000));
     }
 }
+
+/// Selects the default KV cache quantization mode when the user did not specify
+/// `--kv-quant` / `OKTIN_KV_QUANT`.
+///
+/// Dedicated-VRAM GPUs with `<= 2560` MB total VRAM (e.g., 2 GB cards like MX130,
+/// allowing for driver rounding variance such as 2049 MiB) default to `K8V4` so
+/// longer contexts fit on GPU without misclassifying 3-4 GB cards under display
+/// memory pressure.
+pub fn select_adaptive_kv_mode(
+    is_gpu: bool,
+    total_vram_mb: u64,
+    pool_mb: u64,
+) -> oktin_protocol::KvMode {
+    if is_gpu && total_vram_mb > 0 && total_vram_mb <= 2560 {
+        oktin_protocol::KvMode::K8V4
+    } else if pool_mb < 6144 {
+        oktin_protocol::KvMode::Q8
+    } else {
+        oktin_protocol::KvMode::Bf16
+    }
+}
+
+#[cfg(test)]
+mod adaptive_kv_guard_tests {
+    use super::*;
+    use oktin_protocol::KvMode;
+
+    #[test]
+    fn test_select_adaptive_kv_mode() {
+        // 2 GB class GPUs (including driver rounding variance and zero usable fallback) -> K8V4
+        assert_eq!(select_adaptive_kv_mode(true, 2048, 1490), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 2049, 1490), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 2048, 0), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 1024, 512), KvMode::K8V4);
+
+        // 3-6 GB class GPUs under display pressure -> Q8
+        assert_eq!(select_adaptive_kv_mode(true, 3072, 1900), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(true, 4096, 3000), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(true, 6144, 5500), KvMode::Q8);
+
+        // High-VRAM GPU -> Bf16
+        assert_eq!(select_adaptive_kv_mode(true, 15360, 14401), KvMode::Bf16);
+
+        // CPU mode and unknown GPU VRAM -> pool_mb threshold
+        assert_eq!(select_adaptive_kv_mode(false, 0, 1500), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(false, 0, 8192), KvMode::Bf16);
+        assert_eq!(select_adaptive_kv_mode(true, 0, 1500), KvMode::Q8);
+
+        // Exact threshold boundaries (2560 vs 2561 MB VRAM, 6143 vs 6144 MB pool)
+        assert_eq!(select_adaptive_kv_mode(true, 2560, 1900), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 2561, 1900), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(false, 0, 6143), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(false, 0, 6144), KvMode::Bf16);
+    }
+}
