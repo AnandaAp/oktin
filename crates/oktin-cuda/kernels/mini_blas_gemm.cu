@@ -18,21 +18,12 @@ static __device__ __forceinline__ float mini_blas_bf16_to_f32(mini_bf16_t v) {
 #endif
 }
 
-// Portable signed INT8x4 dot-product helper: hardware __dp4a on Pascal+ (sm_61+),
-// exact software fallback on Maxwell (sm_50/sm_52) and Pascal GP100 (sm_60).
-static __device__ __forceinline__ int mini_blas_dp4a(int a, int b, int c) {
+// Hardware __dp4a helper for Pascal+ (sm_61+); Maxwell/GP100 use the FP32 FFMA prefill path.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+static __device__ __forceinline__ int mini_blas_dp4a(int a, int b, int c) {
     return __dp4a(a, b, c);
-#else
-    uint32_t ua = (uint32_t)a;
-    uint32_t ub = (uint32_t)b;
-    int p0 = (int)(int8_t)ua * (int)(int8_t)ub;
-    int p1 = (int)(int8_t)(ua >> 8) * (int)(int8_t)(ub >> 8);
-    int p2 = (int)(int8_t)(ua >> 16) * (int)(int8_t)(ub >> 16);
-    int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
-    return (int)((uint32_t)c + (uint32_t)p0 + (uint32_t)p1 + (uint32_t)p2 + (uint32_t)p3);
-#endif
 }
+#endif
 
 // ============================================================================
 // Oktin Mini-LLM-BLAS (Clean-Room, Zero cuBLAS)
@@ -269,6 +260,7 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
     int N,
     int K
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     __shared__ int4 s_x[2][DP4A_C][DP4A_BM];
     __shared__ uint2 s_w[2][DP4A_C][DP4A_BN];
     __shared__ float s_xs[2][DP4A_BM];
@@ -384,6 +376,183 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
             }
         }
     }
+#else
+    // Maxwell/GP100 (sm_50/52/60) lack hardware __dp4a; unpack Q4/INT8 tiles into double-buffered
+    // FP32 shared memory and run native FFMA (exact for integer sums < 2^24) with 1 barrier per BK=16 step.
+    constexpr int BK_F = 16;
+    __shared__ float s_x[2][BK_F][DP4A_BM];
+    __shared__ float s_w[2][BK_F][DP4A_BN];
+    __shared__ float s_xs[2][DP4A_BM];
+    __shared__ float s_xb[2][DP4A_BM];
+    __shared__ float s_ws[2][DP4A_BN];
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int m0 = blockIdx.y * DP4A_BM;
+    const int n0 = blockIdx.x * DP4A_BN;
+    const int m_base = ty * 4;
+    const int n_base = tx * 4;
+    const int packed_u64 = K >> 4;
+    const int groups_k = K >> 6;
+    const int n_steps = groups_k * DP4A_C;
+    if (groups_k <= 0) return;
+
+    const uint2* w_u64 = reinterpret_cast<const uint2*>(w_q4);
+    const int4* x_i4 = reinterpret_cast<const int4*>(x_pairs);
+
+    auto stage_step = [&](int buf, int step) {
+        int g = step >> 2;
+        if (tid < DP4A_BM) {
+            int ml = tid;
+            int mg = m0 + ml;
+            int4 xv = (mg < M)
+                ? __ldg(&x_i4[(size_t)mg * packed_u64 + step])
+                : make_int4(0, 0, 0, 0);
+            uint32_t ux0 = (uint32_t)xv.x, uy0 = (uint32_t)xv.y;
+            uint32_t ux1 = (uint32_t)xv.z, uy1 = (uint32_t)xv.w;
+            s_x[buf][0][ml]  = (float)(int8_t)ux0;
+            s_x[buf][1][ml]  = (float)(int8_t)(ux0 >> 8);
+            s_x[buf][2][ml]  = (float)(int8_t)(ux0 >> 16);
+            s_x[buf][3][ml]  = (float)(int8_t)(ux0 >> 24);
+            s_x[buf][4][ml]  = (float)(int8_t)uy0;
+            s_x[buf][5][ml]  = (float)(int8_t)(uy0 >> 8);
+            s_x[buf][6][ml]  = (float)(int8_t)(uy0 >> 16);
+            s_x[buf][7][ml]  = (float)(int8_t)(uy0 >> 24);
+            s_x[buf][8][ml]  = (float)(int8_t)ux1;
+            s_x[buf][9][ml]  = (float)(int8_t)(ux1 >> 8);
+            s_x[buf][10][ml] = (float)(int8_t)(ux1 >> 16);
+            s_x[buf][11][ml] = (float)(int8_t)(ux1 >> 24);
+            s_x[buf][12][ml] = (float)(int8_t)uy1;
+            s_x[buf][13][ml] = (float)(int8_t)(uy1 >> 8);
+            s_x[buf][14][ml] = (float)(int8_t)(uy1 >> 16);
+            s_x[buf][15][ml] = (float)(int8_t)(uy1 >> 24);
+            if ((step & 3) == 0) {
+                int sbuf = g & 1;
+                if (mg < M) {
+                    size_t xg = (size_t)mg * groups_k + g;
+                    s_xs[sbuf][ml] = __ldg(&x_scales[xg]);
+                    s_xb[sbuf][ml] = __ldg(&x_bias[xg]);
+                } else {
+                    s_xs[sbuf][ml] = 0.0f;
+                    s_xb[sbuf][ml] = 0.0f;
+                }
+            }
+        } else if (tid < DP4A_BM + DP4A_BN) {
+            int nl = tid - DP4A_BM;
+            int ng = n0 + nl;
+            uint2 pw = (ng < N)
+                ? __ldg(&w_u64[(size_t)ng * packed_u64 + step])
+                : make_uint2(0u, 0u);
+            uint32_t lo0 = pw.x & 0x0F0F0F0Fu;
+            uint32_t hi0 = (pw.x >> 4) & 0x0F0F0F0Fu;
+            uint32_t lo1 = pw.y & 0x0F0F0F0Fu;
+            uint32_t hi1 = (pw.y >> 4) & 0x0F0F0F0Fu;
+            s_w[buf][0][nl]  = (float)(lo0 & 0xFFu);
+            s_w[buf][1][nl]  = (float)((lo0 >> 8) & 0xFFu);
+            s_w[buf][2][nl]  = (float)((lo0 >> 16) & 0xFFu);
+            s_w[buf][3][nl]  = (float)((lo0 >> 24) & 0xFFu);
+            s_w[buf][4][nl]  = (float)(hi0 & 0xFFu);
+            s_w[buf][5][nl]  = (float)((hi0 >> 8) & 0xFFu);
+            s_w[buf][6][nl]  = (float)((hi0 >> 16) & 0xFFu);
+            s_w[buf][7][nl]  = (float)((hi0 >> 24) & 0xFFu);
+            s_w[buf][8][nl]  = (float)(lo1 & 0xFFu);
+            s_w[buf][9][nl]  = (float)((lo1 >> 8) & 0xFFu);
+            s_w[buf][10][nl] = (float)((lo1 >> 16) & 0xFFu);
+            s_w[buf][11][nl] = (float)((lo1 >> 24) & 0xFFu);
+            s_w[buf][12][nl] = (float)(hi1 & 0xFFu);
+            s_w[buf][13][nl] = (float)((hi1 >> 8) & 0xFFu);
+            s_w[buf][14][nl] = (float)((hi1 >> 16) & 0xFFu);
+            s_w[buf][15][nl] = (float)((hi1 >> 24) & 0xFFu);
+            if ((step & 3) == 0) {
+                int sbuf = g & 1;
+                s_ws[sbuf][nl] = (ng < N)
+                    ? mini_blas_bf16_to_f32(__ldg(&w_scales[(size_t)ng * groups_k + g]))
+                    : 0.0f;
+            }
+        }
+    };
+
+    float acc[4][4];
+    float fdot[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = 0.0f;
+            fdot[i][j] = 0.0f;
+        }
+    }
+
+    int cur = 0;
+    stage_step(cur, 0);
+    __syncthreads();
+
+    for (int step = 0; step < n_steps; ++step) {
+        int nxt = cur ^ 1;
+        if (step + 1 < n_steps) {
+            stage_step(nxt, step + 1);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < BK_F; ++k) {
+            float xv[4];
+            float wv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) xv[i] = s_x[cur][k][m_base + i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) wv[j] = s_w[cur][k][n_base + j];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    fdot[i][j] = fmaf(xv[i], wv[j], fdot[i][j]);
+                }
+            }
+        }
+
+        if ((step & 3) == 3) {
+            int sbuf = (step >> 2) & 1;
+            float xs[4];
+            float xb[4];
+            float ws[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xs[i] = s_xs[sbuf][m_base + i];
+                xb[i] = s_xb[sbuf][m_base + i];
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ws[j] = s_ws[sbuf][n_base + j];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] = fmaf(fdot[i][j] * xs[i] + xb[i], ws[j], acc[i][j]);
+                    fdot[i][j] = 0.0f;
+                }
+            }
+        }
+
+        __syncthreads();
+        cur = nxt;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int mg = m0 + m_base + i;
+        if (mg < M) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int ng = n0 + n_base + j;
+                if (ng < N) {
+                    out[(size_t)mg * N + ng] = acc[i][j];
+                }
+            }
+        }
+    }
+#endif
 }
 
 extern "C" {
