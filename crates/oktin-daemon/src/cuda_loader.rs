@@ -494,7 +494,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 l,
                 use_q4,
                 q4_cache.as_ref(),
-                writer_guard.as_mut(),
+                writer_guard.as_mut().map(|w| w as &mut dyn oktin_loader::q4_cache::Q4CacheSink),
             )?);
             cpu_progress.update(l - gpu_layers + 1);
         }

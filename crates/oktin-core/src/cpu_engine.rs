@@ -2384,7 +2384,7 @@ impl CpuLayer {
         l: usize,
         use_q4: bool,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        cache_writer: Option<&mut dyn oktin_loader::q4_cache::Q4CacheSink>,
     ) -> Result<Self, String> {
         let policy = if use_q4 {
             CpuQuantPolicy::Fixed(QuantTier::Q4G64)
@@ -2418,7 +2418,7 @@ impl CpuLayer {
         total_layers: usize,
         policy: CpuQuantPolicy,
         q4_cache: Option<&oktin_loader::q4_cache::Q4CacheMmap>,
-        mut cache_writer: Option<&mut oktin_loader::q4_cache::Q4CacheWriter>,
+        mut cache_writer: Option<&mut dyn oktin_loader::q4_cache::Q4CacheSink>,
     ) -> Result<Self, String> {
         let meta = loader.metadata();
         let arch_desc =

@@ -427,9 +427,28 @@ enum AsyncWriterMsg {
 ///
 /// If dropped without calling [`Self::finish`], the worker exits cleanly and deletes the partial
 /// temporary file so no corrupt `.oktin` cache is ever published.
+/// Common sink interface implemented by both synchronous [`Q4CacheWriter`] and background
+/// [`AsyncQ4CacheWriter`] so callers (e.g. `CpuLayer::load_with_cache`) can stream entries to either.
+pub trait Q4CacheSink {
+    fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()>;
+}
+
+impl Q4CacheSink for Q4CacheWriter {
+    fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        Q4CacheWriter::write_entry(self, e)
+    }
+}
+
+impl Q4CacheSink for AsyncQ4CacheWriter {
+    fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        AsyncQ4CacheWriter::write_entry(self, e)
+    }
+}
+
 pub struct AsyncQ4CacheWriter {
     tx: Option<std::sync::mpsc::SyncSender<AsyncWriterMsg>>,
     handle: Option<std::thread::JoinHandle<io::Result<()>>>,
+    failed: bool,
 }
 
 impl AsyncQ4CacheWriter {
@@ -471,10 +490,17 @@ impl AsyncQ4CacheWriter {
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
+            failed: false,
         })
     }
 
     pub fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        if self.failed || self.tx.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
         self.write_owned(
             e.name.to_string(),
             e.out_dim,
@@ -492,18 +518,34 @@ impl AsyncQ4CacheWriter {
         q4_data: Vec<u8>,
         scales_bf16: Vec<u8>,
     ) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
         let tx = self
             .tx
             .as_ref()
             .ok_or_else(|| io::Error::other("AsyncQ4CacheWriter already finished"))?;
-        tx.send(AsyncWriterMsg::Entry(OwnedQ4CacheEntry {
-            name,
-            out_dim,
-            in_dim,
-            q4_data,
-            scales_bf16,
-        }))
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "AsyncQ4CacheWriter worker stopped"))
+        if tx
+            .send(AsyncWriterMsg::Entry(OwnedQ4CacheEntry {
+                name,
+                out_dim,
+                in_dim,
+                q4_data,
+                scales_bf16,
+            }))
+            .is_err()
+        {
+            self.failed = true;
+            self.tx = None;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
+        Ok(())
     }
 
     /// Signals completion, explicitly joins the background writer thread, and returns its I/O result.
@@ -864,6 +906,77 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!leftover_tmp, "aborted cache must remove temporary file on drop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_backpressure_and_error_propagation() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_async_q4_bp_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Backpressure: write 12 entries through a bounded queue of depth 2.
+        let path = dir.join("bp.oktin");
+        let fp = compute_fingerprint("bp-test", 1234, 12);
+        let mut writer = AsyncQ4CacheWriter::create_with_depth(
+            &path,
+            fp,
+            Q4CacheMetadata::default(),
+            2,
+        )
+        .unwrap();
+        let sink: &mut dyn Q4CacheSink = &mut writer;
+        for i in 0..12usize {
+            let name = format!("model.layers.{i}.self_attn.q_proj.weight");
+            let q4 = vec![(i as u8).wrapping_mul(17); 64];
+            let sc = vec![0x80u8, 0x3Fu8, 0x00u8, 0x3Fu8];
+            sink.write_entry(&Q4CacheEntry {
+                name: &name,
+                out_dim: 2,
+                in_dim: 64,
+                q4_data: &q4,
+                scales_bf16: &sc,
+            })
+            .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mmap = Q4CacheMmap::open(&path, fp).expect("cache open");
+        for i in 0..12usize {
+            let name = format!("model.layers.{i}.self_attn.q_proj.weight");
+            let (od, id, q4, _) = mmap.get(&name).expect("entry present");
+            assert_eq!((od, id), (2, 64));
+            assert_eq!(q4[0], (i as u8).wrapping_mul(17));
+        }
+        drop(mmap);
+
+        // 2. Worker I/O error propagation: target path is an existing directory so atomic rename fails.
+        let bad_target = dir.join("is_a_dir.oktin");
+        fs::create_dir_all(&bad_target).unwrap();
+        let mut bad_writer = AsyncQ4CacheWriter::create_with_depth(
+            &bad_target,
+            fp,
+            Q4CacheMetadata::default(),
+            2,
+        )
+        .unwrap();
+        bad_writer
+            .write_entry(&Q4CacheEntry {
+                name: "w",
+                out_dim: 1,
+                in_dim: 64,
+                q4_data: &[0u8; 32],
+                scales_bf16: &[0u8; 2],
+            })
+            .unwrap();
+        assert!(
+            bad_writer.finish().is_err(),
+            "finish() must propagate worker rename error"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
