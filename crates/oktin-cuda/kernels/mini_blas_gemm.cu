@@ -186,6 +186,7 @@ static constexpr int DP4A_BM = 64;
 static constexpr int DP4A_BN = 64;
 static constexpr int DP4A_C = 4; // 64 weights / 16 weights per uint2 = 4
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
 __device__ __forceinline__ void load_dp4a_x_tile(
     int4 (&s_x)[DP4A_C][DP4A_BM],
     float (&s_xs)[DP4A_BM],
@@ -248,6 +249,7 @@ __device__ __forceinline__ void load_dp4a_w_tile(
             : 0.0f;
     }
 }
+#endif
 
 __global__ void kernel_mini_blas_q4_dp4a_prefill(
     const uint8_t* __restrict__ w_q4,
@@ -378,7 +380,8 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
     }
 #else
     // Maxwell/GP100 (sm_50/52/60) lack hardware __dp4a; unpack Q4/INT8 tiles into double-buffered
-    // FP32 shared memory and run native FFMA (exact for integer sums < 2^24) with 1 barrier per BK=16 step.
+    // FP32 shared memory and run native FFMA (exact for integer |sum| <= 2^24; max |sum| = 122,880 for K=64)
+    // with 1 barrier per BK=16 step.
     constexpr int BK_F = 16;
     __shared__ float s_x[2][BK_F][DP4A_BM];
     __shared__ float s_w[2][BK_F][DP4A_BN];
@@ -601,6 +604,9 @@ int oktin_mini_blas_q4_dp4a_prefill(
         return (int)cudaErrorInvalidValue;
     }
     if ((K & 63) != 0) return (int)cudaErrorInvalidValue;
+    if ((((uintptr_t)w_q4 & 7u) != 0) || (((uintptr_t)x_pairs & 15u) != 0)) {
+        return (int)cudaErrorInvalidValue;
+    }
     dim3 grid(
         ((unsigned int)N + (unsigned int)DP4A_BN - 1u) / (unsigned int)DP4A_BN,
         ((unsigned int)M + (unsigned int)DP4A_BM - 1u) / (unsigned int)DP4A_BM

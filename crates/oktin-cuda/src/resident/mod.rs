@@ -1424,168 +1424,267 @@ mod pr_c_tests {
             },
             -1
         );
+        // Host guards: nullptr, negative start_pos, zero num_kv_heads, and batch_m == 0.
+        assert_eq!(
+            unsafe {
+                oktin_gqa_attention_kv_q8_batch(
+                    std::ptr::null(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq8.as_ptr() as *const i8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_ov.as_f32_ptr(),
+                    1,
+                    0,
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    scale,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                oktin_gqa_attention_kv_q8_batch(
+                    d_q_aligned.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq8.as_ptr() as *const i8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_ov.as_f32_ptr(),
+                    1,
+                    -1,
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    scale,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                oktin_gqa_attention_kv_q8_batch(
+                    d_q_aligned.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq8.as_ptr() as *const i8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_ov.as_f32_ptr(),
+                    1,
+                    0,
+                    nh as i32,
+                    0,
+                    hd as i32,
+                    scale,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                oktin_gqa_attention_kv_k8v4_batch(
+                    d_q_aligned.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq4.as_ptr() as *const u8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_ov.as_f32_ptr(),
+                    0,
+                    0,
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    scale,
+                )
+            },
+            0
+        );
 
         let mut ov = vec![0.0f32; batch_m * nh * hd];
         let mut og = vec![0.0f32; batch_m * nh * hd];
-        for start_pos in [0usize, 12] {
-            // q8_batch: aligned hd128 vs 4-byte-misaligned generic vs CPU f64 ref
-            chk(unsafe {
-                oktin_gqa_attention_kv_q8_batch(
-                    d_q_aligned.as_f32_ptr(),
-                    d_kq.as_ptr() as *const i8,
-                    d_vq8.as_ptr() as *const i8,
-                    d_ks.as_f32_ptr(),
-                    d_vs.as_f32_ptr(),
-                    d_ov.as_f32_ptr(),
-                    batch_m as i32,
-                    start_pos as i32,
-                    nh as i32,
-                    nkv as i32,
-                    hd as i32,
-                    scale,
-                )
-            });
-            chk(unsafe {
-                oktin_gqa_attention_kv_q8_batch(
-                    d_q_unaligned,
-                    d_kq.as_ptr() as *const i8,
-                    d_vq8.as_ptr() as *const i8,
-                    d_ks.as_f32_ptr(),
-                    d_vs.as_f32_ptr(),
-                    d_og.as_f32_ptr(),
-                    batch_m as i32,
-                    start_pos as i32,
-                    nh as i32,
-                    nkv as i32,
-                    hd as i32,
-                    scale,
-                )
-            });
-            chk(unsafe { oktin_cuda_synchronize() });
-            chk(unsafe {
-                oktin_cuda_memcpy_d2h(ov.as_mut_ptr() as *mut c_void, d_ov.as_ptr(), ov.len() * 4)
-            });
-            chk(unsafe {
-                oktin_cuda_memcpy_d2h(og.as_mut_ptr() as *mut c_void, d_og.as_ptr(), og.len() * 4)
-            });
-            for m in 0..batch_m {
-                let s = start_pos + m + 1;
-                for h in 0..nh {
-                    let kv_h = h / (nh / nkv);
-                    let qb = (m * nh + h) * hd;
-                    let mut scores = vec![0.0f64; s];
-                    let mut mx = f64::NEG_INFINITY;
-                    for t in 0..s {
-                        let kb = (t * nkv + kv_h) * hd;
-                        let dot: f64 = (0..hd)
-                            .map(|d| h_q[qb + d] as f64 * h_kq[kb + d] as f64)
-                            .sum();
-                        scores[t] = dot * h_ks[t * nkv + kv_h] as f64 * scale as f64;
-                        if scores[t] > mx {
-                            mx = scores[t];
-                        }
-                    }
-                    let sum: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
-                    for d in 0..hd {
-                        let mut acc = 0.0f64;
+        // bm = 1 actually executes kernel_gqa_attention_kv_hd128_batch_impl<false/true>;
+        // bm = 5 exercises the flash path alongside start_pos = 0 and 12.
+        for bm in [1usize, batch_m] {
+            for start_pos in [0usize, 12] {
+                // q8_batch: aligned hd128_batch_impl (bm=1) / flash (bm=5) vs misaligned-q generic vs CPU f64 ref
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_batch(
+                        d_q_aligned.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_ov.as_f32_ptr(),
+                        bm as i32,
+                        start_pos as i32,
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_q8_batch(
+                        d_q_unaligned,
+                        d_kq.as_ptr() as *const i8,
+                        d_vq8.as_ptr() as *const i8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_og.as_f32_ptr(),
+                        bm as i32,
+                        start_pos as i32,
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        scale,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        ov.as_mut_ptr() as *mut c_void,
+                        d_ov.as_ptr(),
+                        bm * nh * hd * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        og.as_mut_ptr() as *mut c_void,
+                        d_og.as_ptr(),
+                        bm * nh * hd * 4,
+                    )
+                });
+                for m in 0..bm {
+                    let s = start_pos + m + 1;
+                    for h in 0..nh {
+                        let kv_h = h / (nh / nkv);
+                        let qb = (m * nh + h) * hd;
+                        let mut scores = vec![0.0f64; s];
+                        let mut mx = f64::NEG_INFINITY;
                         for t in 0..s {
-                            let vb = (t * nkv + kv_h) * hd;
-                            acc += (scores[t] - mx).exp()
-                                * h_vs[t * nkv + kv_h] as f64
-                                * h_vq8[vb + d] as f64;
+                            let kb = (t * nkv + kv_h) * hd;
+                            let dot: f64 = (0..hd)
+                                .map(|d| h_q[qb + d] as f64 * h_kq[kb + d] as f64)
+                                .sum();
+                            scores[t] = dot * h_ks[t * nkv + kv_h] as f64 * scale as f64;
+                            if scores[t] > mx {
+                                mx = scores[t];
+                            }
                         }
-                        let cpu = (acc / sum) as f32;
-                        assert!(
-                            (ov[qb + d] - og[qb + d]).abs() < 1e-4,
-                            "q8_batch sp={start_pos} m={m} h={h} d={d}"
-                        );
-                        assert!(
-                            (ov[qb + d] - cpu).abs() < 1e-4,
-                            "q8_batch cpu sp={start_pos} m={m} h={h} d={d}"
-                        );
+                        let sum: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
+                        for d in 0..hd {
+                            let mut acc = 0.0f64;
+                            for t in 0..s {
+                                let vb = (t * nkv + kv_h) * hd;
+                                acc += (scores[t] - mx).exp()
+                                    * h_vs[t * nkv + kv_h] as f64
+                                    * h_vq8[vb + d] as f64;
+                            }
+                            let cpu = (acc / sum) as f32;
+                            assert!(
+                                (ov[qb + d] - og[qb + d]).abs() < 1e-4,
+                                "q8_batch bm={bm} sp={start_pos} m={m} h={h} d={d}"
+                            );
+                            assert!(
+                                (ov[qb + d] - cpu).abs() < 1e-4,
+                                "q8_batch cpu bm={bm} sp={start_pos} m={m} h={h} d={d}"
+                            );
+                        }
                     }
                 }
-            }
 
-            // k8v4_batch: aligned hd128 (with hoisted -8 sum_wv) vs misaligned generic vs CPU f64 ref
-            chk(unsafe {
-                oktin_gqa_attention_kv_k8v4_batch(
-                    d_q_aligned.as_f32_ptr(),
-                    d_kq.as_ptr() as *const i8,
-                    d_vq4.as_ptr() as *const u8,
-                    d_ks.as_f32_ptr(),
-                    d_vs.as_f32_ptr(),
-                    d_ov.as_f32_ptr(),
-                    batch_m as i32,
-                    start_pos as i32,
-                    nh as i32,
-                    nkv as i32,
-                    hd as i32,
-                    scale,
-                )
-            });
-            chk(unsafe {
-                oktin_gqa_attention_kv_k8v4_batch(
-                    d_q_unaligned,
-                    d_kq.as_ptr() as *const i8,
-                    d_vq4.as_ptr() as *const u8,
-                    d_ks.as_f32_ptr(),
-                    d_vs.as_f32_ptr(),
-                    d_og.as_f32_ptr(),
-                    batch_m as i32,
-                    start_pos as i32,
-                    nh as i32,
-                    nkv as i32,
-                    hd as i32,
-                    scale,
-                )
-            });
-            chk(unsafe { oktin_cuda_synchronize() });
-            chk(unsafe {
-                oktin_cuda_memcpy_d2h(ov.as_mut_ptr() as *mut c_void, d_ov.as_ptr(), ov.len() * 4)
-            });
-            chk(unsafe {
-                oktin_cuda_memcpy_d2h(og.as_mut_ptr() as *mut c_void, d_og.as_ptr(), og.len() * 4)
-            });
-            for m in 0..batch_m {
-                let s = start_pos + m + 1;
-                for h in 0..nh {
-                    let kv_h = h / (nh / nkv);
-                    let qb = (m * nh + h) * hd;
-                    let mut scores = vec![0.0f64; s];
-                    let mut mx = f64::NEG_INFINITY;
-                    for t in 0..s {
-                        let kb = (t * nkv + kv_h) * hd;
-                        let dot: f64 = (0..hd)
-                            .map(|d| h_q[qb + d] as f64 * h_kq[kb + d] as f64)
-                            .sum();
-                        scores[t] = dot * h_ks[t * nkv + kv_h] as f64 * scale as f64;
-                        if scores[t] > mx {
-                            mx = scores[t];
-                        }
-                    }
-                    let sum: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
-                    for d in 0..hd {
-                        let mut acc = 0.0f64;
+                // k8v4_batch: aligned hd128_batch_impl (bm=1) / flash (bm=5) vs misaligned generic vs CPU f64 ref
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_batch(
+                        d_q_aligned.as_f32_ptr(),
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_ov.as_f32_ptr(),
+                        bm as i32,
+                        start_pos as i32,
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        scale,
+                    )
+                });
+                chk(unsafe {
+                    oktin_gqa_attention_kv_k8v4_batch(
+                        d_q_unaligned,
+                        d_kq.as_ptr() as *const i8,
+                        d_vq4.as_ptr() as *const u8,
+                        d_ks.as_f32_ptr(),
+                        d_vs.as_f32_ptr(),
+                        d_og.as_f32_ptr(),
+                        bm as i32,
+                        start_pos as i32,
+                        nh as i32,
+                        nkv as i32,
+                        hd as i32,
+                        scale,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        ov.as_mut_ptr() as *mut c_void,
+                        d_ov.as_ptr(),
+                        bm * nh * hd * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        og.as_mut_ptr() as *mut c_void,
+                        d_og.as_ptr(),
+                        bm * nh * hd * 4,
+                    )
+                });
+                for m in 0..bm {
+                    let s = start_pos + m + 1;
+                    for h in 0..nh {
+                        let kv_h = h / (nh / nkv);
+                        let qb = (m * nh + h) * hd;
+                        let mut scores = vec![0.0f64; s];
+                        let mut mx = f64::NEG_INFINITY;
                         for t in 0..s {
-                            let vb = (t * nkv + kv_h) * (hd / 2);
-                            let pk = h_vq4[vb + if d < 64 { d } else { d - 64 }];
-                            let qv = if d < 64 {
-                                (pk & 0x0F) as i32 - 8
-                            } else {
-                                (pk >> 4) as i32 - 8
-                            };
-                            acc += (scores[t] - mx).exp() * h_vs[t * nkv + kv_h] as f64 * qv as f64;
+                            let kb = (t * nkv + kv_h) * hd;
+                            let dot: f64 = (0..hd)
+                                .map(|d| h_q[qb + d] as f64 * h_kq[kb + d] as f64)
+                                .sum();
+                            scores[t] = dot * h_ks[t * nkv + kv_h] as f64 * scale as f64;
+                            if scores[t] > mx {
+                                mx = scores[t];
+                            }
                         }
-                        let cpu = (acc / sum) as f32;
-                        assert!(
-                            (ov[qb + d] - og[qb + d]).abs() < 1e-4,
-                            "k8v4_batch sp={start_pos} m={m} h={h} d={d}"
-                        );
-                        assert!(
-                            (ov[qb + d] - cpu).abs() < 1e-4,
-                            "k8v4_batch cpu sp={start_pos} m={m} h={h} d={d}"
-                        );
+                        let sum: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
+                        for d in 0..hd {
+                            let mut acc = 0.0f64;
+                            for t in 0..s {
+                                let vb = (t * nkv + kv_h) * (hd / 2);
+                                let pk = h_vq4[vb + if d < 64 { d } else { d - 64 }];
+                                let qv = if d < 64 {
+                                    (pk & 0x0F) as i32 - 8
+                                } else {
+                                    (pk >> 4) as i32 - 8
+                                };
+                                acc += (scores[t] - mx).exp()
+                                    * h_vs[t * nkv + kv_h] as f64
+                                    * qv as f64;
+                            }
+                            let cpu = (acc / sum) as f32;
+                            assert!(
+                                (ov[qb + d] - og[qb + d]).abs() < 1e-4,
+                                "k8v4_batch bm={bm} sp={start_pos} m={m} h={h} d={d}"
+                            );
+                            assert!(
+                                (ov[qb + d] - cpu).abs() < 1e-4,
+                                "k8v4_batch cpu bm={bm} sp={start_pos} m={m} h={h} d={d}"
+                            );
+                        }
                     }
                 }
             }
@@ -1773,12 +1872,20 @@ mod pr_c_tests {
                 .map(|_| (next_f() * 127.0).round() as i8)
                 .collect();
             let h_vq4: Vec<u8> = (0..max_seq * nkv * (hd / 2))
-                .map(|_| {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let lo = (seed & 15) as u8;
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let hi = (seed & 15) as u8;
-                    lo | (hi << 4)
+                .enumerate()
+                .map(|(i, _)| match i % 16 {
+                    // Mix deterministic extreme nibbles (0x0F/0xF0/0x00/0xFF) to detect cross-nibble leaks.
+                    0 => 0x0F,
+                    1 => 0xF0,
+                    2 => 0x00,
+                    3 => 0xFF,
+                    _ => {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let lo = (seed & 15) as u8;
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let hi = (seed & 15) as u8;
+                        lo | (hi << 4)
+                    }
                 })
                 .collect();
 

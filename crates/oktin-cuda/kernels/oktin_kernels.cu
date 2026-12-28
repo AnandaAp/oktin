@@ -1,6 +1,7 @@
 #include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -3746,7 +3747,8 @@ __global__ void kernel_gqa_attention_kv_hd128_g_impl(
         if constexpr (IS_K8V4) {
             int v_stride = num_kv_heads * 64;
             const uint8_t* v_head = ((const uint8_t*)v_cache) + (size_t)t * v_stride + (size_t)kv_h * 64;
-            // Shift all 4 packed nibbles once and hoist the -8 zero-point bias out of the loop via sum_wv.
+            // Shift all 4 packed nibbles once and hoist the -8 zero-point bias out of the loop via sum_wv
+            // (exact for finite KV scales; assumes v_scales are finite, non-Inf).
             uint32_t pk = __ldg(&((const uint32_t*)v_head)[v_lane]) >> v_shift;
             a0 = fmaf(ev, (float)(pk & 0x0Fu), a0 * exp_old);
             a1 = fmaf(ev, (float)((pk >> 8) & 0x0Fu), a1 * exp_old);
@@ -3840,7 +3842,8 @@ __global__ void kernel_gqa_attention_kv_quant_generic_impl(
 // For head_dim == 128, row/head strides are multiples of 512 B (q), 128 B (k/v q8), and 64 B (v q4),
 // so base-pointer alignment guarantees aligned float4/char4/uchar4 loads for every head and token.
 static inline bool oktin_hd128_vec_aligned(const float* d_q, const int8_t* d_k, const void* d_v) {
-    return (((uintptr_t)d_q & 15u) == 0) &&
+    return d_q != nullptr && d_k != nullptr && d_v != nullptr &&
+           (((uintptr_t)d_q & 15u) == 0) &&
            (((uintptr_t)d_k & 3u) == 0) &&
            (((uintptr_t)d_v & 3u) == 0);
 }
@@ -4278,6 +4281,8 @@ int oktin_gqa_attention_kv_q8_batch(
     int num_heads, int num_kv_heads, int head_dim, float scale
 ) {
     if (batch_m <= 0) return 0;
+    if (!d_q || !d_k_cache_q8 || !d_v_cache_q8 || !d_k_scales || !d_v_scales || !d_out) return -1;
+    if (start_pos < 0 || start_pos > INT_MAX - batch_m) return -1;
     if (head_dim <= 0 || head_dim > 256 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) return -1;
     dim3 grid(num_heads, batch_m);
     bool flash_aligned = (head_dim == 128) &&
@@ -4286,8 +4291,8 @@ int oktin_gqa_attention_kv_q8_batch(
         (((uintptr_t)d_v_cache_q8 & 15u) == 0) &&
         (((uintptr_t)d_out & 15u) == 0);
     if (flash_aligned && batch_m >= 2) {
-        int q_tiles = (batch_m + 7) >> 3;
-        if (num_heads == num_kv_heads * 2) {
+        int q_tiles = (int)(((unsigned int)batch_m + 7u) >> 3);
+        if ((num_heads / num_kv_heads) == 2) {
             dim3 fgrid(num_kv_heads, q_tiles);
             kernel_gqa_attention_kv_q8_flash_hd128_batch<true><<<fgrid, 256, 0, decode_stream()>>>(
                 d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -4300,6 +4305,8 @@ int oktin_gqa_attention_kv_q8_batch(
                 d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
             );
         }
+    } else if (batch_m > 65535) {
+        return -1;
     } else if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
         kernel_gqa_attention_kv_hd128_batch_impl<false><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -5144,6 +5151,8 @@ int oktin_gqa_attention_kv_k8v4_batch(
     int num_heads, int num_kv_heads, int head_dim, float scale
 ) {
     if (batch_m <= 0) return 0;
+    if (!d_q || !d_k_cache_q8 || !d_v_cache_q4 || !d_k_scales || !d_v_scales || !d_out) return -1;
+    if (start_pos < 0 || start_pos > INT_MAX - batch_m) return -1;
     if (head_dim <= 0 || head_dim > 256 || (head_dim & 1) != 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) return -1;
     dim3 grid(num_heads, batch_m);
     bool flash_aligned = (head_dim == 128) &&
@@ -5152,8 +5161,8 @@ int oktin_gqa_attention_kv_k8v4_batch(
         (((uintptr_t)d_v_cache_q4 & 15u) == 0) &&
         (((uintptr_t)d_out & 15u) == 0);
     if (flash_aligned && batch_m >= 2) {
-        int q_tiles = (batch_m + 7) >> 3;
-        if (num_heads == num_kv_heads * 2) {
+        int q_tiles = (int)(((unsigned int)batch_m + 7u) >> 3);
+        if ((num_heads / num_kv_heads) == 2) {
             dim3 fgrid(num_kv_heads, q_tiles);
             kernel_gqa_attention_kv_k8v4_flash_hd128_batch<true><<<fgrid, 256, 0, decode_stream()>>>(
                 d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
@@ -5166,6 +5175,8 @@ int oktin_gqa_attention_kv_k8v4_batch(
                 d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
             );
         }
+    } else if (batch_m > 65535) {
+        return -1;
     } else if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4)) {
         kernel_gqa_attention_kv_hd128_batch_impl<true><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,

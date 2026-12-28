@@ -61,12 +61,15 @@ fn find_nvcc() -> Option<PathBuf> {
 }
 
 fn nvcc_supports_compress_mode(nvcc: &Path) -> bool {
-    Command::new(nvcc)
-        .arg("--help")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("--compress-mode"))
+    let Ok(output) = Command::new(nvcc).arg("--help").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .any(|l| l.contains("--compress-mode") && l.contains("size"))
 }
 
 fn supported_nvcc_archs(nvcc: &Path) -> Vec<String> {
