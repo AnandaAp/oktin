@@ -99,6 +99,7 @@ version = "0.1.4"
 dependencies = [
  "oktin-backend",
  "oktin-protocol",
+ "oktin-quant",
  "oktin-scheduler",
  "rayon",
 ]
