@@ -5841,6 +5841,11 @@ int oktin_cuda_event_record(void* event, void* stream) {
     return (int)cudaEventRecord((cudaEvent_t)event, (cudaStream_t)stream);
 }
 
+int oktin_cuda_event_sync(void* event) {
+    if (!event) return 0;
+    return (int)cudaEventSynchronize((cudaEvent_t)event);
+}
+
 int oktin_cuda_stream_wait_event(void* stream, void* event) {
     return (int)cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)event, 0);
 }

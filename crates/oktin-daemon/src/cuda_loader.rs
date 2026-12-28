@@ -160,6 +160,39 @@ pub fn load_resident_cuda_with_options_and_label(
         Err(format!("missing tensor: {}", candidates.join(", ")))
     };
 
+    // Declare GPU weight containers *before* `uploader` so Rust's LIFO drop order
+    // guarantees `PinnedH2DUploader::drop` syncs the upload stream before any `DeviceBuf`
+    // is freed on an early `?` error path.
+    let mut embed_w_slot: Option<DeviceWeight> = None;
+    let mut final_norm_w_slot: Option<DeviceBuf> = None;
+    let mut lm_head_w_slot: Option<DeviceWeight> = None;
+    let mut score_head_slot: Option<(DeviceWeight, usize)> = None;
+    let mut layers: Vec<ResidentLayerWeights> = Vec::with_capacity(gpu_layers);
+    let (hidden, vocab, rms_eps, rope_theta, q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim) = {
+        let uploader =
+            std::cell::RefCell::new(oktin_cuda::resident::PinnedH2DUploader::new().ok());
+    let do_upload_bytes = |data: &[u8]| -> Result<DeviceBuf, oktin_cuda::CudaError> {
+        if let Some(u) = uploader.borrow_mut().as_mut() {
+            u.upload_bytes(data)
+        } else {
+            DeviceBuf::upload_bytes(data)
+        }
+    };
+    let do_upload_bf16 = |data: &[u8]| -> Result<DeviceWeight, oktin_cuda::CudaError> {
+        if let Some(u) = uploader.borrow_mut().as_mut() {
+            u.upload_bf16(data)
+        } else {
+            DeviceWeight::upload_bf16(data)
+        }
+    };
+    let do_upload_q4 = |packed: &[u8], scales: &[u8]| -> Result<DeviceWeight, oktin_cuda::CudaError> {
+        if let Some(u) = uploader.borrow_mut().as_mut() {
+            u.upload_q4_raw(packed, scales)
+        } else {
+            DeviceWeight::upload_q4_raw(packed, scales)
+        }
+    };
+
     let upload_buf = |name_candidates: &[&str]| -> Result<DeviceBuf, String> {
         let e = find(name_candidates)?;
         let t_read = std::time::Instant::now();
@@ -169,7 +202,7 @@ pub fn load_resident_cuda_with_options_and_label(
         let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
         timings.borrow_mut().mmap_read += t_read.elapsed();
         let t_up = std::time::Instant::now();
-        let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {}: {err}", e.name));
+        let res = do_upload_bytes(&bf16).map_err(|err| format!("upload {}: {err}", e.name));
         timings.borrow_mut().h2d_upload += t_up.elapsed();
         let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
         res
@@ -186,7 +219,7 @@ pub fn load_resident_cuda_with_options_and_label(
             timings.borrow_mut().mmap_read += t_hit.elapsed();
             if let Some((_, _, q4, scales)) = hit {
                 let t_up = std::time::Instant::now();
-                let res = DeviceWeight::upload_q4_raw(q4, scales)
+                let res = do_upload_q4(q4, scales)
                     .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
                 {
                     let mut lt = timings.borrow_mut();
@@ -212,8 +245,10 @@ pub fn load_resident_cuda_with_options_and_label(
             );
             timings.borrow_mut().quantize += t_q.elapsed();
             if quantized {
+                // Source mmap slice has been consumed by quantization; drop pages immediately.
+                let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
                 let t_up = std::time::Instant::now();
-                let uploaded = DeviceWeight::upload_q4_raw(&st.packed, &st.scales_bf16)
+                let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {}: {err}", e.name));
                 timings.borrow_mut().h2d_upload += t_up.elapsed();
                 if uploaded.is_ok()
@@ -232,20 +267,20 @@ pub fn load_resident_cuda_with_options_and_label(
                 uploaded
             } else {
                 let t_up = std::time::Instant::now();
-                let uploaded = DeviceWeight::upload_bf16(&bf16)
+                let uploaded = do_upload_bf16(&bf16)
                     .map_err(|err| format!("upload bf16 {}: {err}", e.name));
                 timings.borrow_mut().h2d_upload += t_up.elapsed();
+                let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
                 uploaded
             }
         } else {
             let t_up = std::time::Instant::now();
-            let uploaded = DeviceWeight::upload_bf16(&bf16)
+            let uploaded = do_upload_bf16(&bf16)
                 .map_err(|err| format!("upload bf16 {}: {err}", e.name));
             timings.borrow_mut().h2d_upload += t_up.elapsed();
+            let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
             uploaded
         };
-        // Immediately advise OS to drop mmap backing pages so host VmRSS stays low (~500 MB)
-        let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
         res
     };
 
@@ -255,7 +290,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 .weights_slice(name)
                 .map_err(|err| format!("read {name}: {err}"))?;
             let bf16 = to_bf16_bytes(name, e.dtype, bytes)?;
-            let res = DeviceBuf::upload_bytes(&bf16).map_err(|err| format!("upload {name}: {err}"));
+            let res = do_upload_bytes(&bf16).map_err(|err| format!("upload {name}: {err}"));
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(Some(res?))
         } else {
@@ -289,7 +324,7 @@ pub fn load_resident_cuda_with_options_and_label(
             timings.borrow_mut().mmap_read += t_hit.elapsed();
             if let Some((_, _, q4, scales)) = hit {
                 let t_up = std::time::Instant::now();
-                let res = DeviceWeight::upload_q4_raw(q4, scales)
+                let res = do_upload_q4(q4, scales)
                     .map_err(|err| format!("upload cached q4 {logical_name}: {err}"));
                 {
                     let mut lt = timings.borrow_mut();
@@ -309,7 +344,7 @@ pub fn load_resident_cuda_with_options_and_label(
             timings.borrow_mut().quantize += t_q.elapsed();
             if quantized {
                 let t_up = std::time::Instant::now();
-                let uploaded = DeviceWeight::upload_q4_raw(&st.packed, &st.scales_bf16)
+                let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
                     .map_err(|err| format!("upload q4 {logical_name}: {err}"));
                 timings.borrow_mut().h2d_upload += t_up.elapsed();
                 if uploaded.is_ok()
@@ -329,8 +364,8 @@ pub fn load_resident_cuda_with_options_and_label(
             }
         }
         let t_up = std::time::Instant::now();
-        let uploaded = DeviceWeight::upload_bf16(bf16)
-            .map_err(|err| format!("upload bf16 {logical_name}: {err}"));
+        let uploaded =
+            do_upload_bf16(bf16).map_err(|err| format!("upload bf16 {logical_name}: {err}"));
         timings.borrow_mut().h2d_upload += t_up.elapsed();
         uploaded
     };
@@ -401,14 +436,14 @@ pub fn load_resident_cuda_with_options_and_label(
         ));
     };
 
-    let embed_w = upload_weight(&["model.embed_tokens.weight", "embed_tokens.weight"])?;
-    let final_norm_w = upload_buf(&["model.norm.weight", "norm.weight"])?;
-    let lm_head_w = if entries.iter().any(|e| e.name == "lm_head.weight") {
+    embed_w_slot = Some(upload_weight(&["model.embed_tokens.weight", "embed_tokens.weight"])?);
+    final_norm_w_slot = Some(upload_buf(&["model.norm.weight", "norm.weight"])?);
+    lm_head_w_slot = if entries.iter().any(|e| e.name == "lm_head.weight") {
         Some(upload_weight(&["lm_head.weight"])?)
     } else {
         None
     };
-    let score_head = [
+    score_head_slot = [
         "score.weight",
         "classifier.weight",
         "classifier.out_proj.weight",
@@ -425,7 +460,7 @@ pub fn load_resident_cuda_with_options_and_label(
         upload_weight(&[e.name.as_str()]).ok().map(|w| (w, out_dim))
     });
 
-    let mut layers = Vec::with_capacity(gpu_layers);
+
     let mut gpu_progress = crate::LoadProgress::new(gpu_progress_label, gpu_layers);
     for l in 0..gpu_layers {
         let lp = format!("{layer_prefix}{l}.");
@@ -477,9 +512,9 @@ pub fn load_resident_cuda_with_options_and_label(
                 let b_v = &bbf16[(q_dim + kv_dim) * 2..(q_dim + 2 * kv_dim) * 2];
                 let _ = loader.advise_tensor(&be.name, AdviceHint::DontNeed);
                 (
-                    Some(DeviceBuf::upload_bytes(b_q).map_err(|e| e.to_string())?),
-                    Some(DeviceBuf::upload_bytes(b_k).map_err(|e| e.to_string())?),
-                    Some(DeviceBuf::upload_bytes(b_v).map_err(|e| e.to_string())?),
+                    Some(do_upload_bytes(b_q).map_err(|e| e.to_string())?),
+                    Some(do_upload_bytes(b_k).map_err(|e| e.to_string())?),
+                    Some(do_upload_bytes(b_v).map_err(|e| e.to_string())?),
                 )
             } else {
                 (None, None, None)
@@ -532,6 +567,18 @@ pub fn load_resident_cuda_with_options_and_label(
         });
         gpu_progress.update(l + 1);
     }
+        // Synchronize all queued pinned H2D transfers and release the 32 MiB pinned staging pool
+        // immediately after GPU weights finish uploading (and before CPU layers or engine init).
+        if let Some(mut u) = uploader.into_inner() {
+            u.sync()
+                .map_err(|err| format!("pinned H2D upload sync failed: {err}"))?;
+        }
+        (hidden, vocab, rms_eps, rope_theta, q_dim, kv_dim, num_heads, num_kv_heads, head_dim, inter_dim)
+    };
+    let embed_w = embed_w_slot.ok_or_else(|| "missing embed_tokens weight".to_string())?;
+    let final_norm_w = final_norm_w_slot.ok_or_else(|| "missing final norm weight".to_string())?;
+    let lm_head_w = lm_head_w_slot;
+    let score_head = score_head_slot;
 
     let mut cpu_layers = Vec::with_capacity(n_layers.saturating_sub(gpu_layers));
     {
