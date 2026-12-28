@@ -243,6 +243,9 @@ impl ResidentCudaEngine {
             + self.d_x_bias.bytes()
             + self.d_argmax_vals.bytes()
             + self.d_argmax_idxs.bytes()
+            + self.d_split_acc.as_ref().map_or(0, |b| b.bytes())
+            + self.d_split_m.as_ref().map_or(0, |b| b.bytes())
+            + self.d_split_l.as_ref().map_or(0, |b| b.bytes())
     }
 
     pub fn truncate_kv(&mut self, new_len: usize) {

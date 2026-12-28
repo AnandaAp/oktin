@@ -2597,8 +2597,69 @@ mod pr_c_tests {
         });
         assert!(h_zero.iter().all(|&v| v == 0.0), "seq_len=0 must output 0.0");
 
-        // 3. Invalid bounds (split_k=0/1/17, head_dim!=128, null d_k_scales/d_v_scales).
-        for &bad_sk in &[0i32, 1, 17] {
+        // 3. split_k == 1 delegates cleanly to non-Split-K kernel with exact parity.
+        {
+            let p1 = [0i32, 14, 15];
+            let d_p1 = DeviceBuf::upload_bytes(unsafe {
+                std::slice::from_raw_parts(p1.as_ptr() as *const u8, 12)
+            })
+            .unwrap();
+            chk(unsafe {
+                oktin_gqa_attention_kv_k8v4_g(
+                    d_q.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq4.as_ptr() as *const u8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_out_ref.as_f32_ptr(),
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    d_p1.as_ptr() as *const i32,
+                    scale,
+                )
+            });
+            chk(unsafe {
+                oktin_gqa_attention_kv_k8v4_splitk_g(
+                    d_q.as_f32_ptr(),
+                    d_kq.as_ptr() as *const i8,
+                    d_vq4.as_ptr() as *const u8,
+                    d_ks.as_f32_ptr(),
+                    d_vs.as_f32_ptr(),
+                    d_out_sk.as_f32_ptr(),
+                    d_split_acc.as_f32_ptr(),
+                    d_split_m.as_f32_ptr(),
+                    d_split_l.as_f32_ptr(),
+                    nh as i32,
+                    nkv as i32,
+                    hd as i32,
+                    d_p1.as_ptr() as *const i32,
+                    scale,
+                    1,
+                )
+            });
+            let mut h_ref1 = vec![0.0f32; nh * hd];
+            let mut h_sk1 = vec![0.0f32; nh * hd];
+            chk(unsafe { oktin_cuda_synchronize() });
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h(
+                    h_ref1.as_mut_ptr() as *mut c_void,
+                    d_out_ref.as_ptr(),
+                    h_ref1.len() * 4,
+                )
+            });
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h(
+                    h_sk1.as_mut_ptr() as *mut c_void,
+                    d_out_sk.as_ptr(),
+                    h_sk1.len() * 4,
+                )
+            });
+            assert_eq!(h_ref1, h_sk1, "split_k=1 must delegate with exact parity");
+        }
+
+        // 4. Invalid bounds (split_k=0/17, head_dim!=128, null d_k_scales/d_v_scales).
+        for &bad_sk in &[0i32, 17] {
             assert_ne!(
                 unsafe {
                     oktin_gqa_attention_kv_k8v4_splitk_g(
