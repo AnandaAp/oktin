@@ -33,6 +33,32 @@ pub struct CpuResidentEngine {
     has_linear_attention: bool,
 }
 
+
+/// Issues `AdviceHint::WillNeed` (`madvise(MADV_WILLNEED)`) for every tensor belonging to
+/// `layer_idx` so the OS prefetches layer `l + 1` in the background while layer `l` quantizes.
+pub(crate) fn advise_layer_tensors_willneed(
+    loader: &dyn ModelFormatLoader,
+    entries: &[oktin_loader::TensorEntry],
+    layer_idx: usize,
+) -> usize {
+    let prefixes = [
+        format!("model.layers.{layer_idx}."),
+        format!("layers.{layer_idx}."),
+        format!("encoder.layer.{layer_idx}."),
+        format!("roberta.encoder.layer.{layer_idx}."),
+        format!("bert.encoder.layer.{layer_idx}."),
+        format!("blk.{layer_idx}."),
+    ];
+    let mut advised = 0usize;
+    for e in entries {
+        if prefixes.iter().any(|p| e.name.starts_with(p.as_str())) {
+            let _ = loader.advise_tensor(&e.name, AdviceHint::WillNeed);
+            advised += 1;
+        }
+    }
+    advised
+}
+
 impl CpuResidentEngine {
     /// Loads every tensor into RAM (`Q4_G64` when `use_q4`, otherwise BF16).
     pub fn load(
@@ -241,6 +267,10 @@ impl CpuResidentEngine {
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
+            // Overlap OS page-cache readahead for layer l+1 with rayon quantization of layer l.
+            if l + 1 < n_layers {
+                advise_layer_tensors_willneed(loader, entries, l + 1);
+            }
             layers.push(CpuLayer::load_with_policy(loader, l, n_layers, policy)?);
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(l + 1, n_layers);
@@ -1896,5 +1926,68 @@ mod tests {
         assert_eq!(logits.len(), vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
         assert!(logits.iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn test_advise_layer_tensors_willneed_matches_exact_layer() {
+        use oktin_loader::{LoaderError, ModelMetadata, TensorDtype, TensorEntry};
+        use std::sync::Mutex;
+
+        struct RecordingLoader {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            advised: Mutex<Vec<(String, AdviceHint)>>,
+        }
+        impl ModelFormatLoader for RecordingLoader {
+            fn format(&self) -> oktin_loader::ModelFormat {
+                oktin_loader::ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                Err(LoaderError::TensorNotFound(name.to_string()))
+            }
+            fn advise_tensor(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
+                self.advised.lock().unwrap().push((name.to_string(), hint));
+                Ok(())
+            }
+        }
+
+        let make_entry = |name: &str| TensorEntry {
+            name: name.to_string(),
+            dtype: TensorDtype::BF16,
+            shape: vec![64, 64],
+            data_offset: 0,
+            byte_len: 8192,
+            quant_meta: None,
+        };
+        let loader = RecordingLoader {
+            meta: ModelMetadata::default(),
+            entries: vec![
+                make_entry("model.layers.0.self_attn.q_proj.weight"),
+                make_entry("model.layers.1.self_attn.q_proj.weight"),
+                make_entry("model.layers.1.mlp.gate_proj.weight"),
+                make_entry("model.layers.10.self_attn.q_proj.weight"),
+                make_entry("layers.1.self_attn.k_proj.weight"),
+                make_entry("encoder.layer.1.attention.self.query.weight"),
+            ],
+            advised: Mutex::new(Vec::new()),
+        };
+
+        let count = advise_layer_tensors_willneed(&loader, loader.tensor_entries(), 1);
+        assert_eq!(count, 4);
+        let calls = loader.advised.lock().unwrap();
+        let names: Vec<&str> = calls.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"model.layers.1.self_attn.q_proj.weight"));
+        assert!(names.contains(&"model.layers.1.mlp.gate_proj.weight"));
+        assert!(names.contains(&"layers.1.self_attn.k_proj.weight"));
+        assert!(names.contains(&"encoder.layer.1.attention.self.query.weight"));
+        assert!(!names.contains(&"model.layers.0.self_attn.q_proj.weight"));
+        assert!(!names.contains(&"model.layers.10.self_attn.q_proj.weight"));
+        assert!(calls.iter().all(|(_, h)| *h == AdviceHint::WillNeed));
     }
 }
