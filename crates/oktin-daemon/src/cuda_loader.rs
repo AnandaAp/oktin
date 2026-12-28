@@ -526,7 +526,7 @@ pub fn load_resident_cuda_with_options_and_label(
         && let Err(err) = writer.finish()
     {
         oktin_protocol::oktin_log!(
-            Warn,
+            oktin_protocol::LogLevel::Warn,
             "oktin-daemon",
             "q4_cache_write_failed",
             "async Q4 cache finalization failed (non-fatal, partial cache cleaned): {err}"
