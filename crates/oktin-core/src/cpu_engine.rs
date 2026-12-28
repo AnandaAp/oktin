@@ -945,40 +945,41 @@ unsafe fn dot_q4_g64_avx2_4rows(
     }
 }
 
-/// Processes 4 output rows × 2 tokens simultaneously in AVX2 integer `Q4_G64` × `q8_eo`,
-/// unpacking each Q4 weight row once per 2 tokens (halving weight loads and mask/shift work).
+/// Processes 2 output rows × 2 tokens simultaneously in AVX2 integer `Q4_G64` × `q8_eo`,
+/// unpacking each Q4 weight row once per 2 tokens within a zero-spill 16-YMM register budget
+/// (`4` acc + `2` const + `4` act + `2` unpack + `1` bias vec = `13` live vector regs).
 ///
 /// # Safety
-/// Caller must guarantee AVX2+FMA support, `r0 + 3 < m.out_dim`, and `x0`/`x1` prepared with
-/// `q8_eo` buffers for `m.in_dim`.
+/// Caller must guarantee AVX2+FMA support, `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`,
+/// `r0 + 1 < m.out_dim`, `m.packed.len() >= (r0 + 2) * (m.in_dim / 2)`,
+/// `m.scales.len() >= (r0 + 2) * (m.in_dim / Q4_GROUP_SIZE)`, and `x0`/`x1` prepared with
+/// `q8_eo.len() >= m.in_dim`, `q8_scales.len() >= gpr`, `q8_bias.len() >= gpr`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_q4_g64_avx2_4x2(
+unsafe fn dot_q4_g64_avx2_2x2(
     m: &Q4Matrix,
     r0: usize,
     x0: PreparedInputRef<'_>,
     x1: PreparedInputRef<'_>,
-    out: &mut [[f32; 2]; 4],
+    out: &mut [[f32; 2]; 2],
 ) {
-    debug_assert!(r0 + 3 < m.out_dim);
     let gpr = m.in_dim / Q4_GROUP_SIZE;
+    let ppr = m.in_dim / 2;
+    debug_assert!(m.in_dim.is_multiple_of(Q4_GROUP_SIZE));
+    debug_assert!(r0 + 1 < m.out_dim);
+    debug_assert!(m.packed.len() >= (r0 + 2) * ppr && m.scales.len() >= (r0 + 2) * gpr);
     debug_assert!(x0.q8_eo.len() >= m.in_dim && x1.q8_eo.len() >= m.in_dim);
     debug_assert!(x0.q8_scales.len() >= gpr && x1.q8_scales.len() >= gpr);
     debug_assert!(x0.q8_bias.len() >= gpr && x1.q8_bias.len() >= gpr);
     unsafe {
         use std::arch::x86_64::*;
-        let ppr = m.in_dim / 2;
         let mask0f = _mm256_set1_epi8(0x0F);
         let ones16 = _mm256_set1_epi16(1);
 
         let p0 = m.packed.as_ptr().add(r0 * ppr);
         let p1 = p0.add(ppr);
-        let p2 = p1.add(ppr);
-        let p3 = p2.add(ppr);
         let s0 = m.scales.as_ptr().add(r0 * gpr);
         let s1 = s0.add(gpr);
-        let s2 = s1.add(gpr);
-        let s3 = s2.add(gpr);
         let xp0 = x0.q8_eo.as_ptr();
         let xp1 = x1.q8_eo.as_ptr();
 
@@ -986,11 +987,7 @@ unsafe fn dot_q4_g64_avx2_4x2(
         let mut a01 = _mm256_setzero_ps();
         let mut a10 = _mm256_setzero_ps();
         let mut a11 = _mm256_setzero_ps();
-        let mut a20 = _mm256_setzero_ps();
-        let mut a21 = _mm256_setzero_ps();
-        let mut a30 = _mm256_setzero_ps();
-        let mut a31 = _mm256_setzero_ps();
-        let mut b = [0.0f32; 8];
+        let mut b_vec = _mm_setzero_ps(); // [b00, b01, b10, b11]
 
         for g in 0..gpr {
             let xgp0 = xp0.add(g * 64);
@@ -1004,13 +1001,14 @@ unsafe fn dot_q4_g64_avx2_4x2(
             let xb0 = *x0.q8_bias.get_unchecked(g);
             let xb1 = *x1.q8_bias.get_unchecked(g);
             let goff = g * 32;
+            let sw0 = *s0.add(g);
+            let sw1 = *s1.add(g);
 
             macro_rules! step_row {
-                ($pp:expr, $sp:expr, $acc0:expr, $acc1:expr, $bi:expr) => {{
+                ($pp:expr, $sw:expr, $acc0:expr, $acc1:expr) => {{
                     let pv = _mm256_loadu_si256($pp.add(goff) as *const __m256i);
                     let lo = _mm256_and_si256(pv, mask0f);
                     let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
-                    let sw = *$sp.add(g);
                     let d0 = _mm256_madd_epi16(
                         _mm256_add_epi16(
                             _mm256_maddubs_epi16(lo, xe0),
@@ -1026,27 +1024,26 @@ unsafe fn dot_q4_g64_avx2_4x2(
                         ones16,
                     );
                     $acc0 =
-                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps(sw * xs0), $acc0);
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps($sw * xs0), $acc0);
                     $acc1 =
-                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(sw * xs1), $acc1);
-                    b[$bi] += sw * xb0;
-                    b[$bi + 1] += sw * xb1;
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps($sw * xs1), $acc1);
                 }};
             }
-            step_row!(p0, s0, a00, a01, 0);
-            step_row!(p1, s1, a10, a11, 2);
-            step_row!(p2, s2, a20, a21, 4);
-            step_row!(p3, s3, a30, a31, 6);
+            step_row!(p0, sw0, a00, a01);
+            step_row!(p1, sw1, a10, a11);
+            b_vec = _mm_fmadd_ps(
+                _mm_set_ps(sw1, sw1, sw0, sw0),
+                _mm_set_ps(xb1, xb0, xb1, xb0),
+                b_vec,
+            );
         }
 
+        let mut b = [0.0f32; 4];
+        _mm_storeu_ps(b.as_mut_ptr(), b_vec);
         out[0][0] = hsum_avx2_ps(a00) + b[0];
         out[0][1] = hsum_avx2_ps(a01) + b[1];
         out[1][0] = hsum_avx2_ps(a10) + b[2];
         out[1][1] = hsum_avx2_ps(a11) + b[3];
-        out[2][0] = hsum_avx2_ps(a20) + b[4];
-        out[2][1] = hsum_avx2_ps(a21) + b[5];
-        out[3][0] = hsum_avx2_ps(a30) + b[6];
-        out[3][1] = hsum_avx2_ps(a31) + b[7];
     }
 }
 
@@ -1503,7 +1500,7 @@ impl HostWeight {
             return;
         }
         let od = self.out_dim();
-        debug_assert_eq!(out.len(), t * od);
+        assert_eq!(out.len(), t * od);
         let rows_per_task = aligned_rows_per_task(od, cpu_threads());
 
         if t == 1 {
@@ -1553,37 +1550,32 @@ impl HostWeight {
                                 i += 4;
                             }
                         } else if avx2 {
-                            while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
+                            while i + 2 <= rows_in_chunk && r0 + i + 1 < m.out_dim {
                                 let mut j = 0usize;
                                 while j + 2 <= t {
-                                    let mut tmp4x2 = [[0.0f32; 2]; 4];
-                                    // SAFETY: AVX2+FMA and `all_q8` verified; `r0 + i + 3 < m.out_dim`, `j + 1 < t`.
+                                    let mut tmp2x2 = [[0.0f32; 2]; 2];
+                                    // SAFETY: AVX2+FMA and `all_q8` verified; `r0 + i + 1 < m.out_dim`, `j + 1 < t`.
                                     unsafe {
-                                        dot_q4_g64_avx2_4x2(
+                                        dot_q4_g64_avx2_2x2(
                                             m,
                                             r0 + i,
                                             xs[j].as_ref(),
                                             xs[j + 1].as_ref(),
-                                            &mut tmp4x2,
+                                            &mut tmp2x2,
                                         )
                                     };
-                                    for (k, row_pair) in tmp4x2.iter().enumerate() {
-                                        chunk[(i + k) * t + j] = row_pair[0];
-                                        chunk[(i + k) * t + j + 1] = row_pair[1];
-                                    }
+                                    chunk[i * t + j] = tmp2x2[0][0];
+                                    chunk[i * t + j + 1] = tmp2x2[0][1];
+                                    chunk[(i + 1) * t + j] = tmp2x2[1][0];
+                                    chunk[(i + 1) * t + j + 1] = tmp2x2[1][1];
                                     j += 2;
                                 }
                                 if j < t {
-                                    let mut tmp4 = [0.0f32; 4];
-                                    // SAFETY: AVX2+FMA and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
-                                    unsafe {
-                                        dot_q4_g64_avx2_4rows(m, r0 + i, xs[j].as_ref(), &mut tmp4)
-                                    };
-                                    for (k, &v) in tmp4.iter().enumerate() {
-                                        chunk[(i + k) * t + j] = v;
-                                    }
+                                    chunk[i * t + j] = self.dot_row(r0 + i, xs[j].as_ref());
+                                    chunk[(i + 1) * t + j] =
+                                        self.dot_row(r0 + i + 1, xs[j].as_ref());
                                 }
-                                i += 4;
+                                i += 2;
                             }
                         }
                     }
@@ -1596,19 +1588,37 @@ impl HostWeight {
                     }
                 });
         });
-        if od * t >= 32 * 1024 {
+        const TILE: usize = 16;
+        if od * t >= 32 * 1024 && t >= 4 {
             run_in_cpu_pool(|| {
                 out.par_chunks_mut(od).enumerate().for_each(|(j, out_row)| {
-                    for (r, slot) in out_row.iter_mut().enumerate() {
-                        *slot = tmp[r * t + j];
+                    let mut r = 0usize;
+                    while r + TILE <= od {
+                        for dr in 0..TILE {
+                            out_row[r + dr] = tmp[(r + dr) * t + j];
+                        }
+                        r += TILE;
+                    }
+                    for (dr, slot) in out_row[r..od].iter_mut().enumerate() {
+                        *slot = tmp[(r + dr) * t + j];
                     }
                 });
             });
         } else {
-            for r in 0..od {
-                for j in 0..t {
-                    out[j * od + r] = tmp[r * t + j];
+            let mut r0 = 0usize;
+            while r0 < od {
+                let r_end = (r0 + TILE).min(od);
+                let mut j0 = 0usize;
+                while j0 < t {
+                    let j_end = (j0 + TILE).min(t);
+                    for r in r0..r_end {
+                        for j in j0..j_end {
+                            out[j * od + r] = tmp[r * t + j];
+                        }
+                    }
+                    j0 = j_end;
                 }
+                r0 = r_end;
             }
         }
     }
@@ -3319,22 +3329,61 @@ mod v014_arch_tests {
             assert!((batched_q8[out_dim + r] - (-0.5 * single_val)).abs() < 0.05);
         }
 
-        // Odd batch (t = 5) exercises multiple AVX2 4x2 pairs + final 4x1 tail.
-        let factors = [1.0f32, -0.5, 0.25, 0.75, -0.25];
-        let xs_5: Vec<PreparedInput> = factors
-            .iter()
-            .map(|&f| PreparedInput::new(x.iter().map(|v| v * f).collect()))
+        // Non-collinear odd batch (t = 5) exercises 2x2 pairs + odd-t/row tail.
+        let xs_5: Vec<PreparedInput> = (0..5)
+            .map(|j| {
+                PreparedInput::new(
+                    x.iter()
+                        .enumerate()
+                        .map(|(k, &v)| {
+                            v * (0.3 + 0.2 * j as f32) + ((j * 31 + k) as f32 * 0.05).sin() * 0.1
+                        })
+                        .collect(),
+                )
+            })
             .collect();
-        let mut batched_5 = vec![0.0f32; 5 * out_dim];
-        w.matmul(&xs_5, &mut batched_5);
-        for (j, xj) in xs_5.iter().enumerate() {
-            let mut single = vec![0.0f32; out_dim];
-            w.matmul_single(xj.as_ref(), &mut single);
-            for r in 0..out_dim {
+        for t_check in [1usize, 3, 5] {
+            let mut batched = vec![0.0f32; t_check * out_dim];
+            w.matmul(&xs_5[..t_check], &mut batched);
+            for (j, xj) in xs_5[..t_check].iter().enumerate() {
+                let mut single = vec![0.0f32; out_dim];
+                w.matmul_single(xj.as_ref(), &mut single);
+                for r in 0..out_dim {
+                    assert!(
+                        (batched[j * out_dim + r] - single[r]).abs() < 1e-4,
+                        "t={t_check} j={j} r={r}: got={} ref={}",
+                        batched[j * out_dim + r],
+                        single[r]
+                    );
+                }
+            }
+        }
+
+        // Exercise the parallel transpose branch (od * t >= 32 * 1024 && t >= 4) with odd od/t.
+        let (big_od, big_t, big_id) = (1027usize, 33usize, 64usize);
+        let big_raw: Vec<u8> = (0..big_od * big_id)
+            .flat_map(|i| f32_to_bf16_bits(((i % 13) as f32 - 6.0) * 0.05).to_le_bytes())
+            .collect();
+        let big_w = HostWeight::from_bf16(&big_raw, big_od, big_id, true);
+        let big_xs: Vec<PreparedInput> = (0..big_t)
+            .map(|j| {
+                PreparedInput::new(
+                    (0..big_id)
+                        .map(|k| ((j * 17 + k * 3) as f32 * 0.03).cos())
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut big_out = vec![0.0f32; big_od * big_t];
+        big_w.matmul(&big_xs, &mut big_out);
+        for j in [0usize, 1, 16, big_t - 1] {
+            let mut single = vec![0.0f32; big_od];
+            big_w.matmul_single(big_xs[j].as_ref(), &mut single);
+            for r in [0usize, 1, 513, big_od - 1] {
                 assert!(
-                    (batched_5[j * out_dim + r] - single[r]).abs() < 1e-4,
-                    "t=5 j={j} r={r}: got={} ref={}",
-                    batched_5[j * out_dim + r],
+                    (big_out[j * big_od + r] - single[r]).abs() < 1e-4,
+                    "big transpose j={j} r={r}: got={} ref={}",
+                    big_out[j * big_od + r],
                     single[r]
                 );
             }
