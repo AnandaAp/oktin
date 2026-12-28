@@ -723,24 +723,53 @@ impl ResidentCudaEngine {
                 oktin_cuda_set_active_stream(self.decode_stream);
             }
         }
+        // Prevent silent truncation/OOB KV writes if prompt approaches or exceeds max_seq.
+        let effective_prompt: &[u32] = if prompt_tokens.len() >= max_len {
+            let keep = max_len.saturating_sub(128).max(1);
+            let start = prompt_tokens.len() - keep;
+            self.clear_kv();
+            &prompt_tokens[start..]
+        } else {
+            prompt_tokens
+        };
         let matched = self
             .cached_tokens
             .iter()
-            .zip(prompt_tokens)
+            .zip(effective_prompt.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        let common_len = matched.min(prompt_tokens.len().saturating_sub(1));
+        let common_len = matched.min(effective_prompt.len().saturating_sub(1));
         self.truncate_kv(common_len);
-        let new_prefill = prompt_tokens.len() - common_len;
+        let new_prefill = effective_prompt.len().saturating_sub(common_len);
         let mut prev_tok = 0u32;
         if new_prefill >= 4 {
-            let tok = self.prefill_batch_gpu(&prompt_tokens[common_len..], common_len)?;
+            let Some(tok) = self.prefill_batch_gpu_cancellable(
+                &effective_prompt[common_len..],
+                common_len,
+                is_cancelled,
+            )?
+            else {
+                return Ok((
+                    common_len,
+                    0,
+                    0,
+                    oktin_protocol::SpeculativeStats::default(),
+                ));
+            };
             self.cached_tokens
-                .extend_from_slice(&prompt_tokens[common_len..]);
+                .extend_from_slice(&effective_prompt[common_len..]);
             prev_tok = tok;
         } else {
-            for (idx, &tok) in prompt_tokens.iter().enumerate().skip(common_len) {
-                let is_last = idx + 1 == prompt_tokens.len();
+            for (idx, &tok) in effective_prompt.iter().enumerate().skip(common_len) {
+                if is_cancelled() || idx >= max_len {
+                    return Ok((
+                        common_len,
+                        0,
+                        0,
+                        oktin_protocol::SpeculativeStats::default(),
+                    ));
+                }
+                let is_last = idx + 1 == effective_prompt.len();
                 prev_tok = self.forward_token_impl(tok, idx, is_last)?;
                 self.cached_tokens.push(tok);
             }
@@ -762,6 +791,7 @@ impl ResidentCudaEngine {
         let mut hist = Vec::with_capacity(self.cached_tokens.len() + max_new_tokens);
         hist.extend_from_slice(&self.cached_tokens);
         hist.push(prev_tok);
+        let mut verify_oom = false;
 
         while emitted < max_new_tokens {
             if is_cancelled() {
@@ -774,12 +804,13 @@ impl ResidentCudaEngine {
             let room = (max_new_tokens - emitted).min(max_len - cur_len - 1);
             let round_k = k.min(room);
             draft_tokens.clear();
-            if round_k > 0 && ema.should_draft() {
+            if !verify_oom && round_k > 0 && ema.should_draft() {
                 oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
             }
             if draft_tokens.is_empty() {
-                let next_tok = self.forward_token(prev_tok, cur_len)?;
+                // Push `prev_tok` before forward_token so repetition_penalty includes it.
                 self.cached_tokens.push(prev_tok);
+                let next_tok = self.forward_token(prev_tok, cur_len)?;
                 if eos_token_id == Some(next_tok) {
                     break;
                 }
@@ -795,6 +826,28 @@ impl ResidentCudaEngine {
             verify_input.clear();
             verify_input.push(prev_tok);
             verify_input.extend_from_slice(&draft_tokens);
+            // Degrade gracefully to single-token decode if lazy verify_logits alloc OOMs.
+            if self.verify_logits.is_none() {
+                let cap = verify_input.len().max(9);
+                match DeviceBuf::alloc(cap * self.cfg.vocab * 4) {
+                    Ok(buf) => self.verify_logits = Some((cap, buf)),
+                    Err(_) => {
+                        verify_oom = true;
+                        self.cached_tokens.push(prev_tok);
+                        let next_tok = self.forward_token(prev_tok, cur_len)?;
+                        if eos_token_id == Some(next_tok) {
+                            break;
+                        }
+                        emitted += 1;
+                        if !on_token(next_tok) {
+                            break;
+                        }
+                        hist.push(next_tok);
+                        prev_tok = next_tok;
+                        continue;
+                    }
+                }
+            }
             let preds = self.verify_tokens_batch_gpu(&verify_input, cur_len)?;
             stats.rounds += 1;
             stats.proposed += draft_tokens.len();
@@ -808,6 +861,7 @@ impl ResidentCudaEngine {
                     break;
                 }
                 emitted += 1;
+                stats.emitted += 1;
                 if !on_token(t_tok) {
                     stop = true;
                     break;
@@ -825,12 +879,13 @@ impl ResidentCudaEngine {
                     break;
                 }
             }
-            if !stop && accepted == draft_tokens.len() {
+            if !stop && accepted == draft_tokens.len() && cur_len + accepted + 1 < max_len {
                 let bonus = preds[draft_tokens.len()];
                 if eos_token_id == Some(bonus) {
                     stop = true;
                 } else {
                     emitted += 1;
+                    stats.emitted += 1;
                     if !on_token(bonus) {
                         stop = true;
                     }
@@ -845,11 +900,13 @@ impl ResidentCudaEngine {
             }
             self.truncate_kv(committed_end);
             ema.record(accepted, draft_tokens.len());
-            stats.emitted = emitted;
             if stop {
                 break;
             }
         }
+        oktin_protocol::zeroize_u32(&mut hist);
+        oktin_protocol::zeroize_u32(&mut draft_tokens);
+        oktin_protocol::zeroize_u32(&mut verify_input);
         Ok((common_len, new_prefill, emitted, stats))
     }
 }

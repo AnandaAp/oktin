@@ -426,7 +426,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 && ce.sampling.temperature <= 0.0
                                 && ce.cpu_layer_count() == 0
                             {
-                                let draft_k = state.cuda.speculative_k.load(Ordering::SeqCst);
+                                let draft_k = state.speculative_k.load(Ordering::SeqCst);
                                 ce.generate_ngram_speculative_stream(
                                 token_ids,
                                 max_new,
@@ -667,11 +667,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         .load(Ordering::Relaxed)
                         && ce.sampling.temperature <= 0.0
                     {
+                        let draft_k = state.speculative_k.load(Ordering::SeqCst);
                         let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
                             token_ids,
                             max_new,
                             eos_id,
-                            4,
+                            draft_k,
                             |tok_id| {
                                 if cancel_flag.load(Ordering::SeqCst) {
                                     cancelled = true;

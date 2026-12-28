@@ -648,6 +648,13 @@ impl CpuResidentEngine {
             self.cached_tokens.extend_from_slice(&prompt[pos..end]);
             prev_tok = self.forward_tokens(&prompt[pos..end], pos, is_last);
             pos = end;
+            if !is_last && self.yield_ms > 0 {
+                if self.yield_ms == 1 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(self.yield_ms));
+                }
+            }
         }
 
         let mut stats = oktin_protocol::SpeculativeStats::default();
@@ -710,6 +717,7 @@ impl CpuResidentEngine {
                     break;
                 }
                 emitted += 1;
+                stats.emitted += 1;
                 if !on_token(t_tok) {
                     stop = true;
                     break;
@@ -727,12 +735,13 @@ impl CpuResidentEngine {
                     break;
                 }
             }
-            if !stop && accepted == draft_tokens.len() {
+            if !stop && accepted == draft_tokens.len() && cur_len + accepted + 1 < max_seq {
                 let bonus = preds[draft_tokens.len()];
                 if eos_token_id == Some(bonus) {
                     stop = true;
                 } else {
                     emitted += 1;
+                    stats.emitted += 1;
                     if !on_token(bonus) {
                         stop = true;
                     }
@@ -749,11 +758,13 @@ impl CpuResidentEngine {
                 l.truncate(committed_end, kvd);
             }
             ema.record(accepted, draft_tokens.len());
-            stats.emitted = emitted;
             if stop {
                 break;
             }
         }
+        oktin_protocol::zeroize_u32(&mut hist);
+        oktin_protocol::zeroize_u32(&mut draft_tokens);
+        oktin_protocol::zeroize_u32(&mut verify_input);
         (common, new_prefill, emitted, stats)
     }
 
@@ -1222,5 +1233,22 @@ mod tests {
             &eng_ref.cached_tokens[..]
         );
         assert!(stats.rounds > 0 && stats.proposed > 0);
+
+        // max_seq boundary: bonus token must never emit past max_seq (parity with generate_stream).
+        let mut eng_ref_b = make_engine();
+        let mut eng_spec_b = make_engine();
+        let long_prompt: Vec<u32> = (0..62).map(|i| (i % 5) as u32 + 1).collect();
+        let mut ref_b = Vec::new();
+        eng_ref_b.generate_stream(&long_prompt, 10, None, |t| {
+            ref_b.push(t);
+            true
+        });
+        let mut spec_b = Vec::new();
+        eng_spec_b.generate_ngram_speculative_stream(&long_prompt, 10, None, 4, |t| {
+            spec_b.push(t);
+            true
+        });
+        assert_eq!(spec_b, ref_b, "max_seq boundary bonus parity mismatch");
+        assert!(long_prompt.len() + spec_b.len() <= cfg.max_seq);
     }
 }

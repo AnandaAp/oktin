@@ -110,7 +110,6 @@ fn cmd_up(args: &[String]) {
     let use_q4_cache = !args.iter().any(|a| a == "--no-cache");
     #[cfg(feature = "cuda")]
     let draft_model_path = parse_flag_value(args, "--draft-model").map(PathBuf::from);
-    #[cfg(feature = "cuda")]
     let speculative_k = parse_flag_value(args, "--speculative-k")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(4);
@@ -241,6 +240,10 @@ fn cmd_up(args: &[String]) {
     raw_state
         .speculative_ngram
         .store(speculative_ngram, std::sync::atomic::Ordering::SeqCst);
+    raw_state.speculative_k.store(
+        speculative_k.clamp(1, 8),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     let state = Arc::new(raw_state);
     state.set_governor_mode(governor_mode);
     state.start_governor_monitor();
@@ -995,6 +998,11 @@ fn cmd_run(args: &[String]) {
             "--verify-cache" => {
                 // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
                 unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
+                continue;
+            }
+            "--speculative-ngram" => {
+                // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+                unsafe { std::env::set_var("OKTIN_SPECULATIVE_NGRAM", "1") };
                 continue;
             }
             _ => positional.push(arg.as_str()),

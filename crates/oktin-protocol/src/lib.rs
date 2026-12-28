@@ -215,19 +215,20 @@ pub fn propose_ngram_draft(
     }
     let hi = n_max.min(5);
     let lo = n_min.max(2);
-    if hi < lo || history.len() <= lo {
+    if hi < lo || history.len() <= 2 * lo {
         return;
     }
+    let min_start = history.len().saturating_sub(4096);
     for n in (lo..=hi).rev() {
-        if history.len() <= n {
+        if history.len() <= 2 * n {
             continue;
         }
         let suffix = &history[history.len() - n..];
-        let last_start = history.len() - n - 1;
-        for start in (0..=last_start).rev() {
+        let last_start = history.len() - 2 * n;
+        for start in (min_start..=last_start).rev() {
             if &history[start..start + n] == suffix {
                 let cont_start = start + n;
-                let cont_end = (cont_start + draft_k).min(history.len() - n);
+                let cont_end = cont_start.saturating_add(draft_k).min(history.len() - n);
                 if cont_end > cont_start {
                     out.extend_from_slice(&history[cont_start..cont_end]);
                     return;

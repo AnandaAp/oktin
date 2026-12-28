@@ -56,7 +56,8 @@ pub fn print_command_help(cmd: &str) -> bool {
                --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
                --mode <governor>      Governor mode: auto | shared | dedicated\n\
                --draft-model <path>   Optional draft model for speculative decoding\n\
-               --speculative-k <n>    Draft lookahead token count\n\
+               --speculative-k <n>    Draft lookahead token count (1-8, default: 4)\n\
+               --speculative-ngram    Opt-in suffix n-gram self-speculation (greedy only)\n\
                --socket <path>        Override Unix domain socket / IPC endpoint\n\
                --no-cache             Disable .oktin Q4 mmap cache\n\
                --verify-cache         Verify full payload FNV-1a checksum on .oktin open\n\
@@ -82,6 +83,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --gpu-split <auto|50,50>            Layer split ratio across GPUs\n\
                --socket <path>                     Override IPC socket path\n\
                --verify-cache                      Verify full .oktin checksum on open\n\
+               --speculative-ngram                 Opt-in suffix n-gram self-speculation (greedy only)\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
                --allow-kv-spill                    Permit disk .kv spill (standard mode only)\n\
                --allow-runs-log                    Permit runs.jsonl receipt log (standard mode only)\n\
