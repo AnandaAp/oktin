@@ -3687,11 +3687,11 @@ int oktin_rope_kv_append_q8_batch(
 
 } // extern "C"
 
-template <bool FUSE_Q8>
-__global__ void kernel_gqa_attention_kv_q8_g_impl(
+template <bool FUSE_Q8, bool IS_K8V4>
+__global__ void kernel_gqa_attention_kv_hd128_g_impl(
     const float* __restrict__ q,
     const int8_t* __restrict__ k_cache_q8,
-    const int8_t* __restrict__ v_cache_q8,
+    const void* __restrict__ v_cache,
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ out,
@@ -3700,12 +3700,10 @@ __global__ void kernel_gqa_attention_kv_q8_g_impl(
     float* __restrict__ out_bias,
     int num_heads,
     int num_kv_heads,
-    int head_dim,
     const int* __restrict__ d_params, // [token_id, pos, seq_len]
     float scale
 ) {
     constexpr int NUM_WARPS = 8;
-    constexpr int MAX_ITEMS = 8;
     int seq_len = d_params[2];
     int h = blockIdx.x;
     if (h >= num_heads) return;
@@ -3715,40 +3713,48 @@ __global__ void kernel_gqa_attention_kv_q8_g_impl(
     int lane = tid & 31;
     int kv_group = num_heads / num_kv_heads;
     int kv_h = h / (kv_group > 0 ? kv_group : 1);
-    int kv_stride = num_kv_heads * head_dim;
-    const float* q_head = q + (size_t)h * head_dim;
+    int kv_stride = num_kv_heads * 128;
+    const float* q_head = q + (size_t)h * 128;
 
-    float q_reg[MAX_ITEMS];
-    float acc[MAX_ITEMS];
-    int n_items = 0;
-    for (int d = lane; d < head_dim; d += 32) {
-        q_reg[n_items] = __ldg(&q_head[d]);
-        acc[n_items] = 0.0f;
-        n_items++;
-    }
-
+    float4 qv = __ldg(&((const float4*)q_head)[lane]);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float max_w = -1e30f;
     float sum_w = 0.0f;
+
     for (int t = warp_id; t < seq_len; t += NUM_WARPS) {
-        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
-        const int8_t* v_head = v_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * 128;
         size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
         float ks = __ldg(&k_scales[s_idx]);
         float vs = __ldg(&v_scales[s_idx]);
-
-        float dot = 0.0f;
-        for (int i = 0; i < n_items; ++i) {
-            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]) * ks, dot);
-        }
+        char4 k4 = __ldg(&((const char4*)k_head)[lane]);
+        float dot = fmaf(qv.x, (float)k4.x, 0.0f);
+        dot = fmaf(qv.y, (float)k4.y, dot);
+        dot = fmaf(qv.z, (float)k4.z, dot);
+        dot = fmaf(qv.w, (float)k4.w, dot);
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
         }
-        float score = dot * scale;
+        float score = dot * (ks * scale);
         float new_max = fmaxf(max_w, score);
         float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
         float exp_cur = __expf(score - new_max);
-        for (int i = 0; i < n_items; ++i) {
-            acc[i] = fmaf(exp_cur * vs, (float)__ldg(&v_head[lane + i * 32]), acc[i] * exp_old);
+        float ev = exp_cur * vs;
+        if constexpr (IS_K8V4) {
+            int v_stride = num_kv_heads * 64;
+            const uint8_t* v_head = ((const uint8_t*)v_cache) + (size_t)t * v_stride + (size_t)kv_h * 64;
+            uchar4 v4 = __ldg(&((const uchar4*)v_head)[lane & 15]);
+            int shift = (lane >> 4) << 2;
+            a0 = fmaf(ev, (float)((int)((v4.x >> shift) & 0x0F) - 8), a0 * exp_old);
+            a1 = fmaf(ev, (float)((int)((v4.y >> shift) & 0x0F) - 8), a1 * exp_old);
+            a2 = fmaf(ev, (float)((int)((v4.z >> shift) & 0x0F) - 8), a2 * exp_old);
+            a3 = fmaf(ev, (float)((int)((v4.w >> shift) & 0x0F) - 8), a3 * exp_old);
+        } else {
+            const int8_t* v_head = ((const int8_t*)v_cache) + (size_t)t * kv_stride + (size_t)kv_h * 128;
+            char4 v4 = __ldg(&((const char4*)v_head)[lane]);
+            a0 = fmaf(ev, (float)v4.x, a0 * exp_old);
+            a1 = fmaf(ev, (float)v4.y, a1 * exp_old);
+            a2 = fmaf(ev, (float)v4.z, a2 * exp_old);
+            a3 = fmaf(ev, (float)v4.w, a3 * exp_old);
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
@@ -3756,18 +3762,20 @@ __global__ void kernel_gqa_attention_kv_q8_g_impl(
 
     __shared__ float s_max[NUM_WARPS];
     __shared__ float s_sum[NUM_WARPS];
-    __shared__ float s_acc[NUM_WARPS][256];
+    __shared__ float s_acc[NUM_WARPS][128];
     if (lane == 0) {
         s_max[warp_id] = max_w;
         s_sum[warp_id] = sum_w;
     }
-    for (int i = 0; i < n_items; ++i) {
-        s_acc[warp_id][lane + i * 32] = acc[i];
-    }
+    int base_d = lane << 2;
+    s_acc[warp_id][base_d] = a0;
+    s_acc[warp_id][base_d + 1] = a1;
+    s_acc[warp_id][base_d + 2] = a2;
+    s_acc[warp_id][base_d + 3] = a3;
     __syncthreads();
 
     float out_val = 0.0f;
-    if (tid < head_dim) {
+    if (tid < 128) {
         float g_max = -1e30f;
         for (int w = 0; w < NUM_WARPS; ++w) {
             if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
@@ -3783,14 +3791,39 @@ __global__ void kernel_gqa_attention_kv_q8_g_impl(
         }
         out_val = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
         if constexpr (!FUSE_Q8) {
-            out[(size_t)h * head_dim + tid] = out_val;
+            out[(size_t)h * 128 + tid] = out_val;
         }
     }
     if constexpr (FUSE_Q8) {
         oktin_attn_pack_q8_g64(
-            out_val, s_acc[0], out_pairs, out_scales, out_bias, h, tid, warp_id, lane, head_dim
+            out_val, s_acc[0], out_pairs, out_scales, out_bias, h, tid, warp_id, lane, 128
         );
     }
+}
+
+template <bool FUSE_Q8>
+__global__ void kernel_gqa_attention_kv_quant_generic_impl(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const void* __restrict__ v_cache,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int2* __restrict__ out_pairs,
+    float* __restrict__ out_scales,
+    float* __restrict__ out_bias,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    const int* __restrict__ d_params, // [token_id, pos, seq_len]
+    float scale,
+    int is_k8v4
+);
+
+static inline bool oktin_hd128_vec_aligned(const float* d_q, const int8_t* d_k, const void* d_v) {
+    return (((uintptr_t)d_q & 15u) == 0) &&
+           (((uintptr_t)d_k & 3u) == 0) &&
+           (((uintptr_t)d_v & 3u) == 0);
 }
 
 extern "C" {
@@ -3805,11 +3838,19 @@ int oktin_gqa_attention_kv_q8_g(
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
     if (head_dim <= 0 || head_dim > 256) return -1;
-    kernel_gqa_attention_kv_q8_g_impl<false><<<num_heads, 256, 0, decode_stream()>>>(
-        d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
-        d_out, nullptr, nullptr, nullptr,
-        num_heads, num_kv_heads, head_dim, d_params, scale
-    );
+    if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
+        kernel_gqa_attention_kv_hd128_g_impl<false, false><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+            d_out, nullptr, nullptr, nullptr,
+            num_heads, num_kv_heads, d_params, scale
+        );
+    } else {
+        kernel_gqa_attention_kv_quant_generic_impl<false><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+            d_out, nullptr, nullptr, nullptr,
+            num_heads, num_kv_heads, head_dim, d_params, scale, 0
+        );
+    }
     return (int)cudaGetLastError();
 }
 
@@ -3825,11 +3866,19 @@ int oktin_gqa_attention_kv_q8_q8_g(
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
     if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0) return -1;
-    kernel_gqa_attention_kv_q8_g_impl<true><<<num_heads, 256, 0, decode_stream()>>>(
-        d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
-        nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias,
-        num_heads, num_kv_heads, head_dim, d_params, scale
-    );
+    if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q8)) {
+        kernel_gqa_attention_kv_hd128_g_impl<true, false><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+            nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias,
+            num_heads, num_kv_heads, d_params, scale
+        );
+    } else {
+        kernel_gqa_attention_kv_quant_generic_impl<true><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
+            nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias,
+            num_heads, num_kv_heads, head_dim, d_params, scale, 0
+        );
+    }
     return (int)cudaGetLastError();
 }
 
@@ -4338,10 +4387,10 @@ __device__ __forceinline__ void oktin_k8v4_v_accum(
 } // extern "C"
 
 template <bool FUSE_Q8>
-__global__ void kernel_gqa_attention_kv_k8v4_g_impl(
+__global__ void kernel_gqa_attention_kv_quant_generic_impl(
     const float* __restrict__ q,
     const int8_t* __restrict__ k_cache_q8,
-    const uint8_t* __restrict__ v_cache_q4,
+    const void* __restrict__ v_cache,
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     float* __restrict__ out,
@@ -4352,7 +4401,8 @@ __global__ void kernel_gqa_attention_kv_k8v4_g_impl(
     int num_kv_heads,
     int head_dim,
     const int* __restrict__ d_params,
-    float scale
+    float scale,
+    int is_k8v4
 ) {
     constexpr int NUM_WARPS = 8;
     constexpr int MAX_ITEMS = 8;
@@ -4383,23 +4433,31 @@ __global__ void kernel_gqa_attention_kv_k8v4_g_impl(
     float sum_w = 0.0f;
     for (int t = warp_id; t < seq_len; t += NUM_WARPS) {
         const int8_t* k_head = k_cache_q8 + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
-        const uint8_t* v_head = v_cache_q4 + (size_t)t * v_stride + (size_t)kv_h * half;
         size_t s_idx = (size_t)t * num_kv_heads + (size_t)kv_h;
         float ks = __ldg(&k_scales[s_idx]);
         float vs = __ldg(&v_scales[s_idx]);
 
         float dot = 0.0f;
         for (int i = 0; i < n_items; ++i) {
-            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]) * ks, dot);
+            dot = fmaf(q_reg[i], (float)__ldg(&k_head[lane + i * 32]), dot);
         }
         for (int offset = 16; offset > 0; offset >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
         }
-        float score = dot * scale;
+        float score = dot * (ks * scale);
         float new_max = fmaxf(max_w, score);
         float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
         float exp_cur = __expf(score - new_max);
-        oktin_k8v4_v_accum(v_head, acc, n_items, head_dim, half, lane, exp_cur * vs, exp_old);
+        float ev = exp_cur * vs;
+        if (is_k8v4) {
+            const uint8_t* v_head = ((const uint8_t*)v_cache) + (size_t)t * v_stride + (size_t)kv_h * half;
+            oktin_k8v4_v_accum(v_head, acc, n_items, head_dim, half, lane, ev, exp_old);
+        } else {
+            const int8_t* v_head = ((const int8_t*)v_cache) + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+            for (int i = 0; i < n_items; ++i) {
+                acc[i] = fmaf(ev, (float)__ldg(&v_head[lane + i * 32]), acc[i] * exp_old);
+            }
+        }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
         max_w = new_max;
     }
@@ -4455,11 +4513,19 @@ int oktin_gqa_attention_kv_k8v4_g(
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
     if (head_dim <= 0 || head_dim > 256) return -1;
-    kernel_gqa_attention_kv_k8v4_g_impl<false><<<num_heads, 256, 0, decode_stream()>>>(
-        d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
-        d_out, nullptr, nullptr, nullptr,
-        num_heads, num_kv_heads, head_dim, d_params, scale
-    );
+    if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4)) {
+        kernel_gqa_attention_kv_hd128_g_impl<false, true><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+            d_out, nullptr, nullptr, nullptr,
+            num_heads, num_kv_heads, d_params, scale
+        );
+    } else {
+        kernel_gqa_attention_kv_quant_generic_impl<false><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+            d_out, nullptr, nullptr, nullptr,
+            num_heads, num_kv_heads, head_dim, d_params, scale, 1
+        );
+    }
     return (int)cudaGetLastError();
 }
 
@@ -4475,11 +4541,19 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
     int num_heads, int num_kv_heads, int head_dim, const int* d_params, float scale
 ) {
     if (head_dim <= 0 || head_dim > 256 || (head_dim & 63) != 0) return -1;
-    kernel_gqa_attention_kv_k8v4_g_impl<true><<<num_heads, 256, 0, decode_stream()>>>(
-        d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
-        nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias,
-        num_heads, num_kv_heads, head_dim, d_params, scale
-    );
+    if (head_dim == 128 && oktin_hd128_vec_aligned(d_q, d_k_cache_q8, d_v_cache_q4)) {
+        kernel_gqa_attention_kv_hd128_g_impl<true, true><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+            nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias,
+            num_heads, num_kv_heads, d_params, scale
+        );
+    } else {
+        kernel_gqa_attention_kv_quant_generic_impl<true><<<num_heads, 256, 0, decode_stream()>>>(
+            d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+            nullptr, (int2*)d_out_pairs, d_out_scales, d_out_bias,
+            num_heads, num_kv_heads, head_dim, d_params, scale, 1
+        );
+    }
     return (int)cudaGetLastError();
 }
 
