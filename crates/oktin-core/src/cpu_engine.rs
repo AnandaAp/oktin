@@ -11,7 +11,7 @@
 //! - one persistent work-stealing pool (no `std::thread` spawn per matrix-vector product);
 //! - explicit AVX2/FMA `Q4_G64` dot kernel over a de-interleaved activation vector;
 //! - batched prefill: every weight row is read from RAM once per prompt chunk, not once per token;
-//! - flat, pre-reserved KV cache per layer and a pre-computed RoPE frequency table.
+//! - head-major, pre-reserved KV cache per layer and a pre-computed RoPE frequency table.
 
 use oktin_loader::{AdviceHint, ModelFormatLoader};
 use oktin_quant::quant::{Q4_GROUP_SIZE, Q4Matrix, dot_q4_g64_row};
@@ -413,17 +413,20 @@ fn bf16_bits_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// True when the AVX2+FMA attention kernels can run on this CPU (checked once per layer call).
+/// Zero-cost proof that the current CPU supports AVX2+FMA (only constructible via `avx2_fma_token()`).
+#[derive(Clone, Copy)]
+struct Avx2FmaToken(());
+
+/// Returns `Some(token)` when AVX2+FMA kernels can run on this CPU (delegates to cached `has_avx2_fma`).
 #[inline]
-fn simd_avx2_fma() -> bool {
+fn avx2_fma_token() -> Option<Avx2FmaToken> {
     #[cfg(target_arch = "x86_64")]
     {
-        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+        if has_avx2_fma() {
+            return Some(Avx2FmaToken(()));
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    None
 }
 
 /// Scalar `sum(q[i] * bf16(k[i]))` reference / fallback.
@@ -528,7 +531,7 @@ unsafe fn attn_head_avx2(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn attn_head(
-    use_avx2: bool,
+    avx2: Option<Avx2FmaToken>,
     qh: &[f32],
     kcol: &[u16],
     vcol: &[u16],
@@ -539,12 +542,12 @@ fn attn_head(
     out_h: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        // SAFETY: `use_avx2` is only true when `simd_avx2_fma()` verified AVX2+FMA.
+    if avx2.is_some() {
+        // SAFETY: `Avx2FmaToken` is only constructed after `has_avx2_fma()` verified AVX2+FMA.
         unsafe { attn_head_avx2(qh, kcol, vcol, hd, seq, scale, attn_softcap, out_h) };
         return;
     }
-    let _ = use_avx2;
+    let _ = avx2;
     attn_head_body(
         qh,
         kcol,
@@ -586,6 +589,8 @@ impl HeadMajorKv {
     /// Appends `t` tokens of `[t, n_kv * head_dim]` f32 K/V rows.
     fn append(&mut self, t: usize, kvd: usize, k: &[f32], v: &[f32]) {
         let hd = self.head_dim;
+        debug_assert_eq!(kvd, self.k.len() * hd);
+        assert!(k.len() >= t * kvd && v.len() >= t * kvd);
         for j in 0..t {
             for h in 0..self.k.len() {
                 let o = j * kvd + h * hd;
@@ -1543,11 +1548,26 @@ impl CpuModelConfig {
                 (qd / 128).max(1)
             };
             let hd = meta.head_dim.unwrap_or((qd / nh).max(1));
+            if hd == 0 {
+                return Err("invalid model config: head_dim must be > 0".to_string());
+            }
             let nkv = if num_kv_heads_raw > 0 {
                 num_kv_heads_raw
             } else {
                 (kvd / hd).max(1)
             };
+            if qd != nh * hd {
+                return Err(format!(
+                    "q_proj row mismatch: got {qd}, expected {} ({nh}*{hd})",
+                    nh * hd
+                ));
+            }
+            if kvd != nkv * hd {
+                return Err(format!(
+                    "k_proj row mismatch: got {kvd}, expected {} ({nkv}*{hd})",
+                    nkv * hd
+                ));
+            }
             (qd, kvd, nh, nkv, hd)
         } else if let Some(qkv_rows) =
             shape0_opt(&format!("{layer_prefix}0.self_attn.qkv_proj.weight"))
@@ -2339,7 +2359,7 @@ impl CpuLayer {
         attn.fill(0.0);
         let (kc, vc) = (&self.kv.k, &self.kv.v);
         let q_ref = &q;
-        let use_avx2 = simd_avx2_fma();
+        let avx2 = avx2_fma_token();
         run_in_cpu_pool(|| {
             attn.par_chunks_mut(hd)
                 .enumerate()
@@ -2351,7 +2371,7 @@ impl CpuLayer {
                     let qh = &q_ref[j * qd + head * hd..j * qd + (head + 1) * hd];
                     // Single-pass online softmax (FlashAttention-style): zero `scores` Vec alloc.
                     attn_head(
-                        use_avx2,
+                        avx2,
                         qh,
                         &kc[kv_h],
                         &vc[kv_h],
@@ -2630,7 +2650,7 @@ mod v014_arch_tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_bf16_attention_simd_matches_scalar() {
-        if !simd_avx2_fma() {
+        if avx2_fma_token().is_none() {
             return;
         }
         let mut seed = 0x1234_5678u32;
@@ -2676,15 +2696,15 @@ mod v014_arch_tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_attn_head_avx2_matches_scalar_with_softcap_and_nonfinite() {
-        if !simd_avx2_fma() {
+        let Some(tok) = avx2_fma_token() else {
             return;
-        }
+        };
         let mut seed = 0xCAFE_F00Du32;
         let mut next = || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as f32 / (1u32 << 24) as f32 * 4.0 - 2.0
         };
-        for hd in [32usize, 48, 64, 80, 96, 128] {
+        for hd in [32usize, 33, 48, 64, 80, 96, 128, 256] {
             for softcap_v in [0.0f32, 30.0] {
                 let seq = 37;
                 let qh: Vec<f32> = (0..hd).map(|_| next()).collect();
@@ -2694,13 +2714,16 @@ mod v014_arch_tests {
                 let vc: Vec<u16> = (0..seq * hd)
                     .map(|_| (next().to_bits() >> 16) as u16)
                     .collect();
-                // One position with a non-finite K element must be skipped identically.
+                // Non-finite K elements (NaN and ±Inf) must be handled identically.
+                kc[0] = (f32::NEG_INFINITY.to_bits() >> 16) as u16;
                 kc[5 * hd] = (f32::NAN.to_bits() >> 16) as u16;
+                kc[11 * hd] = (f32::INFINITY.to_bits() >> 16) as u16;
                 let scale = 1.0 / (hd as f32).sqrt();
                 let mut a = vec![0.0f32; hd];
                 let mut b = vec![0.0f32; hd];
-                attn_head(false, &qh, &kc, &vc, hd, seq, scale, softcap_v, &mut a);
-                attn_head(true, &qh, &kc, &vc, hd, seq, scale, softcap_v, &mut b);
+                attn_head(None, &qh, &kc, &vc, hd, seq, scale, softcap_v, &mut a);
+                attn_head(Some(tok), &qh, &kc, &vc, hd, seq, scale, softcap_v, &mut b);
+                assert!(a.iter().any(|&v| v != 0.0), "hd={hd} unexpectedly all zero");
                 for (i, (x, y)) in a.iter().zip(&b).enumerate() {
                     assert!(x.is_finite() && y.is_finite(), "hd={hd} i={i}");
                     assert!(
@@ -2708,6 +2731,100 @@ mod v014_arch_tests {
                         "hd={hd} softcap={softcap_v} i={i}: {x} vs {y}"
                     );
                 }
+            }
+        }
+        // seq == 0 and all-NaN scores must match between scalar and AVX2 paths.
+        let hd = 32;
+        let qh = vec![1.0f32; hd];
+        let kc_nan = vec![(f32::NAN.to_bits() >> 16) as u16; 4 * hd];
+        let vc = vec![f32_to_bf16_bits(1.0); 4 * hd];
+        for seq in [0usize, 4] {
+            let mut a = vec![0.0f32; hd];
+            let mut b = vec![0.0f32; hd];
+            attn_head(None, &qh, &kc_nan, &vc, hd, seq, 0.25, 0.0, &mut a);
+            attn_head(Some(tok), &qh, &kc_nan, &vc, hd, seq, 0.25, 0.0, &mut b);
+            assert_eq!(a, b, "seq={seq} zero/all-nan mismatch");
+        }
+    }
+
+    #[test]
+    fn test_cpu_layer_forward_gqa_prefill_decode_and_prefix_truncate() {
+        let (hidden, q_dim, kv_dim, inter_dim) = (16usize, 16, 8, 8);
+        let (n_h, n_kv, hd) = (4usize, 2, 4);
+        let cfg = CpuModelConfig {
+            hidden,
+            q_dim,
+            kv_dim,
+            inter_dim,
+            vocab: 32,
+            num_heads: n_h,
+            num_kv_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_seq: 32,
+            rmsnorm_unit_offset: false,
+            scale_embeddings: false,
+            use_gelu_tanh: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            is_moe: false,
+        };
+        let rope = Rope::new(hd, cfg.rope_theta);
+        let make_w = |rows: usize, cols: usize, seed: usize| -> HostWeight {
+            let bytes: Vec<u8> = (0..rows * cols)
+                .map(|i| (((i + seed) % 7) as f32 - 3.0) * 0.08)
+                .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            HostWeight::from_bf16_with_tier(&bytes, rows, cols, None)
+        };
+        let make_layer = || CpuLayer {
+            in_norm: vec![1.0f32; hidden],
+            q_w: make_w(q_dim, hidden, 1),
+            q_b: None,
+            q_norm: None,
+            k_w: make_w(kv_dim, hidden, 2),
+            k_b: None,
+            k_norm: None,
+            v_w: make_w(kv_dim, hidden, 3),
+            v_b: None,
+            o_w: make_w(hidden, q_dim, 4),
+            post_norm: vec![1.0f32; hidden],
+            pre_ffn_norm: None,
+            post_ffn_norm: None,
+            gate_w: make_w(inter_dim, hidden, 5),
+            up_w: make_w(inter_dim, hidden, 6),
+            down_w: make_w(hidden, inter_dim, 7),
+            moe: None,
+            kv: HeadMajorKv::default(),
+        };
+        let input: Vec<f32> = (0..4 * hidden)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+            .collect();
+
+        // Fresh prefill of 4 tokens.
+        let mut l_ref = make_layer();
+        let mut s_ref = CpuDecodeScratch::default();
+        let mut h_ref = input.clone();
+        l_ref.forward_with_scratch(&mut h_ref, 0, &cfg, &rope, &mut s_ref);
+
+        // Prefill 4, truncate to 1, re-run positions 1..4 via 1-token decode steps.
+        let mut l_re = make_layer();
+        let mut s_re = CpuDecodeScratch::default();
+        let mut h_pre = input.clone();
+        l_re.forward_with_scratch(&mut h_pre, 0, &cfg, &rope, &mut s_re);
+        l_re.truncate(1, kv_dim);
+        for p in 1..4 {
+            let mut h_tok = input[p * hidden..(p + 1) * hidden].to_vec();
+            l_re.forward_with_scratch(&mut h_tok, p, &cfg, &rope, &mut s_re);
+            let expect = &h_ref[p * hidden..(p + 1) * hidden];
+            for (i, (&g, &e)) in h_tok.iter().zip(expect.iter()).enumerate() {
+                assert!(
+                    (g - e).abs() <= 1e-4 * (1.0 + e.abs()),
+                    "pos={p} i={i}: got={g} ref={e}"
+                );
             }
         }
     }
@@ -2722,6 +2839,7 @@ mod v014_arch_tests {
 
         let mut fresh = HeadMajorKv::default();
         fresh.ensure(n_kv, hd, 64);
+        assert!(fresh.bytes() > 0);
         fresh.append(4, kvd, &k4, &v4);
 
         // truncate(prefix) then re-append the same tail must equal a fresh fill.
@@ -2745,13 +2863,18 @@ mod v014_arch_tests {
         fresh.clear(false);
         assert_eq!(fresh.k.len(), n_kv);
         assert!(fresh.k.iter().all(|c| c.is_empty()));
+        assert!(fresh.v.iter().all(|c| c.is_empty()));
+        assert!(fresh.bytes() > 0);
         fresh.clear(true);
         assert_eq!(fresh.bytes(), 0);
+        fresh.ensure(n_kv, hd, 64);
+        assert!(fresh.bytes() > 0);
 
         // A shape change discards stale contents instead of misindexing them.
         reused.ensure(2, 16, 64);
         assert_eq!(reused.k.len(), 2);
         assert!(reused.k.iter().all(|c| c.is_empty()));
+        assert!(reused.v.iter().all(|c| c.is_empty()));
 
         // truncate before the first ensure is a harmless no-op.
         HeadMajorKv::default().truncate(5);
