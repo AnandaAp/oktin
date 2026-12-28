@@ -5026,4 +5026,6 @@ pub(crate) fn apply_repetition_penalty_with_scratch(
 }
 
 mod cpu_resident;
-pub use cpu_resident::CpuResidentEngine;
+pub use cpu_resident::{
+    CpuResidentEngine, advise_layer_slice_willneed, index_tensors_by_layer,
+};

@@ -63,7 +63,7 @@ pub(crate) fn parse_tensor_layer_index(name: &str) -> Option<usize> {
 }
 
 /// Groups tensor names by layer index in a single `O(n_tensors)` pass with zero `String` allocations.
-pub(crate) fn index_tensors_by_layer<'a>(
+pub fn index_tensors_by_layer<'a>(
     entries: &'a [oktin_loader::TensorEntry],
     n_layers: usize,
 ) -> Vec<Vec<&'a str>> {
@@ -80,7 +80,7 @@ pub(crate) fn index_tensors_by_layer<'a>(
 
 /// Issues `AdviceHint::WillNeed` (`madvise(MADV_WILLNEED)`) for every pre-indexed tensor in
 /// `layer_tensors` when available RAM headroom permits.
-pub(crate) fn advise_layer_slice_willneed(
+pub fn advise_layer_slice_willneed(
     loader: &dyn ModelFormatLoader,
     layer_tensors: &[&str],
 ) -> usize {

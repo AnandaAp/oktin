@@ -461,8 +461,16 @@ pub fn load_resident_cuda_with_options_and_label(
     });
 
 
+    let layer_tensors = oktin_core::cpu_engine::index_tensors_by_layer(entries, n_layers);
+    if n_layers > 0 {
+        oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[0]);
+    }
     let mut gpu_progress = crate::LoadProgress::new(gpu_progress_label, gpu_layers);
     for l in 0..gpu_layers {
+        // Overlap OS page-cache readahead for layer l+1 with quantization / H2D upload of layer l.
+        if l + 1 < n_layers {
+            oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[l + 1]);
+        }
         let lp = format!("{layer_prefix}{l}.");
         let q_name = format!("{lp}self_attn.q_proj.weight");
         let (q_w, q_b, k_w, k_b, v_w, v_b) = if entries.iter().any(|e| e.name == q_name) {
@@ -587,6 +595,9 @@ pub fn load_resident_cuda_with_options_and_label(
         let mut cpu_progress = crate::LoadProgress::new("CPU", cpu_total);
         for l in gpu_layers..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
+            if l + 1 < n_layers {
+                oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[l + 1]);
+            }
             cpu_layers.push(oktin_core::cpu_engine::CpuLayer::load_with_cache_timings(
                 loader,
                 l,
