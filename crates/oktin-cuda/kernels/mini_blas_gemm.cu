@@ -594,7 +594,7 @@ int oktin_mini_blas_bf16_prefill_gemm(
 //   - Zero-padding LD=64 XOR swizzle: swz_c4(row, c) = c ^ ((row >> 1) & 3)
 //     -> 32/32 unique banks on LDS.32 (0 bank conflicts) + 16B STS.128 uint4 stores
 //   - Dual-tile dispatch:
-//       * 64x64  (17,920 B SMEM, 3 blk/SM / 75%): M >= 64  (up to 1.80x vs dp4a)
+//       * 64x64  (17,920 B SMEM, 3 blk/SM / 75%): M >= 32  (up to 1.80x vs dp4a)
 //       * 64x128 (26,624 B SMEM, 2 blk/SM / 50%): M >= 128 && N >= 128 (up to 2.31x / 18.1 TOPS)
 // ============================================================================
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -894,7 +894,7 @@ int oktin_mini_blas_q4_dp4a_prefill(
     static std::atomic<int> s_wmma_cc_ok[16]{};
     int dev = 0;
     bool use_wmma = false;
-    if (M >= 64 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+    if (M >= 32 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
         int st = s_wmma_cc_ok[dev].load(std::memory_order_acquire);
         if (st == 0) {
             int maj = 0, min = 0;

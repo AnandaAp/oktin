@@ -1411,8 +1411,11 @@ __global__ void kernel_q4_gemm_dp4a_prefill(
 }
 
 // Double-buffered cp.async DP4A prefill GEMM (Ampere+ sm_80+; clean fallback on < sm_80).
-// Overlaps global->shared weight loads with INT4xINT8 __dp4a math across M_TILE=8 tokens.
-__global__ void kernel_q4_gemm_dp4a_prefill_async(
+// Overlaps global->shared weight loads with INT4xINT8 __dp4a math across TM in {8, 16} tokens.
+} // extern "C"
+
+template <int TM>
+__device__ __forceinline__ void q4_gemm_dp4a_prefill_async_body(
     const uint8_t* __restrict__ weight_q4,    // [out_dim, in_dim / 2]
     const __nv_bfloat16* __restrict__ scales, // [out_dim, in_dim / 64]
     const int2* __restrict__ x_pairs,         // [batch_m, in_dim / 8]
@@ -1426,9 +1429,9 @@ __global__ void kernel_q4_gemm_dp4a_prefill_async(
     int warp_in_block = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp_in_block;
-    int m0 = blockIdx.y * 8;
+    int m0 = blockIdx.y * TM;
     if (row >= out_dim || m0 >= batch_m) return;
-    int m_cnt = (batch_m - m0 < 8) ? (batch_m - m0) : 8;
+    int m_cnt = (batch_m - m0 < TM) ? (batch_m - m0) : TM;
 
     int packed_u64 = in_dim >> 4; // 8 bytes = 16 Q4 weights per uint2
     int groups_per_row = in_dim >> 6;
@@ -1438,7 +1441,11 @@ __global__ void kernel_q4_gemm_dp4a_prefill_async(
     int i4_stride = packed_u64;
     bool is_group_leader = ((lane & 3) == 0);
 
-    float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float sums[TM];
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        sums[t] = 0.0f;
+    }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) uint2 s_w[2][4][32];
@@ -1524,6 +1531,40 @@ __global__ void kernel_q4_gemm_dp4a_prefill_async(
     }
 }
 
+__global__ void kernel_q4_gemm_dp4a_prefill_async(
+    const uint8_t* __restrict__ weight_q4,
+    const __nv_bfloat16* __restrict__ scales,
+    const int2* __restrict__ x_pairs,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ x_bias,
+    float* __restrict__ out,
+    int batch_m,
+    int out_dim,
+    int in_dim
+) {
+    q4_gemm_dp4a_prefill_async_body<8>(
+        weight_q4, scales, x_pairs, x_scales, x_bias, out, batch_m, out_dim, in_dim
+    );
+}
+
+__global__ void kernel_q4_gemm_dp4a_prefill_async_m16(
+    const uint8_t* __restrict__ weight_q4,
+    const __nv_bfloat16* __restrict__ scales,
+    const int2* __restrict__ x_pairs,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ x_bias,
+    float* __restrict__ out,
+    int batch_m,
+    int out_dim,
+    int in_dim
+) {
+    q4_gemm_dp4a_prefill_async_body<16>(
+        weight_q4, scales, x_pairs, x_scales, x_bias, out, batch_m, out_dim, in_dim
+    );
+}
+
+extern "C" {
+
 int oktin_q4_gemm_dp4a_prefill_async(
     const uint8_t* d_weight_q4,
     const void* d_scales_bf16,
@@ -1535,7 +1576,30 @@ int oktin_q4_gemm_dp4a_prefill_async(
     int out_dim,
     int in_dim
 ) {
+    if (batch_m <= 0 || out_dim <= 0 || in_dim <= 0) return 0;
+    if (!d_weight_q4 || !d_scales_bf16 || !d_x_pairs || !d_x_scales || !d_x_bias || !d_out) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((in_dim & 63) != 0) return (int)cudaErrorInvalidValue;
+    if ((((uintptr_t)d_weight_q4 & 7u) != 0u) || (((uintptr_t)d_x_pairs & 15u) != 0u)) {
+        return (int)cudaErrorInvalidValue;
+    }
     int warps_per_block = 4;
+    if (batch_m >= 16) {
+        dim3 grid((out_dim + warps_per_block - 1) / warps_per_block, (batch_m + 15) / 16);
+        kernel_q4_gemm_dp4a_prefill_async_m16<<<grid, warps_per_block * 32, 0, decode_stream()>>>(
+            d_weight_q4,
+            (const __nv_bfloat16*)d_scales_bf16,
+            (const int2*)d_x_pairs,
+            d_x_scales,
+            d_x_bias,
+            d_out,
+            batch_m,
+            out_dim,
+            in_dim
+        );
+        return (int)cudaGetLastError();
+    }
     dim3 grid((out_dim + warps_per_block - 1) / warps_per_block, (batch_m + 7) / 8);
     kernel_q4_gemm_dp4a_prefill_async<<<grid, warps_per_block * 32, 0, decode_stream()>>>(
         d_weight_q4,
