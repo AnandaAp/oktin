@@ -171,9 +171,30 @@ impl ResidentCudaEngine {
         let is_sm75_plus = super::cuda_sm_version()
             .map(|(maj, min)| maj * 10 + min >= 75)
             .unwrap_or(false);
+        let is_sm80_plus = super::cuda_sm_version()
+            .map(|(maj, _)| maj >= 8)
+            .unwrap_or(false);
+        let max_prefill_chunk = if is_sm80_plus {
+            let need_512 =
+                super::buffers::prefill_scratch_bytes(cfg, 512).saturating_add(256 * 1024 * 1024);
+            let mut cur_dev: i32 = 0;
+            let mut free_b: usize = 0;
+            let mut total_b: usize = 0;
+            if unsafe {
+                oktin_cuda_get_device(&mut cur_dev) == 0
+                    && oktin_cuda_mem_info_device(cur_dev, &mut free_b, &mut total_b) == 0
+            } && free_b >= need_512
+            {
+                512usize
+            } else {
+                PREFILL_CHUNK
+            }
+        } else {
+            PREFILL_CHUNK
+        };
         let desired_m = resolve_prefill_chunk(
             self.governor_prefill_chunk,
-            PREFILL_CHUNK,
+            max_prefill_chunk,
             total,
             is_sm75_plus,
         );
@@ -188,7 +209,7 @@ impl ResidentCudaEngine {
                     // Graceful low-VRAM fallback: step down through smaller chunk sizes while
                     // keeping any already-allocated scratch buffer if growth fails.
                     let mut last_err = first_err;
-                    for &fallback_m in &[128usize, 64, 32, 8] {
+                    for &fallback_m in &[256usize, 128, 64, 32, 8] {
                         if fallback_m < desired_m && fallback_m > current_m {
                             match PrefillScratch::alloc(cfg, fallback_m) {
                                 Ok(s) => {

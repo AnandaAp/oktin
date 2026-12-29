@@ -734,6 +734,34 @@ pub struct ResidentConfig {
 #[cfg(feature = "cuda")]
 pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
+/// Returns exact device scratchpad bytes required for `PrefillScratch::alloc(cfg, chunk)`.
+pub fn prefill_scratch_bytes(cfg: &ResidentConfig, chunk: usize) -> usize {
+    if chunk == 0 {
+        return 0;
+    }
+    let max_dim = cfg.hidden.max(cfg.q_dim).max(cfg.inter_dim);
+    let max_pairs = chunk.saturating_mul(max_dim.div_ceil(8));
+    let max_groups = chunk.saturating_mul(max_dim.div_ceil(64));
+    let alloc_sz = |n: usize| n.max(4);
+    alloc_sz(chunk.saturating_mul(4))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.hidden).saturating_mul(4)))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.hidden).saturating_mul(4)))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.q_dim).saturating_mul(4)))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.kv_dim).saturating_mul(4)))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.kv_dim).saturating_mul(4)))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.q_dim).saturating_mul(4)))
+        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.hidden).saturating_mul(4)))
+        .saturating_add(alloc_sz(
+            chunk.saturating_mul(cfg.inter_dim).saturating_mul(4),
+        ))
+        .saturating_add(alloc_sz(
+            chunk.saturating_mul(cfg.inter_dim).saturating_mul(4),
+        ))
+        .saturating_add(alloc_sz(max_pairs.saturating_mul(8)))
+        .saturating_add(alloc_sz(max_groups.saturating_mul(4)))
+        .saturating_add(alloc_sz(max_groups.saturating_mul(4)))
+}
+
 #[cfg(feature = "cuda")]
 pub(super) struct PrefillScratch {
     pub(super) max_m: usize,
