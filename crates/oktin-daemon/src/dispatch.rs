@@ -1,6 +1,28 @@
 use super::*;
 
-pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStream>>) {
+#[inline(never)]
+fn log_resident_prefix_telemetry(
+    backend: &str,
+    prefix_hit_tokens: usize,
+    prefix_total_tokens: usize,
+    tombstoned_blocks: usize,
+) {
+    if std::env::var("OKTIN_LOAD_TIMING").ok().as_deref() == Some("1") {
+        oktin_log!(
+            LogLevel::Info,
+            "oktin-daemon",
+            "resident_prefix_tombstone",
+            "backend={backend} prefix_hit_tokens={prefix_hit_tokens} prefix_total_tokens={prefix_total_tokens} tombstoned_blocks={tombstoned_blocks}"
+        );
+    }
+}
+
+pub(crate) fn dispatch_request(
+    req: Request,
+    state: &DaemonState,
+    writer: &Arc<Mutex<IpcStream>>,
+    session_key: u64,
+) {
     match req.method {
         Method::Ping => {
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -10,6 +32,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let _ = write_ndjson_line(writer, &format_models_list(&req.id, &models));
         }
         Method::SessionClear => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.invalidate_session(session_key);
+            }
             if let Ok(mut engine_guard) = state.engine.lock() {
                 engine_guard.clear_session_kv();
             }
@@ -40,6 +65,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
         }
         Method::Trim => {
             let mut reclaimed_bytes = 0usize;
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_all();
+            }
             if let Ok(mut engine_guard) = state.engine.lock() {
                 if state.zdr.allow_kv_spill {
                     let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
@@ -174,14 +202,49 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             }
         }
         Method::InferStream => {
-            let prompt = req.prompt.as_deref().unwrap_or("");
-            if prompt.is_empty() {
+            let raw_prompt = req.prompt.as_deref().unwrap_or("");
+            if raw_prompt.is_empty() {
                 let _ = write_ndjson_line(
                     writer,
                     &format_error(&req.id, "missing_prompt", "prompt is required"),
                 );
                 return;
             }
+
+            struct ZeroizeStringGuard(Option<String>, bool);
+            impl Drop for ZeroizeStringGuard {
+                #[inline(never)]
+                fn drop(&mut self) {
+                    if self.1
+                        && let Some(ref mut buf) = self.0
+                    {
+                        // SAFETY: zeroizing all UTF-8 bytes to 0x00 keeps valid UTF-8 before drop.
+                        unsafe { oktin_protocol::zeroize_bytes(buf.as_bytes_mut()) };
+                    }
+                }
+            }
+            let zdr_zeroize = state.zdr.mode != ZdrMode::Standard;
+            let _shed_prompt_guard = if state.shed_noise {
+                let (shed_out, stats) = crate::noise_shed::shed_noise(raw_prompt);
+                if std::env::var("OKTIN_LOAD_TIMING").ok().as_deref() == Some("1") {
+                    oktin_log!(
+                        LogLevel::Info,
+                        "oktin-daemon",
+                        "noise_shed",
+                        "shed_spans={} bytes_before={} bytes_after={}",
+                        stats.shed_spans,
+                        stats.bytes_before,
+                        stats.bytes_after
+                    );
+                }
+                match shed_out {
+                    std::borrow::Cow::Owned(s) => ZeroizeStringGuard(Some(s), zdr_zeroize),
+                    std::borrow::Cow::Borrowed(_) => ZeroizeStringGuard(None, false),
+                }
+            } else {
+                ZeroizeStringGuard(None, false)
+            };
+            let prompt: &str = _shed_prompt_guard.0.as_deref().unwrap_or(raw_prompt);
 
             let cancel_flag = state.register_request(&req.id);
             let started = Instant::now();
@@ -238,7 +301,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     // Already formatted as multi-turn chat prompt; do not double-wrap.
                     tok.encode_with_special(prompt)
                 } else {
-                    let formatted = if tok.has_special_tokens("<|im_start|>", "<|im_end|>") {
+                    let mut formatted = if tok.has_special_tokens("<|im_start|>", "<|im_end|>") {
                         if let Some(s) = sys {
                             format!(
                                 "<|im_start|>system\n{s}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
@@ -277,7 +340,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     } else {
                         prompt.to_string()
                     };
-                    tok.encode_with_special(&formatted)
+                    let ids = tok.encode_with_special(&formatted);
+                    if zdr_zeroize {
+                        // SAFETY: zeroizing all bytes to 0x00 keeps valid UTF-8 before drop.
+                        unsafe { oktin_protocol::zeroize_bytes(formatted.as_bytes_mut()) };
+                    }
+                    ids
                 }
             } else if let Some(s) = sys {
                 tokenize_words(&format!("{s}\n\n{prompt}"))
@@ -305,12 +373,25 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let token_ids: &[u32] = &_token_ids_guard;
 
             if let Some(loader) = &state.model {
+                // On macOS, pthread QoS is per-thread; apply active governor QoS on this
+                // request-serving thread as well as on startup.
+                #[cfg(target_os = "macos")]
+                {
+                    let mode = state
+                        .governor_mode
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
+                    oktin_hw::governor::apply_os_qos(mode);
+                }
                 apply_sampling_to_engines(state, effective_cfg);
+                // Consume json_mode once per InferStream across both CPU and CUDA paths
+                // so a CPU-only build never leaves the flag stuck on.
                 let global_json_mode = state.json_mode.swap(false, Ordering::SeqCst);
                 let use_json_mode = req_json_mode.unwrap_or(global_json_mode);
-                #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
-                let mut json_constraint =
+                let json_constraint =
                     use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
+                let mut emitter = StreamEmitter::new(json_constraint);
                 let role_end = state.arch_desc.chat_role_end;
                 let eos_id = state
                     .tokenizer
@@ -330,16 +411,29 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     if let Ok(mut cg) = state.cuda.engine.lock()
                         && let Some(ref mut ce) = *cg
                     {
-                        if !state.zdr.allow_prefix_cache {
+                        let prefix_plan = state
+                            .resident_prefix
+                            .lock()
+                            .map(|mut rp| rp.prepare(&state.zdr, session_key, token_ids))
+                            .unwrap_or_default();
+                        if prefix_plan.prefix_reuse_len == 0 {
                             ce.clear_kv();
+                        } else {
+                            ce.truncate_kv(prefix_plan.prefix_reuse_len);
                         }
+                        log_resident_prefix_telemetry(
+                            "cuda",
+                            prefix_plan.prefix_reuse_len,
+                            token_ids.len(),
+                            prefix_plan.tombstoned_blocks,
+                        );
                         if avail_ram_mb < 512 {
-                            let freed = ce.trim_memory();
+                            let freed = ce.trim_host_ram();
                             oktin_log!(
                                 LogLevel::Warn,
                                 "oktin-daemon",
                                 "pressure_auto_trim",
-                                "low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
+                                "low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB host scratch (preserved CUDA graphs & VRAM KV)",
                                 freed as f64 / (1024.0 * 1024.0)
                             );
                         }
@@ -356,11 +450,14 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         } else {
                             None
                         };
-                        if !state.zdr.allow_prefix_cache
-                            && let Some(ref mut draft) =
-                                draft_guard.as_mut().and_then(|g| g.as_mut())
+                        if let Some(ref mut draft) =
+                            draft_guard.as_mut().and_then(|g| g.as_mut())
                         {
-                            draft.clear_kv();
+                            if prefix_plan.prefix_reuse_len == 0 {
+                                draft.clear_kv();
+                            } else {
+                                draft.truncate_kv(prefix_plan.prefix_reuse_len);
+                            }
                         }
                         let gpu_res =
                             if let Some(draft) = draft_guard.as_mut().and_then(|g| g.as_mut()) {
@@ -380,16 +477,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                         ttft_ms = started.elapsed().as_millis() as u64;
                                         first = false;
                                     }
-                                    let piece = if let Some(tok) = &state.tokenizer {
-                                        tok.decode(&[tok_id])
-                                    } else {
-                                        format!("<tok{tok_id}> ")
-                                    };
-                                    emit_delta_checked(
+                                    emitter.emit_token(
                                         writer,
                                         &req.id,
-                                        &piece,
-                                        &mut json_constraint,
+                                        state.tokenizer.as_ref(),
+                                        tok_id,
                                     )
                                 },
                             )
@@ -399,6 +491,50 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                         LogLevel::Info,
                                         "oktin-daemon",
                                         "speculative_stats",
+                                        "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                        stats.rounds,
+                                        stats.proposed,
+                                        stats.accepted,
+                                        stats.acceptance_rate() * 100.0,
+                                        stats.avg_tokens_per_round(),
+                                    );
+                                }
+                                (c, p, o)
+                            })
+                            } else if state.speculative_ngram.load(Ordering::Relaxed)
+                                && ce.sampling.temperature <= 0.0
+                                && ce.cpu_layer_count() == 0
+                            {
+                                let draft_k = state.speculative_k.load(Ordering::SeqCst);
+                                ce.generate_ngram_speculative_stream(
+                                token_ids,
+                                max_new,
+                                eos_id,
+                                draft_k,
+                                &mut || cancel_flag.load(Ordering::SeqCst),
+                                |tok_id| {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        cancelled = true;
+                                        return false;
+                                    }
+                                    if first {
+                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        first = false;
+                                    }
+                                    emitter.emit_token(
+                                        writer,
+                                        &req.id,
+                                        state.tokenizer.as_ref(),
+                                        tok_id,
+                                    )
+                                },
+                            )
+                            .map(|(c, p, o, stats)| {
+                                if stats.proposed > 0 {
+                                    oktin_log!(
+                                        LogLevel::Info,
+                                        "oktin-daemon",
+                                        "ngram_speculative_stats",
                                         "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
                                         stats.rounds,
                                         stats.proposed,
@@ -424,16 +560,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                             ttft_ms = started.elapsed().as_millis() as u64;
                                             first = false;
                                         }
-                                        let piece = if let Some(tok) = &state.tokenizer {
-                                            tok.decode(&[tok_id])
-                                        } else {
-                                            format!("<tok{tok_id}> ")
-                                        };
-                                        emit_delta_checked(
+                                        emitter.emit_token(
                                             writer,
                                             &req.id,
-                                            &piece,
-                                            &mut json_constraint,
+                                            state.tokenizer.as_ref(),
+                                            tok_id,
                                         )
                                     },
                                 )
@@ -443,11 +574,33 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         }
                         state.unregister_request(&req.id);
                         if cancelled {
+                            if let Ok(mut rp) = state.resident_prefix.lock() {
+                                rp.clear_active();
+                            }
+                            ce.clear_kv();
+                            if let Some(ref mut draft) =
+                                draft_guard.as_mut().and_then(|g| g.as_mut())
+                            {
+                                draft.clear_kv();
+                            }
                             let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                             return;
                         }
                         match gpu_res {
                             Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                if ResidentPrefixBridge::is_enabled(&state.zdr) {
+                                    if let Ok(mut rp) = state.resident_prefix.lock() {
+                                        rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
+                                    }
+                                } else {
+                                    ce.clear_kv();
+                                    if let Some(ref mut draft) =
+                                        draft_guard.as_mut().and_then(|g| g.as_mut())
+                                    {
+                                        draft.clear_kv();
+                                    }
+                                }
+                                let _ = emitter.flush(writer, &req.id);
                                 let total_s = started.elapsed().as_secs_f32();
                                 let total_ms = (total_s * 1000.0) as f64;
                                 let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
@@ -510,6 +663,15 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 );
                             }
                             Err(err) => {
+                                if let Ok(mut rp) = state.resident_prefix.lock() {
+                                    rp.clear_active();
+                                }
+                                ce.clear_kv();
+                                if let Some(ref mut draft) =
+                                    draft_guard.as_mut().and_then(|g| g.as_mut())
+                                {
+                                    draft.clear_kv();
+                                }
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_error(&req.id, "cuda_error", &err.to_string()),
@@ -537,29 +699,18 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                     cancelled = true;
                                     break;
                                 }
-                                let next_id = logits
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, v)| v.is_finite())
-                                    .max_by(|a, b| a.1.total_cmp(b.1))
-                                    .map(|(i, _)| i as u32)
-                                    .unwrap_or(0);
-                                output_tokens += 1;
-                                let piece = if let Some(tok) = &state.tokenizer {
-                                    tok.decode(&[next_id])
-                                } else {
-                                    format!("<tok{next_id}> ")
-                                };
-                                if !emit_delta_checked(
-                                    writer,
-                                    &req.id,
-                                    &piece,
-                                    &mut json_constraint,
-                                ) {
-                                    cancelled = true;
+                                let next_id = oktin_backend::math::argmax_f32(&logits);
+                                if eos_id == Some(next_id) {
                                     break;
                                 }
-                                if eos_id == Some(next_id) {
+                                output_tokens += 1;
+                                if !emitter.emit_token(
+                                    writer,
+                                    &req.id,
+                                    state.tokenizer.as_ref(),
+                                    next_id,
+                                ) {
+                                    cancelled = true;
                                     break;
                                 }
                                 match be.decode_step(next_id, pos) {
@@ -582,6 +733,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 let _ =
                                     write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                             } else {
+                                let _ = emitter.flush(writer, &req.id);
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_done(
@@ -610,9 +762,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 if let Ok(mut cq) = state.cpu_q4_engine.lock()
                     && let Some(ref mut ce) = *cq
                 {
-                    if !state.zdr.allow_prefix_cache {
+                    let prefix_plan = state
+                        .resident_prefix
+                        .lock()
+                        .map(|mut rp| rp.prepare(&state.zdr, session_key, token_ids))
+                        .unwrap_or_default();
+                    if prefix_plan.prefix_reuse_len == 0 {
                         ce.clear_kv();
+                    } else {
+                        ce.truncate_kv(prefix_plan.prefix_reuse_len);
                     }
+                    log_resident_prefix_telemetry(
+                        "cpu",
+                        prefix_plan.prefix_reuse_len,
+                        token_ids.len(),
+                        prefix_plan.tombstoned_blocks,
+                    );
                     ce.set_governor_hints(
                         state.live_prefill_chunk.load(Ordering::Relaxed),
                         state.live_yield_ms.load(Ordering::Relaxed),
@@ -622,13 +787,13 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
                     #[cfg(feature = "vision")]
-                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> = if let Some(raw) =
-                        req.prompt.as_deref()
-                        && let Some(start) = raw.find("[image:data:image/")
-                        && let Some(end_rel) = raw[start..].find(']')
+                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> = if let Some(start) =
+                        prompt.find("[image:data:image/")
+                        && let Some(end_rel) = prompt[start..].find(']')
                         && let Some(loader) = state.model.as_ref()
                         && oktin_core::vision::VisionProjector::is_vision_loader(loader.as_ref())
                     {
+                        let raw = prompt;
                         let uri = &raw[start + 7..start + end_rel];
                         let zeroize = state.zdr.mode != ZdrMode::Standard;
                         let vp = match oktin_core::vision::VisionProjector::from_loader(
@@ -637,6 +802,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         ) {
                             Ok(v) => v,
                             Err(e) => {
+                                state.unregister_request(&req.id);
+                                if let Ok(mut rp) = state.resident_prefix.lock() {
+                                    rp.clear_active();
+                                }
+                                ce.clear_kv();
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_error(&req.id, "vision_error", &e),
@@ -647,6 +817,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         let (vis_embeds, _np) = match vp.encode_image_base64(uri, zeroize) {
                             Ok(r) => r,
                             Err(e) => {
+                                state.unregister_request(&req.id);
+                                if let Ok(mut rp) = state.resident_prefix.lock() {
+                                    rp.clear_active();
+                                }
+                                ce.clear_kv();
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_error(&req.id, "vision_error", &e),
@@ -666,81 +841,111 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     } else {
                         None
                     };
-                    #[cfg(feature = "vision")]
-                    let (cached_tokens, _new_prefill, output_tokens) =
+                    let mut on_cpu_tok = |tok_id: u32| -> bool {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            return false;
+                        }
+                        if first {
+                            ttft_ms = started.elapsed().as_millis() as u64;
+                            first = false;
+                        }
+                        emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
+                    };
+                    #[cfg_attr(not(feature = "vision"), allow(unused_mut))]
+                    let mut used_vision = false;
+                    let (cached_tokens, _new_prefill, output_tokens) = {
+                        #[cfg(feature = "vision")]
                         if let Some((mut vis_embeds, mut clean_toks)) = vis_prefix {
+                            used_vision = true;
                             let res = ce.generate_stream_with_prefix(
                                 &vis_embeds,
                                 &clean_toks,
                                 max_new,
                                 eos_id,
-                                |tok_id| {
-                                    if cancel_flag.load(Ordering::SeqCst) {
-                                        cancelled = true;
-                                        return false;
-                                    }
-                                    if first {
-                                        ttft_ms = started.elapsed().as_millis() as u64;
-                                        first = false;
-                                    }
-                                    let piece = if let Some(tok) = &state.tokenizer {
-                                        tok.decode(&[tok_id])
-                                    } else {
-                                        format!("<tok{tok_id}> ")
-                                    };
-                                    emit_delta_checked(
-                                        writer,
-                                        &req.id,
-                                        &piece,
-                                        &mut json_constraint,
-                                    )
-                                },
+                                &mut on_cpu_tok,
                             );
                             if state.zdr.mode != ZdrMode::Standard {
                                 oktin_protocol::zeroize_f32(&mut vis_embeds);
                                 oktin_protocol::zeroize_u32(&mut clean_toks);
                             }
                             res
+                        } else if state.speculative_ngram.load(Ordering::Relaxed)
+                            && ce.sampling.temperature <= 0.0
+                        {
+                            let draft_k = state.speculative_k.load(Ordering::SeqCst);
+                            let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
+                                token_ids,
+                                max_new,
+                                eos_id,
+                                draft_k,
+                                &mut on_cpu_tok,
+                            );
+                            if stats.proposed > 0 {
+                                oktin_log!(
+                                    LogLevel::Info,
+                                    "oktin-daemon",
+                                    "ngram_speculative_stats",
+                                    "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                    stats.rounds,
+                                    stats.proposed,
+                                    stats.accepted,
+                                    stats.acceptance_rate() * 100.0,
+                                    stats.avg_tokens_per_round(),
+                                );
+                            }
+                            (c, p, o)
                         } else {
-                            ce.generate_stream(token_ids, max_new, eos_id, |tok_id| {
-                                if cancel_flag.load(Ordering::SeqCst) {
-                                    cancelled = true;
-                                    return false;
-                                }
-                                if first {
-                                    ttft_ms = started.elapsed().as_millis() as u64;
-                                    first = false;
-                                }
-                                let piece = if let Some(tok) = &state.tokenizer {
-                                    tok.decode(&[tok_id])
-                                } else {
-                                    format!("<tok{tok_id}> ")
-                                };
-                                emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
-                            })
-                        };
-                    #[cfg(not(feature = "vision"))]
-                    let (cached_tokens, _new_prefill, output_tokens) =
-                        ce.generate_stream(token_ids, max_new, eos_id, |tok_id| {
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                cancelled = true;
-                                return false;
+                            ce.generate_stream(token_ids, max_new, eos_id, &mut on_cpu_tok)
+                        }
+                        #[cfg(not(feature = "vision"))]
+                        if state.speculative_ngram.load(Ordering::Relaxed)
+                            && ce.sampling.temperature <= 0.0
+                        {
+                            let draft_k = state.speculative_k.load(Ordering::SeqCst);
+                            let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
+                                token_ids,
+                                max_new,
+                                eos_id,
+                                draft_k,
+                                &mut on_cpu_tok,
+                            );
+                            if stats.proposed > 0 {
+                                oktin_log!(
+                                    LogLevel::Info,
+                                    "oktin-daemon",
+                                    "ngram_speculative_stats",
+                                    "rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
+                                    stats.rounds,
+                                    stats.proposed,
+                                    stats.accepted,
+                                    stats.acceptance_rate() * 100.0,
+                                    stats.avg_tokens_per_round(),
+                                );
                             }
-                            if first {
-                                ttft_ms = started.elapsed().as_millis() as u64;
-                                first = false;
-                            }
-                            let piece = if let Some(tok) = &state.tokenizer {
-                                tok.decode(&[tok_id])
-                            } else {
-                                format!("<tok{tok_id}> ")
-                            };
-                            emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
-                        });
+                            (c, p, o)
+                        } else {
+                            ce.generate_stream(token_ids, max_new, eos_id, &mut on_cpu_tok)
+                        }
+                    };
                     state.unregister_request(&req.id);
                     if cancelled {
+                        if let Ok(mut rp) = state.resident_prefix.lock() {
+                            rp.clear_active();
+                        }
+                        ce.clear_kv();
                         let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                     } else {
+                        if used_vision {
+                            if let Ok(mut rp) = state.resident_prefix.lock() {
+                                rp.clear_active();
+                            }
+                        } else if ResidentPrefixBridge::is_enabled(&state.zdr) {
+                            if let Ok(mut rp) = state.resident_prefix.lock() {
+                                rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
+                            }
+                        }
+                        let _ = emitter.flush(writer, &req.id);
                         let total_s = started.elapsed().as_secs_f32();
                         let total_ms = (total_s * 1000.0) as f64;
                         let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
@@ -782,7 +987,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 stop_reason: "completed".to_string(),
                             },
                         );
-                        if !state.zdr.allow_prefix_cache {
+                        if !ResidentPrefixBridge::is_enabled(&state.zdr) {
                             ce.clear_kv();
                         }
                         let _ = write_ndjson_line(
@@ -836,12 +1041,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                             ttft_ms = started.elapsed().as_millis() as u64;
                             first = false;
                         }
-                        let piece = if let Some(tok) = &state.tokenizer {
-                            tok.decode(&[tok_id])
-                        } else {
-                            format!("<tok{tok_id}> ")
-                        };
-                        emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
+                        emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
                     },
                 );
 
@@ -854,6 +1054,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
 
                 match stream_res {
                     Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                        let _ = emitter.flush(writer, &req.id);
                         let _ = write_ndjson_line(
                             writer,
                             &format_done(
@@ -950,6 +1151,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             );
         }
         Method::Embed => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_active();
+            }
             let input = req.prompt.as_deref().unwrap_or("");
             if input.is_empty() {
                 let _ = write_ndjson_line(
@@ -1061,6 +1265,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             );
         }
         Method::Rerank | Method::Score => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_active();
+            }
             let query = req.system.as_deref().unwrap_or("");
             let docs_raw = req.prompt.as_deref().unwrap_or("");
             let docs = if docs_raw.trim_start().starts_with('{')
@@ -1280,6 +1487,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             );
         }
         Method::Classify => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_active();
+            }
             let input = req.prompt.as_deref().unwrap_or("");
             if input.is_empty() {
                 let _ = write_ndjson_line(

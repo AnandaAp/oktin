@@ -1,5 +1,6 @@
 pub mod calibrate;
 pub mod cuda_loader;
+pub mod noise_shed;
 pub mod profiles;
 pub mod rocm_loader;
 
@@ -7,7 +8,7 @@ use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
     IpcError, IpcServer, IpcStream, Method, ModelDescriptor, Request, TokenUsage, format_cancelled,
-    format_delta, format_done, format_error, format_models_list, format_pong,
+    format_delta_into, format_done, format_error, format_models_list, format_pong,
     format_preflight_rejected,
 };
 use oktin_loader::{MappedModel, ModelFormatLoader, open_model_auto};
@@ -47,6 +48,170 @@ impl Default for CudaRuntimeState {
     }
 }
 
+/// Plan returned by [`ResidentPrefixBridge::prepare`] before resident prefill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentPrefixPlan {
+    /// Block-aligned number of leading prompt tokens safe to reuse (`0` when cold,
+    /// cross-session, tombstoned at block 0, or disabled by ZDR).
+    pub prefix_reuse_len: usize,
+    /// Number of stale trailing blocks tombstoned by this transition.
+    pub tombstoned_blocks: usize,
+    /// Monotonic invalidation epoch captured at `prepare`; checked on `commit` to ignore
+    /// completions that raced with `SessionClear`, `Trim`, model reload, or ZDR changes.
+    pub epoch: u64,
+}
+
+/// Phase 2A exact prefix-split + tombstone coordinator bridging `oktin-kv`
+/// (`RadixPrefixTree` + `KvCacheManager`) into resident CPU and CUDA engines.
+pub struct ResidentPrefixBridge {
+    kv: oktin_kv::KvCacheManager,
+    active_session: Option<u64>,
+    active_blocks: Vec<(u64, u64)>,
+    max_radix_tokens: usize,
+    epoch: u64,
+}
+
+impl Default for ResidentPrefixBridge {
+    fn default() -> Self {
+        Self::new(16, 65_536)
+    }
+}
+
+impl ResidentPrefixBridge {
+    pub fn new(block_size: usize, max_radix_tokens: usize) -> Self {
+        Self {
+            kv: oktin_kv::KvCacheManager::new(
+                block_size.max(1),
+                oktin_kv::KvQuantization::F32,
+                16 * 1024 * 1024,
+                16 * 1024 * 1024,
+                None,
+            ),
+            active_session: None,
+            active_blocks: Vec::new(),
+            max_radix_tokens: max_radix_tokens.max(block_size.max(1)),
+            epoch: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(zdr: &ZdrPolicy) -> bool {
+        zdr.mode == ZdrMode::Standard && zdr.allow_prefix_cache
+    }
+
+    /// Validates reusable prefix length for `(session_key, tokens)` and tombstones any
+    /// modified trailing blocks immediately. Strictly disabled unless
+    /// `zdr.mode == ZdrMode::Standard && zdr.allow_prefix_cache`.
+    #[inline(never)]
+    pub fn prepare(
+        &mut self,
+        zdr: &ZdrPolicy,
+        session_key: u64,
+        tokens: &[u32],
+    ) -> ResidentPrefixPlan {
+        if !Self::is_enabled(zdr) {
+            self.clear_all();
+            return ResidentPrefixPlan {
+                epoch: self.epoch,
+                ..Default::default()
+            };
+        }
+        let block_sz = self.kv.block_size();
+        let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
+        if self.active_session != Some(session_key) {
+            self.active_session = None;
+            self.active_blocks.clear();
+            return ResidentPrefixPlan {
+                epoch: self.epoch,
+                ..Default::default()
+            };
+        }
+
+        let first_diff = self
+            .active_blocks
+            .iter()
+            .zip(new_blocks.iter())
+            .take_while(|(a, (b, _))| *a == b)
+            .count();
+
+        let mut tombstoned_blocks = 0usize;
+        if first_diff < self.active_blocks.len() {
+            let stale: Vec<(u64, u64)> = self.active_blocks[first_diff..].to_vec();
+            // `invalidate_from_slot` tombstones `stale[0]` and all prefix-chained descendants.
+            let _ = self.kv.radix_invalidate_from_slot(session_key, stale[0].0);
+            tombstoned_blocks = self.kv.tombstone_blocks(&stale);
+            self.active_blocks.truncate(first_diff);
+        }
+
+        let kv_live_tokens = self.kv.lookup_prefix_session_len(session_key, tokens);
+        let max_aligned = (tokens.len().saturating_sub(1) / block_sz) * block_sz;
+        let prefix_reuse_len = (first_diff * block_sz)
+            .min(kv_live_tokens)
+            .min(max_aligned);
+
+        ResidentPrefixPlan {
+            prefix_reuse_len,
+            tombstoned_blocks,
+            epoch: self.epoch,
+        }
+    }
+
+    /// Records the committed resident prompt blocks after prefill completes cleanly,
+    /// skipping commit if an invalidation/clear raced with the in-flight request (`epoch` mismatch).
+    #[inline(never)]
+    pub fn commit(&mut self, zdr: &ZdrPolicy, session_key: u64, expected_epoch: u64, tokens: &[u32]) {
+        if !Self::is_enabled(zdr) || self.epoch != expected_epoch {
+            return;
+        }
+        let block_sz = self.kv.block_size();
+        let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
+        for (idx, &(key, tok_count)) in new_blocks.iter().enumerate() {
+            let end = (idx + 1) * block_sz;
+            if !self.kv.has_block_128(key) {
+                self.kv
+                    .insert_block_meta_128(key, tok_count, oktin_kv::KvBlockRole::History);
+            }
+            self.kv
+                .radix_insert_for_session(session_key, &tokens[..end], key.0);
+        }
+        let _ = self.kv.radix_evict_to_budget(self.max_radix_tokens);
+        self.active_session = Some(session_key);
+        self.active_blocks = new_blocks.into_iter().map(|(k, _)| k).collect();
+    }
+
+    /// Clears only the active resident slot tracking (e.g., on cancelled/errored prefill).
+    pub fn clear_active(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active_session = None;
+        self.active_blocks.clear();
+    }
+
+    /// Invalidates all cached prefix state for `session_key` (e.g., `Method::SessionClear`).
+    pub fn invalidate_session(&mut self, session_key: u64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let _ = self.kv.radix_invalidate_session(session_key);
+        if self.active_session == Some(session_key) {
+            let stale = std::mem::take(&mut self.active_blocks);
+            let _ = self.kv.tombstone_blocks(&stale);
+            self.active_session = None;
+        }
+    }
+
+    /// Clears and tombstones all resident prefix state across every session
+    /// (e.g., `Method::Trim`, model reload, governor auto-trim, or ZDR Strict).
+    #[inline(never)]
+    pub fn clear_all(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active_session = None;
+        self.active_blocks.clear();
+        let _ = self.kv.tombstone_all();
+    }
+
+    pub fn cached_radix_tokens(&self) -> usize {
+        self.kv.radix_cached_tokens()
+    }
+}
+
 pub struct DaemonState {
     pub profile: HardwareProfile,
     pub model: Option<Box<dyn ModelFormatLoader>>,
@@ -55,9 +220,12 @@ pub struct DaemonState {
     pub engine: Mutex<TransformerEngine>,
     pub backend_engine: Mutex<Option<Box<dyn oktin_backend::ComputeBackend>>>,
     pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
+    pub resident_prefix: Mutex<ResidentPrefixBridge>,
     #[cfg(feature = "cuda")]
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
+    pub speculative_ngram: AtomicBool,
+    pub speculative_k: AtomicUsize,
     pub pending_session_configs: Mutex<HashMap<String, String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
     pub live_prefill_chunk: AtomicUsize,
@@ -68,6 +236,7 @@ pub struct DaemonState {
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
+    pub shed_noise: bool,
     pub load_ms: AtomicU64,
 }
 
@@ -97,6 +266,9 @@ impl DaemonState {
             .filter(|a| *a != oktin_loader::arch::ModelArch::Unknown)
             .map(|a| a.descriptor())
             .unwrap_or_else(|| Self::detect_arch(&model_name));
+        let initial_mode = oktin_hw::governor::GovernorMode::Auto;
+        let initial_plan =
+            oktin_hw::governor::sample_live_plan(initial_mode, profile.memory.total_mb);
         // Default to 1 because resident engines share a single mutable KV cache and
         // sampling config per daemon instance; callers may opt into 2..=16 explicitly.
         let max_concurrent = std::env::var("OKTIN_MAX_CONCURRENT")
@@ -124,19 +296,23 @@ impl DaemonState {
             engine: Mutex::new(engine),
             backend_engine: Mutex::new(None),
             cpu_q4_engine: Mutex::new(None),
+            resident_prefix: Mutex::new(ResidentPrefixBridge::default()),
             #[cfg(feature = "cuda")]
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
+            speculative_ngram: AtomicBool::new(false),
+            speculative_k: AtomicUsize::new(4),
             pending_session_configs: Mutex::new(HashMap::new()),
-            governor_mode: Mutex::new(oktin_hw::governor::GovernorMode::Auto),
-            live_prefill_chunk: AtomicUsize::new(32),
-            live_yield_ms: AtomicU64::new(0),
-            live_trim_level: AtomicU8::new(0),
+            governor_mode: Mutex::new(initial_mode),
+            live_prefill_chunk: AtomicUsize::new(initial_plan.prefill_chunk),
+            live_yield_ms: AtomicU64::new(initial_plan.yield_ms),
+            live_trim_level: AtomicU8::new(initial_plan.trim_level.as_u8()),
             active_requests: Mutex::new(HashMap::new()),
             batch_scheduler: BatchScheduler::new(max_concurrent, 32),
             profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
+            shed_noise: false,
             load_ms: AtomicU64::new(0),
         }
     }
@@ -146,6 +322,29 @@ impl DaemonState {
     pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
+        }
+        if !ResidentPrefixBridge::is_enabled(&zdr) {
+            if let Ok(mut rp) = self.resident_prefix.lock() {
+                rp.clear_all();
+            }
+            if let Ok(mut cpu_guard) = self.cpu_q4_engine.lock()
+                && let Some(ce) = cpu_guard.as_mut()
+            {
+                ce.clear_kv();
+            }
+            #[cfg(feature = "cuda")]
+            {
+                if let Ok(mut cuda_guard) = self.cuda.engine.lock()
+                    && let Some(ce) = cuda_guard.as_mut()
+                {
+                    ce.clear_kv();
+                }
+                if let Ok(mut draft_guard) = self.cuda.draft_engine.lock()
+                    && let Some(de) = draft_guard.as_mut()
+                {
+                    de.clear_kv();
+                }
+            }
         }
         self.zdr = zdr;
     }
@@ -198,6 +397,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         thread::spawn(move || {
             let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
+            let mut last_qos: Option<(oktin_hw::governor::GovernorMode, bool)> = None;
             let mut last_trim_level = oktin_hw::governor::TrimLevel::L0Normal;
             loop {
                 thread::sleep(Duration::from_millis(500));
@@ -216,6 +416,18 @@ impl DaemonState {
                     .live_trim_level
                     .store(plan.trim_level.as_u8(), Ordering::Relaxed);
 
+                // Re-apply OS QoS on mode or desktop-pressure transitions so EcoQoS never
+                // stays stuck after startup load clears or mode switches to Dedicated.
+                let qos_key = (mode, plan.desktop_pressured);
+                if last_qos != Some(qos_key)
+                    && oktin_hw::governor::try_apply_os_qos_with_pressure(
+                        mode,
+                        plan.desktop_pressured,
+                    )
+                {
+                    last_qos = Some(qos_key);
+                }
+
                 if plan.trim_level != last_trim_level
                     && let Ok(mut cq) = state.cpu_q4_engine.try_lock()
                     && let Some(ref mut ce) = *cq
@@ -224,27 +436,41 @@ impl DaemonState {
                     last_trim_level = plan.trim_level;
                 }
 
-                if plan.trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
+                // Auto-trim host RAM scratch/KV strictly on host memory pressure (`memory_trim_level`),
+                // preserving GPU VRAM KV caches and captured CUDA graphs (VRAM trim is reserved
+                // for explicit `Method::Trim`).
+                if plan.memory_trim_level >= oktin_hw::governor::TrimLevel::L3DowngradeOrUnload
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
                 {
                     last_auto_trim = Instant::now();
                     #[cfg(feature = "cuda")]
-                    if let Ok(mut cg) = state.cuda.engine.try_lock()
-                        && let Some(ref mut ce) = *cg
                     {
-                        let freed = ce.trim_memory();
+                        let mut freed = 0usize;
+                        if let Ok(mut cg) = state.cuda.engine.try_lock()
+                            && let Some(ref mut ce) = *cg
+                        {
+                            freed += ce.trim_host_ram();
+                        }
+                        if let Ok(mut dg) = state.cuda.draft_engine.try_lock()
+                            && let Some(ref mut de) = *dg
+                        {
+                            freed += de.trim_host_ram();
+                        }
                         if freed > 0 {
                             oktin_log!(
                                 LogLevel::Info,
                                 "oktin-daemon",
                                 "governor_auto_trim",
-                                "level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
-                                plan.trim_level.as_str(),
+                                "level={} auto-trimmed {:.1} MiB host scratch (psi_some={:.1}%, thermal={:?})",
+                                plan.memory_trim_level.as_str(),
                                 freed as f64 / (1024.0 * 1024.0),
                                 plan.psi_mem_some,
                                 plan.thermal_c
                             );
                         }
+                    }
+                    if let Ok(mut rp) = state.resident_prefix.lock() {
+                        rp.clear_all();
                     }
                     if let Ok(mut cq) = state.cpu_q4_engine.try_lock()
                         && let Some(ref mut ce) = *cq
@@ -260,6 +486,9 @@ impl DaemonState {
     }
 
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
+        if let Ok(mut rp) = self.resident_prefix.lock() {
+            rp.clear_all();
+        }
         if let Ok(mut g) = self.cpu_q4_engine.lock() {
             *g = Some(engine);
         }
@@ -267,6 +496,9 @@ impl DaemonState {
 
     #[cfg(feature = "cuda")]
     pub fn set_cuda_engine(&self, engine: oktin_cuda::resident::ResidentCudaEngine) {
+        if let Ok(mut rp) = self.resident_prefix.lock() {
+            rp.clear_all();
+        }
         if let Ok(mut g) = self.cuda.engine.lock() {
             *g = Some(engine);
         }
@@ -278,6 +510,9 @@ impl DaemonState {
         engine: oktin_cuda::resident::ResidentCudaEngine,
         draft_k: usize,
     ) {
+        if let Ok(mut rp) = self.resident_prefix.lock() {
+            rp.clear_all();
+        }
         self.cuda
             .speculative_k
             .store(draft_k.clamp(1, 8), Ordering::SeqCst);
@@ -342,10 +577,249 @@ pub fn daemon_pid_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+pub const MAX_CTX_LEN: usize = 1_048_576;
+
 pub fn daemon_device_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     let mut os = socket_path.as_os_str().to_os_string();
     os.push(".device");
     std::path::PathBuf::from(os)
+}
+
+pub fn daemon_ctx_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".ctx");
+    std::path::PathBuf::from(os)
+}
+
+pub fn daemon_shed_noise_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".shed_noise");
+    std::path::PathBuf::from(os)
+}
+
+/// Validates a `--ctx` value string as a positive integer within `[1, MAX_CTX_LEN]`.
+pub fn parse_ctx_value(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--ctx requires a positive integer value".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid --ctx value {raw:?}. Expected an integer between 1 and {MAX_CTX_LEN}."
+        ));
+    }
+    let val = trimmed.parse::<usize>().map_err(|_| {
+        format!("Invalid --ctx value {raw:?}. Expected an integer between 1 and {MAX_CTX_LEN}.")
+    })?;
+    if val == 0 || val > MAX_CTX_LEN {
+        return Err(format!(
+            "Invalid --ctx value {val}. Expected an integer between 1 and {MAX_CTX_LEN}."
+        ));
+    }
+    Ok(val)
+}
+
+/// Parses `--ctx <n>` or `--ctx=<n>` from CLI arguments.
+/// Stops at `"--"`, skips values of `value_flags`, rejects duplicates, and validates every value.
+pub fn parse_ctx_flag(args: &[String], value_flags: &[&str]) -> Result<Option<usize>, String> {
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--ctx" {
+            let next = args.get(i + 1).ok_or_else(|| {
+                format!("Missing value for --ctx. Expected an integer between 1 and {MAX_CTX_LEN}.")
+            })?;
+            let val = parse_ctx_value(next)?;
+            if found.is_some() {
+                return Err("Duplicate --ctx flag specified.".to_string());
+            }
+            found = Some(val);
+            i += 2;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--ctx=") {
+            let val = parse_ctx_value(raw)?;
+            if found.is_some() {
+                return Err("Duplicate --ctx flag specified.".to_string());
+            }
+            found = Some(val);
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+/// Returns the existing hardcoded default `max_seq` for `(device, quant, has_cuda)`.
+/// Matches `cmd_up`: `1024` only on CUDA/GPU/hybrid with `bf16`; `2048` otherwise.
+pub fn default_max_seq(device: &str, quant: &str, has_cuda: bool) -> usize {
+    let is_gpu = matches!(
+        device.trim().to_ascii_lowercase().as_str(),
+        "cuda" | "gpu" | "hybrid"
+    );
+    if has_cuda && is_gpu && quant.trim().eq_ignore_ascii_case("bf16") {
+        1024
+    } else {
+        2048
+    }
+}
+
+/// Resolves effective KV context length (`max_seq`), preserving `default_max_seq` when `--ctx` is omitted.
+pub fn resolve_max_seq(explicit_ctx: Option<usize>, default_max_seq: usize) -> usize {
+    explicit_ctx.unwrap_or(default_max_seq)
+}
+
+/// Formats a single-line model layer-loading progress update with optional ETA.
+pub fn format_load_progress(label: &str, done: usize, total: usize, elapsed_s: f64) -> String {
+    let total_safe = total.max(1);
+    let done_clamped = done.min(total_safe);
+    let pct = (done_clamped.saturating_mul(100)) / total_safe;
+    if done_clamped > 0 && done_clamped < total_safe && elapsed_s.is_finite() && elapsed_s > 0.05 {
+        let rate = done_clamped as f64 / elapsed_s;
+        let eta_s = ((total_safe - done_clamped) as f64 / rate).max(0.0);
+        format!(
+            "Loading {label} layers: {done_clamped}/{total_safe} ({pct}%) | {elapsed_s:.1}s | ETA {eta_s:.0}s"
+        )
+    } else {
+        format!("Loading {label} layers: {done_clamped}/{total_safe} ({pct}%) | {elapsed_s:.1}s")
+    }
+}
+
+/// Decides whether a progress line should be emitted now (TTY: 250ms cadence; non-TTY: 10% or 2s).
+pub fn should_emit_load_progress(
+    is_tty: bool,
+    done: usize,
+    total: usize,
+    last_pct_bucket: usize,
+    since_last_ms: u128,
+) -> bool {
+    if total == 0 {
+        return false;
+    }
+    if done >= total {
+        return true;
+    }
+    if is_tty {
+        since_last_ms >= 250
+    } else {
+        let pct_bucket = (done.saturating_mul(10)) / total;
+        pct_bucket > last_pct_bucket || since_last_ms >= 2_000
+    }
+}
+
+/// Throttled stderr reporter for per-layer CPU (RAM) and GPU (VRAM) model loading.
+pub struct LoadProgress {
+    label: &'static str,
+    total: usize,
+    started: std::time::Instant,
+    last_emit: std::time::Instant,
+    last_pct_bucket: usize,
+    max_len: usize,
+    is_tty: bool,
+    emitted: bool,
+    finished: bool,
+}
+
+impl LoadProgress {
+    pub fn new(label: &'static str, total: usize) -> Self {
+        use std::io::{IsTerminal, Write};
+        // Ensure preceding stdout banners appear before stderr progress in redirected logs.
+        let _ = std::io::stdout().flush();
+        let now = std::time::Instant::now();
+        Self {
+            label,
+            total,
+            started: now,
+            last_emit: now,
+            last_pct_bucket: 0,
+            max_len: 0,
+            is_tty: std::io::stderr().is_terminal(),
+            emitted: false,
+            finished: false,
+        }
+    }
+
+    pub fn update(&mut self, done: usize) {
+        use std::io::Write;
+        if self.total == 0 || self.finished {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since_ms = now.duration_since(self.last_emit).as_millis();
+        if !should_emit_load_progress(self.is_tty, done, self.total, self.last_pct_bucket, since_ms)
+        {
+            return;
+        }
+        let elapsed_s = now.duration_since(self.started).as_secs_f64();
+        let msg = format_load_progress(self.label, done, self.total, elapsed_s);
+        let pad = self.max_len.saturating_sub(msg.len());
+        self.max_len = self.max_len.max(msg.len());
+        self.emitted = true;
+        let mut stderr = std::io::stderr().lock();
+        if self.is_tty {
+            if done >= self.total {
+                let _ = writeln!(stderr, "\r{msg}{:pad$}", "");
+                self.finished = true;
+            } else {
+                let _ = write!(stderr, "\r{msg}{:pad$}", "");
+            }
+        } else {
+            let _ = writeln!(stderr, "{msg}");
+            if done >= self.total {
+                self.finished = true;
+            }
+        }
+        let _ = stderr.flush();
+        self.last_emit = now;
+        self.last_pct_bucket = (done.saturating_mul(10)) / self.total;
+    }
+}
+
+impl Drop for LoadProgress {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if self.is_tty && self.emitted && !self.finished {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr);
+            let _ = stderr.flush();
+        }
+    }
+}
+
+/// Returns `true` if `explicit_ctx` is `None` or matches the running daemon's `.ctx` sidecar.
+pub fn daemon_matches_ctx(socket_path: &Path, explicit_ctx: Option<usize>) -> bool {
+    match explicit_ctx {
+        None => true,
+        Some(req_ctx) => {
+            let ctx_path = daemon_ctx_path(socket_path);
+            read_sidecar_bounded(&ctx_path, 64)
+                .and_then(|s| parse_ctx_value(&s).ok())
+                .map(|active| active == req_ctx)
+                .unwrap_or(false)
+        }
+    }
+}
+
+/// Returns `true` if the running daemon's `.shed_noise` sidecar matches `requested`.
+///
+/// Missing sidecars are treated as `false` (default-off), so requesting `--shed-noise`
+/// restarts an older or default-off daemon, while an active `--shed-noise` daemon is
+/// restarted when a subsequent invocation runs without `--shed-noise`.
+pub fn daemon_matches_shed_noise(socket_path: &Path, requested: bool) -> bool {
+    let path = daemon_shed_noise_path(socket_path);
+    let active = read_sidecar_bounded(&path, 16)
+        .map(|s| matches!(s.trim(), "1" | "true"))
+        .unwrap_or(false);
+    active == requested
 }
 
 pub fn normalize_device_label(device: &str) -> Option<&'static str> {
@@ -433,6 +907,8 @@ pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), Ip
 }
 
 pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
+    static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
+    let session_key = NEXT_SESSION_KEY.fetch_add(1, Ordering::Relaxed);
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -453,10 +929,10 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
                             let state_cloned = Arc::clone(&state);
                             let writer_cloned = Arc::clone(&writer);
                             thread::spawn(move || {
-                                dispatch_request(req, &state_cloned, &writer_cloned);
+                                dispatch_request(req, &state_cloned, &writer_cloned, session_key);
                             });
                         } else {
-                            dispatch_request(req, &state, &writer);
+                            dispatch_request(req, &state, &writer, session_key);
                         }
                     }
                     Err(err) => {
@@ -498,37 +974,194 @@ pub(crate) fn append_daemon_run_receipt(zdr: ZdrPolicy, receipt: RunReceipt) {
     let _ = oktin_protocol::append_run_receipt(&path, &receipt);
 }
 
-pub(crate) fn emit_delta_checked(
-    writer: &Arc<Mutex<IpcStream>>,
-    req_id: &str,
-    piece: &str,
-    json_constraint: &mut Option<oktin_core::grammar::JsonConstraint>,
-) -> bool {
-    if let Some(jc) = json_constraint {
-        if !jc.advance_str(piece) {
-            return false;
+/// Incremental UTF-8 decoder holding up to 3 trailing bytes across byte-level BPE tokens
+/// so multi-token emojis, CJK characters, and accented glyphs stream intact.
+#[derive(Default)]
+pub(crate) struct Utf8StreamDecoder {
+    carry: [u8; 4],
+    len: u8,
+}
+
+impl Utf8StreamDecoder {
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8], out: &mut String) {
+        out.clear();
+        if self.len == 0 && bytes.is_empty() {
+            return;
         }
-        if write_ndjson_line(writer, &format_delta(req_id, piece)).is_err() {
-            return false;
+        if self.len == 0
+            && let Ok(valid) = std::str::from_utf8(bytes)
+        {
+            out.push_str(valid);
+            return;
         }
-        return !jc.is_complete();
+        let carry_len = self.len as usize;
+        let total = carry_len + bytes.len();
+        let mut stack_buf = [0u8; 128];
+        let heap_buf: Vec<u8>;
+        let combined: &[u8] = if total <= stack_buf.len() {
+            stack_buf[..carry_len].copy_from_slice(&self.carry[..carry_len]);
+            stack_buf[carry_len..total].copy_from_slice(bytes);
+            &stack_buf[..total]
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.extend_from_slice(&self.carry[..carry_len]);
+            v.extend_from_slice(bytes);
+            heap_buf = v;
+            &heap_buf
+        };
+        self.len = 0;
+
+        let mut pos = 0usize;
+        while pos < combined.len() {
+            match std::str::from_utf8(&combined[pos..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8 by `std::str::from_utf8`.
+                        let prefix = unsafe {
+                            std::str::from_utf8_unchecked(&combined[pos..pos + valid_up_to])
+                        };
+                        out.push_str(prefix);
+                    }
+                    pos += valid_up_to;
+                    if let Some(err_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        pos += err_len;
+                    } else {
+                        let rem = &combined[pos..];
+                        let n = rem.len().min(3);
+                        self.carry[..n].copy_from_slice(&rem[..n]);
+                        self.len = n as u8;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    write_ndjson_line(writer, &format_delta(req_id, piece)).is_ok()
+
+    pub(crate) fn flush_lossy(&mut self, out: &mut String) {
+        out.clear();
+        if self.len > 0 {
+            out.push('\u{FFFD}');
+            self.len = 0;
+        }
+    }
+}
+
+/// Reusable per-stream token detokenizer, incremental UTF-8 decoder, JSON constraint checker,
+/// and NDJSON byte framer (zero steady-state heap allocations per token).
+pub(crate) struct StreamEmitter {
+    utf8_dec: Utf8StreamDecoder,
+    text_buf: String,
+    delta_buf: Vec<u8>,
+    json_constraint: Option<oktin_core::grammar::JsonConstraint>,
+}
+
+impl StreamEmitter {
+    pub(crate) fn new(json_constraint: Option<oktin_core::grammar::JsonConstraint>) -> Self {
+        Self {
+            utf8_dec: Utf8StreamDecoder::default(),
+            text_buf: String::with_capacity(64),
+            delta_buf: Vec::with_capacity(128),
+            json_constraint,
+        }
+    }
+
+    fn emit_str(&mut self, writer: &Arc<Mutex<IpcStream>>, req_id: &str, piece: &str) -> bool {
+        if piece.is_empty() {
+            return true;
+        }
+        if let Some(jc) = &mut self.json_constraint {
+            if !jc.advance_str(piece) {
+                return false;
+            }
+            format_delta_into(&mut self.delta_buf, req_id, piece);
+            self.delta_buf.push(b'\n');
+            if write_ndjson_bytes(writer, &self.delta_buf).is_err() {
+                return false;
+            }
+            return !jc.is_complete();
+        }
+        format_delta_into(&mut self.delta_buf, req_id, piece);
+        self.delta_buf.push(b'\n');
+        write_ndjson_bytes(writer, &self.delta_buf).is_ok()
+    }
+
+    pub(crate) fn emit_token(
+        &mut self,
+        writer: &Arc<Mutex<IpcStream>>,
+        req_id: &str,
+        tokenizer: Option<&BpeTokenizer>,
+        tok_id: u32,
+    ) -> bool {
+        if let Some(tok) = tokenizer {
+            let Some((raw_bytes, flags)) = tok.token_raw_bytes(tok_id) else {
+                return true;
+            };
+            if (flags & (oktin_tokenizer::TOKEN_FLAG_EOS | oktin_tokenizer::TOKEN_FLAG_SPECIAL))
+                != 0
+            {
+                // Flush any trailing incomplete UTF-8 sequence before skipping a special token
+                // so carry bytes cannot bleed across special-token boundaries.
+                if !self.flush(writer, req_id) {
+                    return false;
+                }
+                return true;
+            }
+            self.utf8_dec.push_bytes(raw_bytes, &mut self.text_buf);
+            let mut text = std::mem::take(&mut self.text_buf);
+            let ok = self.emit_str(writer, req_id, &text);
+            text.clear();
+            self.text_buf = text;
+            ok
+        } else {
+            let mut text = std::mem::take(&mut self.text_buf);
+            text.clear();
+            let _ = std::fmt::Write::write_fmt(&mut text, format_args!("<tok{tok_id}> "));
+            let ok = self.emit_str(writer, req_id, &text);
+            text.clear();
+            self.text_buf = text;
+            ok
+        }
+    }
+
+    pub(crate) fn flush(&mut self, writer: &Arc<Mutex<IpcStream>>, req_id: &str) -> bool {
+        self.utf8_dec.flush_lossy(&mut self.text_buf);
+        if self.text_buf.is_empty() {
+            return true;
+        }
+        let mut text = std::mem::take(&mut self.text_buf);
+        let ok = self.emit_str(writer, req_id, &text);
+        text.clear();
+        self.text_buf = text;
+        ok
+    }
 }
 
 mod dispatch;
 pub(crate) use dispatch::dispatch_request;
 
-pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
+pub(crate) fn write_ndjson_bytes(
+    writer: &Arc<Mutex<IpcStream>>,
+    buf: &[u8],
+) -> std::io::Result<()> {
     let mut guard = writer
         .lock()
         .map_err(|_| std::io::Error::other("writer mutex poisoned"))?;
+    guard.write_all(buf)?;
+    guard.flush()?;
+    Ok(())
+}
+
+pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(line.len() + 1);
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
-    guard.write_all(&buf)?;
-    guard.flush()?;
-    Ok(())
+    write_ndjson_bytes(writer, &buf)
 }
 
 pub type LoadedModelBundle = (
@@ -717,6 +1350,10 @@ mod pid_tests {
             daemon_device_path(sock),
             Path::new("/tmp/oktin/oktin.sock.device")
         );
+        assert_eq!(
+            daemon_ctx_path(sock),
+            Path::new("/tmp/oktin/oktin.sock.ctx")
+        );
         assert_eq!(normalize_device_label("cuda"), Some("gpu"));
         assert_eq!(normalize_device_label("GPU"), Some("gpu"));
         assert_eq!(normalize_device_label(" cpu "), Some("cpu"));
@@ -745,5 +1382,293 @@ mod pid_tests {
         assert_eq!(parse_pid("-5"), None);
         assert_eq!(parse_pid(""), None);
         assert_eq!(parse_pid("not-a-pid"), None);
+    }
+
+    #[test]
+    fn test_parse_and_resolve_ctx() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let run_vf = ["--system", "--prompt", "--socket", "--device", "--quant"];
+
+        assert_eq!(parse_ctx_flag(&s(&["run", "m"]), &run_vf), Ok(None));
+        assert_eq!(
+            parse_ctx_flag(&s(&["run", "m", "--ctx", "20480"]), &run_vf),
+            Ok(Some(20480))
+        );
+        assert_eq!(parse_ctx_flag(&s(&["--ctx=8192"]), &run_vf), Ok(Some(8192)));
+        assert_eq!(
+            parse_ctx_flag(&s(&["--ctx", " 4096 "]), &run_vf),
+            Ok(Some(4096))
+        );
+        // Ignored inside other flag values and after `--`
+        assert_eq!(
+            parse_ctx_flag(&s(&["run", "m", "--system", "--ctx=0"]), &run_vf),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_ctx_flag(&s(&["bench", "--prompt", "--ctx"]), &run_vf),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_ctx_flag(&s(&["run", "m", "--", "--ctx", "bad"]), &run_vf),
+            Ok(None)
+        );
+        // Error cases
+        assert!(parse_ctx_flag(&s(&["--ctx"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "--q4"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "--socket"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx="]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "0"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "-16"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "+4096"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "abc"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", ""]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", &(MAX_CTX_LEN + 1).to_string()]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", &usize::MAX.to_string()]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "2048", "--ctx", "8192"]), &run_vf).is_err());
+        assert!(parse_ctx_flag(&s(&["--ctx", "2048", "--ctx", "bad"]), &run_vf).is_err());
+        assert_eq!(parse_ctx_value(&MAX_CTX_LEN.to_string()), Ok(MAX_CTX_LEN));
+
+        // Defaults match cmd_up
+        assert_eq!(default_max_seq("cpu", "bf16", true), 2048);
+        assert_eq!(default_max_seq("cpu", "q4", true), 2048);
+        assert_eq!(default_max_seq("gpu", "bf16", true), 1024);
+        assert_eq!(default_max_seq("hybrid", "bf16", true), 1024);
+        assert_eq!(default_max_seq("gpu", "bf16", false), 2048);
+        assert_eq!(default_max_seq("gpu", "q8", true), 2048);
+        assert_eq!(default_max_seq("gpu", "q4", true), 2048);
+        assert_eq!(resolve_max_seq(None, 2048), 2048);
+        assert_eq!(resolve_max_seq(None, 1024), 1024);
+        assert_eq!(resolve_max_seq(Some(20480), 2048), 20480);
+
+        // Sidecar match handles trailing newline and missing file
+        let sock = std::env::temp_dir().join(format!("oktin_ctx_match_{}.sock", std::process::id()));
+        let ctx_path = daemon_ctx_path(&sock);
+        let _ = std::fs::remove_file(&ctx_path);
+        assert!(daemon_matches_ctx(&sock, None));
+        assert!(!daemon_matches_ctx(&sock, Some(4096)));
+        write_sidecar_private(&ctx_path, "4096\n").expect("write ctx sidecar");
+        assert!(daemon_matches_ctx(&sock, Some(4096)));
+        assert!(!daemon_matches_ctx(&sock, Some(2048)));
+        let _ = std::fs::remove_file(&ctx_path);
+    }
+
+    #[test]
+    fn test_daemon_matches_shed_noise_sidecar() {
+        let sock =
+            std::env::temp_dir().join(format!("oktin_shed_noise_match_{}.sock", std::process::id()));
+        let sidecar = daemon_shed_noise_path(&sock);
+        let _ = std::fs::remove_file(&sidecar);
+
+        // Missing sidecar defaults to false (off).
+        assert!(daemon_matches_shed_noise(&sock, false));
+        assert!(!daemon_matches_shed_noise(&sock, true));
+
+        // Explicit "0" matches false, mismatches true.
+        write_sidecar_private(&sidecar, "0\n").expect("write shed_noise sidecar 0");
+        assert!(daemon_matches_shed_noise(&sock, false));
+        assert!(!daemon_matches_shed_noise(&sock, true));
+
+        // Explicit "1" matches true, mismatches false.
+        write_sidecar_private(&sidecar, "1\n").expect("write shed_noise sidecar 1");
+        assert!(daemon_matches_shed_noise(&sock, true));
+        assert!(!daemon_matches_shed_noise(&sock, false));
+
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn test_zdr_strict_blocks_resident_radix_tombstoning() {
+        let mut bridge = ResidentPrefixBridge::new(4, 1024);
+        let tokens_v1 = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let tokens_v2 = [1u32, 2, 3, 4, 5, 99, 7, 8, 9, 10, 11, 12];
+
+        // ZdrMode::Strict and ZdrMode::Ephemeral MUST completely disable prefix reuse & tombstoning.
+        let strict = ZdrPolicy::strict();
+        let ephemeral = ZdrPolicy::ephemeral();
+        for policy in [strict, ephemeral] {
+            let plan = bridge.prepare(&policy, 7, &tokens_v1);
+            bridge.commit(&policy, 7, plan.epoch, &tokens_v1);
+            assert_eq!(bridge.cached_radix_tokens(), 0);
+            assert_eq!(plan.prefix_reuse_len, 0);
+            assert_eq!(plan.tombstoned_blocks, 0);
+        }
+
+        // Standard + allow_prefix_cache enables exact block-aligned reuse & tombstoning.
+        let standard = ZdrPolicy::from_flags(ZdrMode::Standard, false, false, true, false, false);
+        let p0 = bridge.prepare(&standard, 7, &tokens_v1);
+        assert_eq!(p0.prefix_reuse_len, 0);
+        bridge.commit(&standard, 7, p0.epoch, &tokens_v1);
+        assert_eq!(bridge.cached_radix_tokens(), 12);
+
+        // Modifying 1 token in block 1 (index 5) tombstones blocks 1..=2 and reuses only block 0 (4 tokens).
+        let p1 = bridge.prepare(&standard, 7, &tokens_v2);
+        assert_eq!(p1.prefix_reuse_len, 4);
+        assert_eq!(p1.tombstoned_blocks, 2);
+        bridge.commit(&standard, 7, p1.epoch, &tokens_v2);
+
+        // Different session_key (8) MUST NOT reuse session 7's resident prefix.
+        let p_other = bridge.prepare(&standard, 8, &tokens_v2);
+        assert_eq!(p_other.prefix_reuse_len, 0);
+
+        // SessionClear racing with an in-flight request MUST reject stale epoch commit.
+        let p_race = bridge.prepare(&standard, 7, &tokens_v1);
+        bridge.invalidate_session(7);
+        bridge.commit(&standard, 7, p_race.epoch, &tokens_v1);
+        assert_eq!(bridge.cached_radix_tokens(), 0);
+
+        // Runtime DaemonState::set_zdr_policy transition Standard -> Strict clears resident_prefix.
+        let mut state = DaemonState::new(
+            oktin_hw::HardwareProfile::detect(),
+            None,
+            "test-model".to_string(),
+        );
+        state.set_zdr_policy(standard);
+        let long_tokens: Vec<u32> = (1..=32).collect();
+        {
+            let mut rp = state.resident_prefix.lock().unwrap();
+            let p = rp.prepare(&state.zdr, 1, &long_tokens);
+            rp.commit(&state.zdr, 1, p.epoch, &long_tokens);
+            assert!(rp.cached_radix_tokens() > 0);
+        }
+        state.set_zdr_policy(strict);
+        assert_eq!(state.resident_prefix.lock().unwrap().cached_radix_tokens(), 0);
+    }
+
+    #[test]
+    fn test_utf8_stream_decoder_split_emoji_cjk_invalid_and_eof() {
+        let mut dec = Utf8StreamDecoder::default();
+        let mut out = String::new();
+
+        // Rocket emoji 🚀 = [0xF0, 0x9F, 0x9A, 0x80] split across two tokens
+        dec.push_bytes(&[0xF0, 0x9F], &mut out);
+        assert_eq!(out, "");
+        dec.push_bytes(&[0x9A, 0x80], &mut out);
+        assert_eq!(out, "🚀");
+
+        // CJK "中" = [0xE4, 0xB8, 0xAD] split 1 + 2 bytes with trailing ASCII
+        dec.push_bytes(&[0xE4], &mut out);
+        assert_eq!(out, "");
+        dec.push_bytes(&[0xB8, 0xAD, b'!'], &mut out);
+        assert_eq!(out, "中!");
+
+        // Invalid mid-chunk byte 0xFF surrounded by valid ASCII
+        dec.push_bytes(b"a\xFFb", &mut out);
+        assert_eq!(out, "a\u{FFFD}b");
+
+        // Incomplete trailing sequence flushed lossily at EOF
+        dec.push_bytes(&[b'x', 0xF0, 0x9F], &mut out);
+        assert_eq!(out, "x");
+        dec.flush_lossy(&mut out);
+        assert_eq!(out, "\u{FFFD}");
+        // Second flush is empty
+        dec.flush_lossy(&mut out);
+        assert_eq!(out, "");
+    }
+}
+
+#[cfg(test)]
+mod load_progress_tests {
+    use super::*;
+
+    #[test]
+    fn test_load_progress_formatting_and_throttling() {
+        assert_eq!(
+            format_load_progress("GPU", 0, 40, 0.0),
+            "Loading GPU layers: 0/40 (0%) | 0.0s"
+        );
+        assert_eq!(
+            format_load_progress("GPU", 20, 40, 10.0),
+            "Loading GPU layers: 20/40 (50%) | 10.0s | ETA 10s"
+        );
+        assert_eq!(
+            format_load_progress("GPU", 50, 40, 12.0),
+            "Loading GPU layers: 40/40 (100%) | 12.0s"
+        );
+        assert_eq!(
+            format_load_progress("GPU", 10, 40, f64::INFINITY),
+            "Loading GPU layers: 10/40 (25%) | infs"
+        );
+        assert_eq!(
+            format_load_progress("CPU", 40, 40, 12.34),
+            "Loading CPU layers: 40/40 (100%) | 12.3s"
+        );
+        assert!(!should_emit_load_progress(true, 1, 0, 0, 5_000));
+        assert!(should_emit_load_progress(true, 40, 40, 0, 0));
+        assert!(!should_emit_load_progress(true, 5, 40, 0, 100));
+        assert!(should_emit_load_progress(true, 5, 40, 0, 250));
+        assert!(!should_emit_load_progress(false, 1, 40, 0, 500));
+        assert!(!should_emit_load_progress(false, 4, 40, 1, 100));
+        assert!(should_emit_load_progress(false, 4, 40, 0, 100));
+        assert!(should_emit_load_progress(false, 2, 40, 0, 2_000));
+    }
+}
+
+/// Dedicated-VRAM threshold (MiB) below or equal to which `K8V4` is auto-selected
+/// (2048 MiB nominal + driver rounding variance, excluding 3072 MiB 3 GB cards).
+pub const LOW_VRAM_K8V4_THRESHOLD_MB: u64 = 2560;
+
+/// Usable AI pool threshold (MiB) below which `Q8` is auto-selected when not using `K8V4`.
+pub const MEDIUM_POOL_Q8_THRESHOLD_MB: u64 = 6144;
+
+/// Selects the default KV cache quantization mode when the user did not specify
+/// `--kv-quant` / `OKTIN_KV_QUANT`.
+///
+/// Dedicated-VRAM GPUs with `<= LOW_VRAM_K8V4_THRESHOLD_MB` total VRAM (e.g., 2 GB
+/// cards like MX130, allowing for driver rounding variance such as 2049 MiB) default
+/// to `K8V4` so longer contexts fit on GPU without misclassifying 3-4 GB cards under
+/// display memory pressure. Evaluated before `MEDIUM_POOL_Q8_THRESHOLD_MB` so 2 GB
+/// cards do not fall through to `Q8`.
+pub fn select_adaptive_kv_mode(
+    is_gpu: bool,
+    total_vram_mb: u64,
+    pool_mb: u64,
+) -> oktin_protocol::KvMode {
+    if is_gpu && total_vram_mb > 0 && total_vram_mb <= LOW_VRAM_K8V4_THRESHOLD_MB {
+        oktin_protocol::KvMode::K8V4
+    } else if pool_mb < MEDIUM_POOL_Q8_THRESHOLD_MB {
+        oktin_protocol::KvMode::Q8
+    } else {
+        oktin_protocol::KvMode::Bf16
+    }
+}
+
+#[cfg(test)]
+mod adaptive_kv_guard_tests {
+    use super::*;
+    use oktin_protocol::KvMode;
+
+    #[test]
+    fn test_select_adaptive_kv_mode() {
+        // 2 GB class GPUs (including driver rounding variance and zero usable fallback) -> K8V4
+        assert_eq!(select_adaptive_kv_mode(true, 2048, 1490), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 2049, 1490), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 2048, 0), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 1024, 512), KvMode::K8V4);
+
+        // 3-6 GB class GPUs under display pressure -> Q8
+        assert_eq!(select_adaptive_kv_mode(true, 3072, 1900), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(true, 4096, 3000), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(true, 6144, 5500), KvMode::Q8);
+
+        // High-VRAM GPU -> Bf16
+        assert_eq!(select_adaptive_kv_mode(true, 15360, 14401), KvMode::Bf16);
+
+        // CPU mode and unknown GPU VRAM -> pool_mb threshold
+        assert_eq!(select_adaptive_kv_mode(false, 0, 1500), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(false, 0, 8192), KvMode::Bf16);
+        assert_eq!(select_adaptive_kv_mode(true, 0, 1500), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(true, 0, 8192), KvMode::Bf16);
+
+        // Precedence check: <= LOW_VRAM_K8V4_THRESHOLD_MB wins even if pool_mb >= 6144
+        assert_eq!(
+            select_adaptive_kv_mode(true, LOW_VRAM_K8V4_THRESHOLD_MB, 8192),
+            KvMode::K8V4
+        );
+
+        // Exact threshold boundaries (2560 vs 2561 MB VRAM, 6143 vs 6144 MB pool)
+        assert_eq!(select_adaptive_kv_mode(true, 2560, 1900), KvMode::K8V4);
+        assert_eq!(select_adaptive_kv_mode(true, 2561, 1900), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(false, 0, 6143), KvMode::Q8);
+        assert_eq!(select_adaptive_kv_mode(false, 0, 6144), KvMode::Bf16);
     }
 }
