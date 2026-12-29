@@ -1134,6 +1134,9 @@ pub(crate) fn dispatch_request(
             );
         }
         Method::Embed => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_active();
+            }
             let input = req.prompt.as_deref().unwrap_or("");
             if input.is_empty() {
                 let _ = write_ndjson_line(
@@ -1245,6 +1248,9 @@ pub(crate) fn dispatch_request(
             );
         }
         Method::Rerank | Method::Score => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_active();
+            }
             let query = req.system.as_deref().unwrap_or("");
             let docs_raw = req.prompt.as_deref().unwrap_or("");
             let docs = if docs_raw.trim_start().starts_with('{')
@@ -1464,6 +1470,9 @@ pub(crate) fn dispatch_request(
             );
         }
         Method::Classify => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_active();
+            }
             let input = req.prompt.as_deref().unwrap_or("");
             if input.is_empty() {
                 let _ = write_ndjson_line(

@@ -624,9 +624,30 @@ impl KvCacheManager {
         self.radix.invalidate_from_slot(session_key, slot_id)
     }
 
-    /// Tombstones all live radix nodes belonging to `session_key`.
+    /// Tombstones all live radix nodes belonging to `session_key` and reclaims matching
+    /// unpinned KV blocks in `self.blocks` so non-active `SessionClear` calls cannot leak metadata.
     pub fn radix_invalidate_session(&mut self, session_key: u64) -> usize {
-        self.radix.invalidate_session(session_key)
+        let (invalidated, mut slots) = self.radix.invalidate_session_with_slots(session_key);
+        if !slots.is_empty() {
+            slots.sort_unstable();
+            slots.dedup();
+            let orphan_keys: Vec<(u64, u64)> = self
+                .blocks
+                .iter()
+                .filter(|(k, b)| slots.binary_search(&k.0).is_ok() && b.ref_count == 0)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in orphan_keys {
+                self.reclaim_block_now(key);
+            }
+            // Mark any still-pinned blocks as tombstoned so `unpin_block` reclaims them immediately.
+            for (k, b) in self.blocks.iter_mut() {
+                if slots.binary_search(&k.0).is_ok() && b.ref_count > 0 {
+                    b.tombstoned = true;
+                }
+            }
+        }
+        invalidated
     }
 
     /// Evicts unpinned cold radix leaves down to `max_tokens` and reclaims orphaned
@@ -656,6 +677,9 @@ impl KvCacheManager {
     /// Computes prefix-chained 128-bit keyed block hashes `(h_lo, h_hi)` chained from
     /// previous block hash + `session_key` + `boot_nonce` so identical token blocks under
     /// different causal prefixes, sessions, or daemon boots never collide.
+    ///
+    /// Note: Always uses keyed 128-bit FNV-1a (`boot_nonce` + `session_key`) for local UDS
+    /// daemon isolation regardless of `self.hash_mode`.
     pub fn prefix_block_hashes_128(
         &self,
         session_key: u64,
@@ -1808,8 +1832,9 @@ mod tests {
         assert!(kv.unpin_block(hashes[1].0));
         assert!(!kv.has_block_128(hashes[1].0));
 
-        // Full session invalidation must fail closed (0 hits even while block 0 stays in map).
+        // Full session invalidation must fail closed and reclaim unpinned block metadata.
         assert!(kv.radix_invalidate_session(session_a) > 0);
+        assert!(!kv.has_block_128(hashes[0].0));
         let (after_sess_inv, _) = kv.lookup_prefix_session(session_a, &tokens);
         assert_eq!(after_sess_inv, 0);
 

@@ -322,10 +322,28 @@ impl DaemonState {
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
         }
-        if !ResidentPrefixBridge::is_enabled(&zdr)
-            && let Ok(mut rp) = self.resident_prefix.lock()
-        {
-            rp.clear_all();
+        if !ResidentPrefixBridge::is_enabled(&zdr) {
+            if let Ok(mut rp) = self.resident_prefix.lock() {
+                rp.clear_all();
+            }
+            if let Ok(mut cpu_guard) = self.cpu_q4_engine.lock()
+                && let Some(ce) = cpu_guard.as_mut()
+            {
+                ce.clear_kv();
+            }
+            #[cfg(feature = "cuda")]
+            {
+                if let Ok(mut cuda_guard) = self.cuda.engine.lock()
+                    && let Some(ce) = cuda_guard.as_mut()
+                {
+                    ce.clear_kv();
+                }
+                if let Ok(mut draft_guard) = self.cuda.draft_engine.lock()
+                    && let Some(de) = draft_guard.as_mut()
+                {
+                    de.clear_kv();
+                }
+            }
         }
         self.zdr = zdr;
     }

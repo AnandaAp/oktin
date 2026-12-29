@@ -424,19 +424,30 @@ impl RadixPrefixTree {
 
     /// Tombstones all live nodes belonging to `session_key`.
     pub fn invalidate_session(&mut self, session_key: u64) -> usize {
+        self.invalidate_session_with_slots(session_key).0
+    }
+
+    /// Tombstones all live nodes belonging to `session_key`, returning
+    /// `(invalidated_nodes, invalidated_slot_ids)` so callers can reclaim matching
+    /// unpinned KV block metadata even for non-active sessions.
+    pub fn invalidate_session_with_slots(&mut self, session_key: u64) -> (usize, Vec<u64>) {
         let Some(root) = map_get(&self.session_roots, &session_key) else {
-            return 0;
+            return (0, Vec::new());
         };
         let top_children: Vec<usize> = self.nodes[root].children.iter().map(|&(_, c)| c).collect();
         if top_children.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         self.generation = self.generation.wrapping_add(1);
         let cur_gen = self.generation;
         let mut invalidated = 0usize;
+        let mut invalidated_slots = Vec::new();
         for cid in top_children {
             let mut sub = vec![cid];
             while let Some(nid) = sub.pop() {
+                if let Some(slot) = self.nodes[nid].slot_id {
+                    invalidated_slots.push(slot);
+                }
                 if !self.nodes[nid].tombstoned {
                     self.nodes[nid].tombstoned = true;
                     self.nodes[nid].generation = cur_gen;
@@ -451,7 +462,7 @@ impl RadixPrefixTree {
             }
             self.reclaim_unpinned_tombstoned_subtree(cid);
         }
-        invalidated
+        (invalidated, invalidated_slots)
     }
 
     /// Tombstones all live nodes across every session in the tree.
