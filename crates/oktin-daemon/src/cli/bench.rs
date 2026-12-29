@@ -79,6 +79,17 @@ struct BenchRun {
     decode_tps: f64,
 }
 
+/// Scale the default IPC read timeout for `oktin bench` so long-context prefills
+/// (e.g. 8K-20K tokens on 14B/32B or CPU) do not hit the 120s default `SO_RCVTIMEO`
+/// when `OKTIN_IPC_TIMEOUT_SECS` is not explicitly configured.
+fn bench_read_timeout(prompt_bytes: usize) -> Duration {
+    if prompt_bytes >= 4096 {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
 fn run_once(
     client: &mut IpcClient,
     req_id: &str,
@@ -88,6 +99,9 @@ fn run_once(
     total_runs: usize,
     show_progress: bool,
 ) -> Result<BenchRun, String> {
+    if std::env::var("OKTIN_IPC_TIMEOUT_SECS").is_err() {
+        let _ = client.set_read_timeout(Some(bench_read_timeout(prompt.len())));
+    }
     if show_progress {
         eprint!("\r[run {run_idx}/{total_runs}] prefill / waiting for first token...        ");
         let _ = std::io::stderr().flush();
@@ -158,6 +172,18 @@ fn run_once(
             Err(e) => {
                 if show_progress {
                     eprintln!();
+                }
+                if matches!(
+                    &e,
+                    oktin_ipc::IpcError::Io(io_err)
+                        if matches!(
+                            io_err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        )
+                ) {
+                    return Err(format!(
+                        "read_line timed out waiting for daemon (set OKTIN_IPC_TIMEOUT_SECS=0 or higher for very long prefills): {e}"
+                    ));
                 }
                 return Err(format!("read_line failed: {e}"));
             }
@@ -648,5 +674,13 @@ mod tests {
             "qwen3-1.7b",
             "/root/.local/share/oktin/models/qwen3-14b/model.safetensors"
         ));
+    }
+
+    #[test]
+    fn bench_read_timeout_scales_for_long_prompts() {
+        assert_eq!(bench_read_timeout(0), Duration::from_secs(120));
+        assert_eq!(bench_read_timeout(4095), Duration::from_secs(120));
+        assert_eq!(bench_read_timeout(4096), Duration::from_secs(600));
+        assert_eq!(bench_read_timeout(65536), Duration::from_secs(600));
     }
 }

@@ -803,6 +803,11 @@ impl IpcClient {
     pub fn read_line(&mut self) -> Result<Option<String>, IpcError> {
         read_bounded_ipc_line(&mut self.reader, MAX_IPC_FRAME_BYTES)
     }
+
+    pub fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<(), IpcError> {
+        self.reader.get_ref().set_read_timeout(timeout)?;
+        Ok(())
+    }
 }
 
 /// Maximum allowed NDJSON IPC frame size (32 MiB) to prevent unbounded memory allocation.
