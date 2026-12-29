@@ -389,6 +389,12 @@ pub fn daemon_ctx_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+pub fn daemon_shed_noise_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".shed_noise");
+    std::path::PathBuf::from(os)
+}
+
 /// Validates a `--ctx` value string as a positive integer within `[1, MAX_CTX_LEN]`.
 pub fn parse_ctx_value(raw: &str) -> Result<usize, String> {
     let trimmed = raw.trim();
@@ -599,6 +605,19 @@ pub fn daemon_matches_ctx(socket_path: &Path, explicit_ctx: Option<usize>) -> bo
                 .unwrap_or(false)
         }
     }
+}
+
+/// Returns `true` if the running daemon's `.shed_noise` sidecar matches `requested`.
+///
+/// Missing sidecars are treated as `false` (default-off), so requesting `--shed-noise`
+/// restarts an older or default-off daemon, while an active `--shed-noise` daemon is
+/// restarted when a subsequent invocation runs without `--shed-noise`.
+pub fn daemon_matches_shed_noise(socket_path: &Path, requested: bool) -> bool {
+    let path = daemon_shed_noise_path(socket_path);
+    let active = read_sidecar_bounded(&path, 16)
+        .map(|s| matches!(s.trim(), "1" | "true"))
+        .unwrap_or(false);
+    active == requested
 }
 
 pub fn normalize_device_label(device: &str) -> Option<&'static str> {
@@ -1227,6 +1246,30 @@ mod pid_tests {
         assert!(daemon_matches_ctx(&sock, Some(4096)));
         assert!(!daemon_matches_ctx(&sock, Some(2048)));
         let _ = std::fs::remove_file(&ctx_path);
+    }
+
+    #[test]
+    fn test_daemon_matches_shed_noise_sidecar() {
+        let sock =
+            std::env::temp_dir().join(format!("oktin_shed_noise_match_{}.sock", std::process::id()));
+        let sidecar = daemon_shed_noise_path(&sock);
+        let _ = std::fs::remove_file(&sidecar);
+
+        // Missing sidecar defaults to false (off).
+        assert!(daemon_matches_shed_noise(&sock, false));
+        assert!(!daemon_matches_shed_noise(&sock, true));
+
+        // Explicit "0" matches false, mismatches true.
+        write_sidecar_private(&sidecar, "0\n").expect("write shed_noise sidecar 0");
+        assert!(daemon_matches_shed_noise(&sock, false));
+        assert!(!daemon_matches_shed_noise(&sock, true));
+
+        // Explicit "1" matches true, mismatches false.
+        write_sidecar_private(&sidecar, "1\n").expect("write shed_noise sidecar 1");
+        assert!(daemon_matches_shed_noise(&sock, true));
+        assert!(!daemon_matches_shed_noise(&sock, false));
+
+        let _ = std::fs::remove_file(&sidecar);
     }
 
     #[test]

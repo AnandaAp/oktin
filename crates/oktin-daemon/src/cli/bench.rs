@@ -265,6 +265,7 @@ pub fn cmd_bench(
         // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
         unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };
     }
+    let requested_shed_noise = std::env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
 
     let show_progress = !as_json;
     let mut existing_client: Option<IpcClient> = None;
@@ -302,7 +303,9 @@ pub fn cmd_bench(
             }
         };
         let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
-        if matches_model && matches_device && matches_ctx {
+        let matches_shed_noise =
+            oktin_daemon::daemon_matches_shed_noise(&socket_path, requested_shed_noise);
+        if matches_model && matches_device && matches_ctx && matches_shed_noise {
             existing_client = Some(c);
         } else {
             if show_progress {

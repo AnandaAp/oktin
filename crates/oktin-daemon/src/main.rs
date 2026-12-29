@@ -658,6 +658,7 @@ fn cmd_up(args: &[String]) {
     let pid_path = oktin_daemon::daemon_pid_path(server.path());
     let device_path = oktin_daemon::daemon_device_path(server.path());
     let ctx_path = oktin_daemon::daemon_ctx_path(server.path());
+    let shed_noise_path = oktin_daemon::daemon_shed_noise_path(server.path());
     let device_label = match device_mode {
         DeviceMode::Cpu => "cpu",
         DeviceMode::Gpu => "gpu",
@@ -665,6 +666,10 @@ fn cmd_up(args: &[String]) {
     };
     let _ = oktin_daemon::write_sidecar_private(&pid_path, &process::id().to_string());
     let _ = oktin_daemon::write_sidecar_private(&device_path, device_label);
+    let _ = oktin_daemon::write_sidecar_private(
+        &shed_noise_path,
+        if shed_noise { "1" } else { "0" },
+    );
     if let Some(active_ctx) = loaded_max_seq {
         let _ = oktin_daemon::write_sidecar_private(&ctx_path, &active_ctx.to_string());
     } else {
@@ -680,6 +685,7 @@ fn cmd_up(args: &[String]) {
         let _ = fs::remove_file(&pid_path);
         let _ = fs::remove_file(&device_path);
         let _ = fs::remove_file(&ctx_path);
+        let _ = fs::remove_file(&shed_noise_path);
         oktin_log!(
             LogLevel::Error,
             "oktin-daemon",
@@ -691,6 +697,7 @@ fn cmd_up(args: &[String]) {
     let _ = fs::remove_file(&pid_path);
     let _ = fs::remove_file(&device_path);
     let _ = fs::remove_file(&ctx_path);
+    let _ = fs::remove_file(&shed_noise_path);
 }
 
 fn cmd_status(args: &[String]) {
@@ -1435,7 +1442,11 @@ fn cmd_run(args: &[String]) {
             }
         };
         let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
-        if matches_model && matches_device && matches_ctx {
+        let requested_shed_noise =
+            std::env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
+        let matches_shed_noise =
+            oktin_daemon::daemon_matches_shed_noise(&socket_path, requested_shed_noise);
+        if matches_model && matches_device && matches_ctx && matches_shed_noise {
             existing_client = Some(c);
         } else {
             drop(c);
