@@ -735,6 +735,7 @@ pub struct ResidentConfig {
 pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
 /// Returns exact device scratchpad bytes required for `PrefillScratch::alloc(cfg, chunk)`.
+#[cfg(feature = "cuda")]
 pub fn prefill_scratch_bytes(cfg: &ResidentConfig, chunk: usize) -> usize {
     if chunk == 0 {
         return 0;
