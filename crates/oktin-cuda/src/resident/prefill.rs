@@ -556,20 +556,22 @@ impl ResidentCudaEngine {
                         },
                         self.decode_stream,
                     ))?;
-                    chk(oktin_swiglu_silu_mul(
-                        b_gate.as_f32_ptr(),
-                        b_up.as_f32_ptr(),
-                        b_gate.as_f32_ptr(),
-                        (m * cfg.inter_dim) as i32,
-                    ))?;
                     if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
-                        chk(oktin_quantize_q8_g64_batch(
+                        chk(oktin_swiglu_silu_mul_quantize_q8_g64_batch(
                             b_gate.as_f32_ptr(),
+                            b_up.as_f32_ptr(),
                             b_x_pairs.as_ptr(),
                             b_x_scales.as_f32_ptr(),
                             b_x_bias.as_f32_ptr(),
                             m as i32,
                             cfg.inter_dim as i32,
+                        ))?;
+                    } else {
+                        chk(oktin_swiglu_silu_mul(
+                            b_gate.as_f32_ptr(),
+                            b_up.as_f32_ptr(),
+                            b_gate.as_f32_ptr(),
+                            (m * cfg.inter_dim) as i32,
                         ))?;
                     }
                     chk(layer.down_w.gemm_batch_dp4a_on_stream(

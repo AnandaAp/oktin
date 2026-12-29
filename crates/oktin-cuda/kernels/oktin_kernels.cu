@@ -1239,6 +1239,98 @@ __global__ void kernel_quantize_q8_g64_batch(
     }
 }
 
+// Fused SwiGLU + Q8_G64 batch quantization: computes silu(gate)*up in registers
+// and writes packed int2 pairs + scale + bias directly, skipping global VRAM round-trip.
+__global__ void kernel_swiglu_silu_mul_quantize_q8_g64_batch(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    int2* __restrict__ out_pairs,
+    float* __restrict__ out_scales,
+    float* __restrict__ out_bias,
+    int batch_m,
+    int n_groups
+) {
+    int g = blockIdx.x;
+    int m = blockIdx.y;
+    int t = threadIdx.x; // 0..63
+    if (m >= batch_m || g >= n_groups) return;
+
+    int n = n_groups << 6;
+    size_t idx = (size_t)m * n + (size_t)(g << 6) + t;
+    float gv = gate[idx];
+    float v = (gv / (1.0f + __expf(-gv))) * up[idx];
+    float a = fabsf(v);
+
+    int wid = t >> 5;
+    int lane = t & 31;
+    for (int off = 16; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
+    }
+
+    __shared__ float s_max[2];
+    __shared__ int s_sum[2];
+    __shared__ int8_t s_q[64];
+
+    if (lane == 0) s_max[wid] = a;
+    __syncthreads();
+
+    float max_abs = fmaxf(s_max[0], s_max[1]);
+    float scale = max_abs * (1.0f / 127.0f);
+    float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+
+    int q = __float2int_rn(v * inv_scale);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    s_q[t] = (int8_t)q;
+
+    int qsum = q;
+    for (int off = 16; off > 0; off >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffff, qsum, off);
+    }
+    if (lane == 0) s_sum[wid] = qsum;
+    __syncthreads();
+
+    size_t g_idx = (size_t)m * n_groups + (size_t)g;
+    if (t == 0) {
+        out_scales[g_idx] = scale;
+        out_bias[g_idx] = -8.0f * (float)(s_sum[0] + s_sum[1]) * scale;
+    }
+    if (t < 8) {
+        int b = t * 8;
+        uint32_t xe = ((uint32_t)(uint8_t)s_q[b + 0])
+                    | ((uint32_t)(uint8_t)s_q[b + 2] << 8)
+                    | ((uint32_t)(uint8_t)s_q[b + 4] << 16)
+                    | ((uint32_t)(uint8_t)s_q[b + 6] << 24);
+        uint32_t xo = ((uint32_t)(uint8_t)s_q[b + 1])
+                    | ((uint32_t)(uint8_t)s_q[b + 3] << 8)
+                    | ((uint32_t)(uint8_t)s_q[b + 5] << 16)
+                    | ((uint32_t)(uint8_t)s_q[b + 7] << 24);
+        out_pairs[g_idx * 8 + t] = make_int2((int)xe, (int)xo);
+    }
+}
+
+int oktin_swiglu_silu_mul_quantize_q8_g64_batch(
+    const float* d_gate,
+    const float* d_up,
+    void* d_out_pairs,
+    float* d_out_scales,
+    float* d_out_bias,
+    int batch_m,
+    int n
+) {
+    if (batch_m <= 0 || n <= 0) return 0;
+    if (!d_gate || !d_up || !d_out_pairs || !d_out_scales || !d_out_bias) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((n & 63) != 0) return (int)cudaErrorInvalidValue;
+    int n_groups = n >> 6;
+    dim3 grid(n_groups, batch_m);
+    kernel_swiglu_silu_mul_quantize_q8_g64_batch<<<grid, 64, 0, decode_stream()>>>(
+        d_gate, d_up, (int2*)d_out_pairs, d_out_scales, d_out_bias, batch_m, n_groups
+    );
+    return (int)cudaGetLastError();
+}
+
 int oktin_quantize_q8_g64_batch(
     const float* d_x,
     void* d_out_pairs,
