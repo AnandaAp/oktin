@@ -233,7 +233,8 @@ impl CpuResidentEngine {
             timings.borrow_mut().mmap_read += t_read.elapsed();
             let tier = policy.resolve_tensor(name, n_layers);
             let t_q = std::time::Instant::now();
-            let w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
+            let mut w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
+            w.repack_q4_4row_tiles();
             timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(w)

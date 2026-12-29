@@ -12,10 +12,17 @@ pub const Q4_GROUP_SIZE: usize = 64;
 pub struct Q4Matrix {
     pub out_dim: usize,
     pub in_dim: usize,
-    /// `[out_dim, in_dim / 2]`
+    /// Row-major `[out_dim, in_dim / 2]` when `tiled_4row == false`, or 4-row interleaved
+    /// tiles `[tile_t, group_g, row_0..3 (32 B each)]` followed by row-major tail rows
+    /// (`out_dim % 4`) when `tiled_4row == true`.
     pub packed: Vec<u8>,
-    /// `[out_dim, in_dim / 64]`
+    /// Row-major `[out_dim, in_dim / 64]` when `tiled_4row == false`, or 4-row interleaved
+    /// tiles `[tile_t, group_g, row_0..3 (4 f32s)]` followed by row-major tail rows when
+    /// `tiled_4row == true`.
     pub scales: Vec<f32>,
+    /// When `true`, full 4-row tiles (`0..(out_dim & !3)`) are stored in `[tile_t, group_g, row_0..3]`
+    /// contiguous layout so AVX2/VNNI 4-row kernels stream 1 sequential weight buffer and 1 scale buffer.
+    pub tiled_4row: bool,
 }
 
 #[inline]
@@ -198,6 +205,23 @@ pub fn quantize_group64_bf16scale(
     quantize_group64_scalar_core::<true>(group_bf16, out_packed)
 }
 
+/// Shared Rayon parallel chunk driver for `(packed, scales)` pairs so `from_bf16_bytes`,
+/// `from_raw_bf16_scales_tiled4`, and `repack_4row_tiles` share one monomorphization.
+fn par_for_each_tile_pair(
+    packed: &mut [u8],
+    scales: &mut [f32],
+    packed_chunk: usize,
+    scales_chunk: usize,
+    f: &(dyn Fn(usize, &mut [u8], &mut [f32]) + Sync),
+) {
+    use rayon::prelude::*;
+    packed
+        .par_chunks_mut(packed_chunk)
+        .zip(scales.par_chunks_mut(scales_chunk))
+        .enumerate()
+        .for_each(|(idx, (cp, cs))| f(idx, cp, cs));
+}
+
 impl Q4Matrix {
     /// Quantizes a row-major BF16 weight matrix `[out_dim, in_dim]` into `Q4_G64`.
     pub fn from_bf16_bytes(raw_bf16: &[u8], out_dim: usize, in_dim: usize) -> Option<Self> {
@@ -216,6 +240,7 @@ impl Q4Matrix {
                 in_dim,
                 packed: Vec::new(),
                 scales: Vec::new(),
+                tiled_4row: false,
             });
         }
         let mut packed = vec![0u8; out_dim.checked_mul(packed_per_row)?];
@@ -254,15 +279,16 @@ impl Q4Matrix {
         if out_dim.saturating_mul(in_dim) < MIN_PAR_ELEMS || out_dim < 32 {
             quantize_rows(0, &mut packed, &mut scales);
         } else {
-            use rayon::prelude::*;
             let rows_per_chunk = 16usize.div_ceil(groups_per_row).max(1);
-            packed
-                .par_chunks_mut(packed_per_row * rows_per_chunk)
-                .zip(scales.par_chunks_mut(groups_per_row * rows_per_chunk))
-                .enumerate()
-                .for_each(|(chunk_idx, (chunk_packed, chunk_scales))| {
+            par_for_each_tile_pair(
+                &mut packed,
+                &mut scales,
+                packed_per_row * rows_per_chunk,
+                groups_per_row * rows_per_chunk,
+                &|chunk_idx, chunk_packed, chunk_scales| {
                     quantize_rows(chunk_idx * rows_per_chunk, chunk_packed, chunk_scales);
-                });
+                },
+            );
         }
 
         Some(Self {
@@ -270,6 +296,7 @@ impl Q4Matrix {
             in_dim,
             packed,
             scales,
+            tiled_4row: false,
         })
     }
 
@@ -298,17 +325,263 @@ impl Q4Matrix {
             in_dim,
             packed: packed.to_vec(),
             scales,
+            tiled_4row: false,
         })
     }
 
-    /// Encodes `f32` group scales into compact BF16 little-endian bytes for `.oktin` cache storage.
+    /// Reconstructs a 4-row interleaved `Q4Matrix` directly from row-major `.oktin` cache bytes
+    /// in a single pass (zero extra full-matrix copy, 100% compatible with existing `.oktin` files).
+    pub fn from_raw_bf16_scales_tiled4(
+        packed: &[u8],
+        scales_bf16: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Option<Self> {
+        if !in_dim.is_multiple_of(Q4_GROUP_SIZE) {
+            return None;
+        }
+        let ppr = in_dim / 2;
+        let gpr = in_dim / Q4_GROUP_SIZE;
+        let expected_packed = out_dim.checked_mul(ppr)?;
+        let expected_groups = out_dim.checked_mul(gpr)?;
+        if packed.len() != expected_packed || scales_bf16.len() != expected_groups.checked_mul(2)? {
+            return None;
+        }
+        if out_dim == 0 || in_dim == 0 {
+            return Some(Self {
+                out_dim,
+                in_dim,
+                packed: Vec::new(),
+                scales: Vec::new(),
+                tiled_4row: true,
+            });
+        }
+        let full_tiles = out_dim / 4;
+        let full_rows = full_tiles * 4;
+        let mut out_packed = vec![0u8; expected_packed];
+        let mut out_scales = vec![0.0f32; expected_groups];
+
+        let tile_p_bytes = 4 * ppr;
+        let tile_s_elems = 4 * gpr;
+        let fill_tile = |t: usize, dst_p: &mut [u8], dst_s: &mut [f32]| {
+            let r0 = t * 4;
+            for g in 0..gpr {
+                let dp = g * 128;
+                let ds = g * 4;
+                for k in 0..4 {
+                    let row = r0 + k;
+                    let src_p = row * ppr + g * 32;
+                    dst_p[dp + k * 32..dp + (k + 1) * 32]
+                        .copy_from_slice(&packed[src_p..src_p + 32]);
+                    let sb = (row * gpr + g) * 2;
+                    let bits = u16::from_le_bytes([scales_bf16[sb], scales_bf16[sb + 1]]);
+                    dst_s[ds + k] = f32::from_bits((bits as u32) << 16);
+                }
+            }
+        };
+
+        const MIN_PAR_ELEMS: usize = 32 * 1024;
+        if full_tiles > 0 {
+            let tiled_p = &mut out_packed[..full_tiles * tile_p_bytes];
+            let tiled_s = &mut out_scales[..full_tiles * tile_s_elems];
+            if out_dim.saturating_mul(in_dim) < MIN_PAR_ELEMS || full_tiles < 8 {
+                for t in 0..full_tiles {
+                    fill_tile(
+                        t,
+                        &mut tiled_p[t * tile_p_bytes..(t + 1) * tile_p_bytes],
+                        &mut tiled_s[t * tile_s_elems..(t + 1) * tile_s_elems],
+                    );
+                }
+            } else {
+                par_for_each_tile_pair(tiled_p, tiled_s, tile_p_bytes, tile_s_elems, &fill_tile);
+            }
+        }
+
+        // Tail rows (0..3) stay row-major at the end of the buffers.
+        if full_rows < out_dim {
+            out_packed[full_rows * ppr..].copy_from_slice(&packed[full_rows * ppr..]);
+            for (dst, chunk) in out_scales[full_rows * gpr..]
+                .iter_mut()
+                .zip(scales_bf16[full_rows * gpr * 2..].as_chunks::<2>().0)
+            {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                *dst = f32::from_bits((bits as u32) << 16);
+            }
+        }
+
+        Some(Self {
+            out_dim,
+            in_dim,
+            packed: out_packed,
+            scales: out_scales,
+            tiled_4row: true,
+        })
+    }
+
+    /// Repacks full 4-row tiles (`0..(out_dim & !3)`) in-place into `[tile_t, group_g, row_0..3]`
+    /// contiguous layout with O(in_dim) per-thread scratch (zero extra matrix allocation).
+    pub fn repack_4row_tiles(&mut self) {
+        if self.tiled_4row {
+            return;
+        }
+        let full_tiles = self.out_dim / 4;
+        if full_tiles == 0 || self.in_dim == 0 {
+            self.tiled_4row = true;
+            return;
+        }
+        let ppr = self.in_dim / 2;
+        let gpr = self.in_dim / Q4_GROUP_SIZE;
+        let tile_p_bytes = 4 * ppr;
+        let tile_s_elems = 4 * gpr;
+
+        let repack_tile = |tp: &mut [u8], ts: &mut [f32], scratch_p: &mut [u8], scratch_s: &mut [f32]| {
+            for g in 0..gpr {
+                let dp = g * 128;
+                let ds = g * 4;
+                for k in 0..4 {
+                    let sp = k * ppr + g * 32;
+                    scratch_p[dp + k * 32..dp + (k + 1) * 32].copy_from_slice(&tp[sp..sp + 32]);
+                    scratch_s[ds + k] = ts[k * gpr + g];
+                }
+            }
+            tp.copy_from_slice(scratch_p);
+            ts.copy_from_slice(scratch_s);
+        };
+
+        const MIN_PAR_ELEMS: usize = 32 * 1024;
+        let tiled_p = &mut self.packed[..full_tiles * tile_p_bytes];
+        let tiled_s = &mut self.scales[..full_tiles * tile_s_elems];
+        if self.out_dim.saturating_mul(self.in_dim) < MIN_PAR_ELEMS || full_tiles < 8 {
+            let mut scratch_p = vec![0u8; tile_p_bytes];
+            let mut scratch_s = vec![0.0f32; tile_s_elems];
+            for t in 0..full_tiles {
+                repack_tile(
+                    &mut tiled_p[t * tile_p_bytes..(t + 1) * tile_p_bytes],
+                    &mut tiled_s[t * tile_s_elems..(t + 1) * tile_s_elems],
+                    &mut scratch_p,
+                    &mut scratch_s,
+                );
+            }
+        } else {
+            // Process chunks of 8 tiles per Rayon task so scratch is amortized across 8 tiles
+            // while reusing the single `par_for_each_tile_pair` monomorphization.
+            let chunk_tiles = 8usize;
+            let chunk_p = chunk_tiles * tile_p_bytes;
+            let chunk_s = chunk_tiles * tile_s_elems;
+            par_for_each_tile_pair(tiled_p, tiled_s, chunk_p, chunk_s, &|_ci, cp, cs| {
+                let mut scratch_p = vec![0u8; tile_p_bytes];
+                let mut scratch_s = vec![0.0f32; tile_s_elems];
+                let n = cp.len() / tile_p_bytes;
+                for t in 0..n {
+                    repack_tile(
+                        &mut cp[t * tile_p_bytes..(t + 1) * tile_p_bytes],
+                        &mut cs[t * tile_s_elems..(t + 1) * tile_s_elems],
+                        &mut scratch_p,
+                        &mut scratch_s,
+                    );
+                }
+            });
+        }
+        self.tiled_4row = true;
+    }
+
+    /// Returns `true` when row `r` is stored inside a 4-row interleaved tile (`[tile_t, group_g, row_0..3]`).
+    #[inline]
+    pub fn is_tiled_row(&self, r: usize) -> bool {
+        self.tiled_4row && r < (self.out_dim & !3)
+    }
+
+    /// Computes a single row dot product in scalar/portable code, supporting both row-major and tiled layouts.
+    #[inline]
+    pub fn dot_row_scalar(&self, r: usize, x: &[f32]) -> f32 {
+        let ppr = self.in_dim / 2;
+        let gpr = self.in_dim / Q4_GROUP_SIZE;
+        if !self.is_tiled_row(r) {
+            return dot_q4_g64_row(
+                &self.packed[r * ppr..(r + 1) * ppr],
+                &self.scales[r * gpr..(r + 1) * gpr],
+                x,
+            );
+        }
+        let tile = r >> 2;
+        let lane = r & 3;
+        let tile_p = tile * (4 * ppr);
+        let tile_s = tile * (4 * gpr);
+        let mut total = 0.0f32;
+        for g in 0..gpr {
+            let scale = self.scales[tile_s + g * 4 + lane];
+            let p_base = tile_p + g * 128 + lane * 32;
+            let x_base = g * Q4_GROUP_SIZE;
+            let mut gsum = 0.0f32;
+            for i in 0..32 {
+                let b = self.packed[p_base + i];
+                let q0 = (b & 0x0F) as i32 - 8;
+                let q1 = ((b >> 4) & 0x0F) as i32 - 8;
+                gsum += (q0 as f32) * x[x_base + 2 * i] + (q1 as f32) * x[x_base + 2 * i + 1];
+            }
+            total += gsum * scale;
+        }
+        total
+    }
+
+    /// Dequantizes row `r` into `out`, supporting both row-major and 4-row tiled layouts.
+    #[inline]
+    pub fn dequant_row_into(&self, r: usize, out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(self.in_dim);
+        let ppr = self.in_dim / 2;
+        let gpr = self.in_dim / Q4_GROUP_SIZE;
+        if !self.is_tiled_row(r) {
+            let packed = &self.packed[r * ppr..(r + 1) * ppr];
+            let scales = &self.scales[r * gpr..(r + 1) * gpr];
+            for (g, &s) in scales.iter().enumerate() {
+                for &b in &packed[g * 32..(g + 1) * 32] {
+                    out.push(((b & 0x0F) as i32 - 8) as f32 * s);
+                    out.push((((b >> 4) & 0x0F) as i32 - 8) as f32 * s);
+                }
+            }
+            return;
+        }
+        let tile = r >> 2;
+        let lane = r & 3;
+        let tile_p = tile * (4 * ppr);
+        let tile_s = tile * (4 * gpr);
+        for g in 0..gpr {
+            let s = self.scales[tile_s + g * 4 + lane];
+            let p_base = tile_p + g * 128 + lane * 32;
+            for &b in &self.packed[p_base..p_base + 32] {
+                out.push(((b & 0x0F) as i32 - 8) as f32 * s);
+                out.push((((b >> 4) & 0x0F) as i32 - 8) as f32 * s);
+            }
+        }
+    }
+
+    /// Encodes `f32` group scales into row-major compact BF16 little-endian bytes for `.oktin` cache storage.
     pub fn scales_to_bf16_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.scales.len() * 2);
-        for &s in &self.scales {
+        let encode = |s: f32, dst: &mut Vec<u8>| {
             let bits = s.to_bits();
             let rounding = 0x7FFF + ((bits >> 16) & 1);
             let bf = (bits.wrapping_add(rounding) >> 16) as u16;
-            out.extend_from_slice(&bf.to_le_bytes());
+            dst.extend_from_slice(&bf.to_le_bytes());
+        };
+        if !self.tiled_4row {
+            for &s in &self.scales {
+                encode(s, &mut out);
+            }
+            return out;
+        }
+        let gpr = self.in_dim / Q4_GROUP_SIZE;
+        let full_rows = self.out_dim & !3;
+        for r in 0..full_rows {
+            let tile_s = (r >> 2) * (4 * gpr);
+            let lane = r & 3;
+            for g in 0..gpr {
+                encode(self.scales[tile_s + g * 4 + lane], &mut out);
+            }
+        }
+        for &s in &self.scales[full_rows * gpr..] {
+            encode(s, &mut out);
         }
         out
     }
@@ -321,13 +594,8 @@ impl Q4Matrix {
     }
 
     pub fn matvec_into(&self, x: &[f32], out: &mut [f32]) {
-        let packed_per_row = self.in_dim / 2;
-        let groups_per_row = self.in_dim / Q4_GROUP_SIZE;
-
         for (row, dst) in out.iter_mut().enumerate().take(self.out_dim) {
-            let row_packed = &self.packed[row * packed_per_row..(row + 1) * packed_per_row];
-            let row_scales = &self.scales[row * groups_per_row..(row + 1) * groups_per_row];
-            *dst = dot_q4_g64_row(row_packed, row_scales, x);
+            *dst = self.dot_row_scalar(row, x);
         }
     }
 
@@ -892,6 +1160,56 @@ mod tests {
         // Overflowing dimensions must return None cleanly instead of wrapping/panicking
         assert!(Q4Matrix::from_bf16_bytes(&[], usize::MAX, 64).is_none());
         assert!(Q4Matrix::from_bf16_bytes(&[], 64, usize::MAX - 63).is_none());
+    }
+
+    #[test]
+    fn test_q4_repack_4row_tiles_and_cache_loader_parity() {
+        for &(out_dim, in_dim) in &[(1, 64), (3, 128), (4, 64), (7, 128), (64, 256), (67, 256)] {
+            let mut raw = Vec::with_capacity(out_dim * in_dim * 2);
+            for r in 0..out_dim {
+                for c in 0..in_dim {
+                    let v = (((r * 37 + c * 13) % 97) as f32 - 48.0) * 0.03;
+                    raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            let x: Vec<f32> = (0..in_dim)
+                .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.05)
+                .collect();
+
+            let orig = Q4Matrix::from_bf16_bytes(&raw, out_dim, in_dim).expect("orig");
+            let orig_out = orig.matvec(&x);
+
+            // In-place repack must preserve matvec, dequant_row_into, and scales_to_bf16_bytes.
+            let mut tiled = orig.clone();
+            tiled.repack_4row_tiles();
+            assert!(tiled.tiled_4row);
+            let tiled_out = tiled.matvec(&x);
+            for r in 0..out_dim {
+                assert!(
+                    (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
+                    "repack mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
+                    orig_out[r],
+                    tiled_out[r]
+                );
+                let mut d_orig = Vec::new();
+                let mut d_tiled = Vec::new();
+                orig.dequant_row_into(r, &mut d_orig);
+                tiled.dequant_row_into(r, &mut d_tiled);
+                assert_eq!(d_orig, d_tiled, "dequant_row_into mismatch row {r}");
+            }
+            assert_eq!(orig.scales_to_bf16_bytes(), tiled.scales_to_bf16_bytes());
+
+            // Single-pass cache loader must match row-major cache reconstruction identically.
+            let scales_bf16 = orig.scales_to_bf16_bytes();
+            let restored_rm =
+                Q4Matrix::from_raw_bf16_scales(&orig.packed, &scales_bf16, out_dim, in_dim)
+                    .expect("restored_rm");
+            let restored_t4 =
+                Q4Matrix::from_raw_bf16_scales_tiled4(&orig.packed, &scales_bf16, out_dim, in_dim)
+                    .expect("restored_t4");
+            assert!(restored_t4.tiled_4row);
+            assert_eq!(restored_rm.matvec(&x), restored_t4.matvec(&x));
+        }
     }
 }
 
