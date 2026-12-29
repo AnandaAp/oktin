@@ -624,19 +624,84 @@ unsafe fn silu_mul_inplace_avx2(u: &mut [f32], g: &[f32]) {
         let n = u.len().min(g.len());
         let one = _mm256_set1_ps(1.0);
         let zero = _mm256_setzero_ps();
+        let neg_cutoff = _mm256_set1_ps(-88.0);
         let mut i = 0usize;
         while i + 8 <= n {
             let gv = _mm256_loadu_ps(g.as_ptr().add(i));
             let uv = _mm256_loadu_ps(u.as_ptr().add(i));
             let ev = fast_exp_ps_avx2(_mm256_sub_ps(zero, gv));
-            let sig = _mm256_div_ps(gv, _mm256_add_ps(one, ev));
+            let raw_sig = _mm256_div_ps(gv, _mm256_add_ps(one, ev));
+            // For g < -88.0 (including -1e38 and -inf), silu(g) underflows to 0.0;
+            // `_CMP_LT_OQ` is false for NaN so NaN propagates cleanly.
+            let underflow_mask = _mm256_cmp_ps::<_CMP_LT_OQ>(gv, neg_cutoff);
+            let sig = _mm256_blendv_ps(raw_sig, zero, underflow_mask);
             _mm256_storeu_ps(u.as_mut_ptr().add(i), _mm256_mul_ps(uv, sig));
             i += 8;
         }
         while i < n {
             let gv = g[i];
-            u[i] *= gv / (1.0 + (-gv).exp());
+            let sig = if gv < -88.0 {
+                0.0
+            } else {
+                gv / (1.0 + (-gv).exp())
+            };
+            u[i] *= sig;
             i += 1;
+        }
+    }
+}
+
+/// # Safety
+/// Caller must guarantee AVX2+FMA support and `group <= 16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attn_gqa_group_avx2(
+    q_grp: &[f32],
+    group: usize,
+    kcol: &[u16],
+    vcol: &[u16],
+    hd: usize,
+    seq: usize,
+    scale: f32,
+    attn_softcap: f32,
+    out_grp: &mut [f32],
+) {
+    let mut max_s = [f32::NEG_INFINITY; 16];
+    let mut sum_exp = [0.0f32; 16];
+    for p in 0..seq {
+        let kh = &kcol[p * hd..(p + 1) * hd];
+        let vh = &vcol[p * hd..(p + 1) * hd];
+        for gi in 0..group {
+            let qh = &q_grp[gi * hd..(gi + 1) * hd];
+            let out_h = &mut out_grp[gi * hd..(gi + 1) * hd];
+            let mut s = unsafe { bf16_dot_f32_avx2(qh, kh) } * scale;
+            if attn_softcap > 0.0 {
+                s = softcap(s, attn_softcap);
+            }
+            if !s.is_finite() {
+                continue;
+            }
+            if s > max_s[gi] {
+                let corr = if max_s[gi].is_finite() {
+                    (max_s[gi] - s).exp()
+                } else {
+                    0.0
+                };
+                sum_exp[gi] = sum_exp[gi] * corr + 1.0;
+                unsafe { bf16_scale_axpy_avx2(out_h, corr, 1.0, vh) };
+                max_s[gi] = s;
+            } else {
+                let w = (s - max_s[gi]).exp();
+                sum_exp[gi] += w;
+                unsafe { bf16_scale_axpy_avx2(out_h, 1.0, w, vh) };
+            }
+        }
+    }
+    for gi in 0..group {
+        let inv = 1.0 / sum_exp[gi].max(1e-12);
+        for o in out_grp[gi * hd..(gi + 1) * hd].iter_mut() {
+            *o *= inv;
         }
     }
 }
@@ -656,8 +721,6 @@ fn attn_gqa_group(
     attn_softcap: f32,
     out_grp: &mut [f32],
 ) {
-    let mut max_s = [f32::NEG_INFINITY; 16];
-    let mut sum_exp = [0.0f32; 16];
     if group > 16 {
         for gi in 0..group {
             let qh = &q_grp[gi * hd..(gi + 1) * hd];
@@ -668,74 +731,53 @@ fn attn_gqa_group(
     }
     #[cfg(target_arch = "x86_64")]
     if avx2.is_some() {
-        for p in 0..seq {
-            let kh = &kcol[p * hd..(p + 1) * hd];
-            let vh = &vcol[p * hd..(p + 1) * hd];
-            for gi in 0..group {
-                let qh = &q_grp[gi * hd..(gi + 1) * hd];
-                let out_h = &mut out_grp[gi * hd..(gi + 1) * hd];
-                let mut s = unsafe { bf16_dot_f32_avx2(qh, kh) } * scale;
-                if attn_softcap > 0.0 {
-                    s = softcap(s, attn_softcap);
-                }
-                if !s.is_finite() {
-                    continue;
-                }
-                if s > max_s[gi] {
-                    let corr = if max_s[gi].is_finite() {
-                        (max_s[gi] - s).exp()
-                    } else {
-                        0.0
-                    };
-                    sum_exp[gi] = sum_exp[gi] * corr + 1.0;
-                    unsafe { bf16_scale_axpy_avx2(out_h, corr, 1.0, vh) };
-                    max_s[gi] = s;
-                } else {
-                    let w = (s - max_s[gi]).exp();
-                    sum_exp[gi] += w;
-                    unsafe { bf16_scale_axpy_avx2(out_h, 1.0, w, vh) };
-                }
-            }
+        // SAFETY: `avx2` token proves AVX2+FMA support and `group <= 16`.
+        unsafe {
+            attn_gqa_group_avx2(
+                q_grp,
+                group,
+                kcol,
+                vcol,
+                hd,
+                seq,
+                scale,
+                attn_softcap,
+                out_grp,
+            );
         }
-    } else {
-        for p in 0..seq {
-            let kh = &kcol[p * hd..(p + 1) * hd];
-            let vh = &vcol[p * hd..(p + 1) * hd];
-            for gi in 0..group {
-                let qh = &q_grp[gi * hd..(gi + 1) * hd];
-                let out_h = &mut out_grp[gi * hd..(gi + 1) * hd];
-                let mut s = bf16_dot_scalar(qh, kh) * scale;
-                if attn_softcap > 0.0 {
-                    s = softcap(s, attn_softcap);
-                }
-                if !s.is_finite() {
-                    continue;
-                }
-                if s > max_s[gi] {
-                    let corr = if max_s[gi].is_finite() {
-                        (max_s[gi] - s).exp()
-                    } else {
-                        0.0
-                    };
-                    sum_exp[gi] = sum_exp[gi] * corr + 1.0;
-                    bf16_axpy_scalar(out_h, corr, 1.0, vh);
-                    max_s[gi] = s;
-                } else {
-                    let w = (s - max_s[gi]).exp();
-                    sum_exp[gi] += w;
-                    bf16_axpy_scalar(out_h, 1.0, w, vh);
-                }
-            }
-        }
+        return;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
+    let _ = avx2;
+    let mut max_s = [f32::NEG_INFINITY; 16];
+    let mut sum_exp = [0.0f32; 16];
+    for p in 0..seq {
+        let kh = &kcol[p * hd..(p + 1) * hd];
+        let vh = &vcol[p * hd..(p + 1) * hd];
         for gi in 0..group {
             let qh = &q_grp[gi * hd..(gi + 1) * hd];
             let out_h = &mut out_grp[gi * hd..(gi + 1) * hd];
-            attn_head(avx2, qh, kcol, vcol, hd, seq, scale, attn_softcap, out_h);
+            let mut s = bf16_dot_scalar(qh, kh) * scale;
+            if attn_softcap > 0.0 {
+                s = softcap(s, attn_softcap);
+            }
+            if !s.is_finite() {
+                continue;
+            }
+            if s > max_s[gi] {
+                let corr = if max_s[gi].is_finite() {
+                    (max_s[gi] - s).exp()
+                } else {
+                    0.0
+                };
+                sum_exp[gi] = sum_exp[gi] * corr + 1.0;
+                bf16_axpy_scalar(out_h, corr, 1.0, vh);
+                max_s[gi] = s;
+            } else {
+                let w = (s - max_s[gi]).exp();
+                sum_exp[gi] += w;
+                bf16_axpy_scalar(out_h, 1.0, w, vh);
+            }
         }
-        return;
     }
     for gi in 0..group {
         let inv = 1.0 / sum_exp[gi].max(1e-12);
@@ -2280,7 +2322,7 @@ impl HostWeight {
             }
             return;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Self::Bf16 { data, in_dim, .. } = self {
             let mut i = 0usize;
             let n = chunk.len();
@@ -6013,6 +6055,112 @@ mod v014_arch_tests {
                         "Gate+Up (gelu={use_gelu}) mismatch at {i}: seq={a} vs fused={b}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_simd_silu_softcap_rmsnorm_and_batch5_parity() {
+        // 1. silu_mul_inplace edge cases: len % 8 != 0, -1e30, -1e38, -inf, +1e30, NaN
+        let g = [
+            -1e38_f32,
+            -1e30,
+            f32::NEG_INFINITY,
+            -88.5,
+            -5.0,
+            -0.5,
+            0.0,
+            0.5,
+            5.0,
+            88.5,
+            1e30,
+            f32::NAN,
+            -1.25,
+        ];
+        let u_init = [1.5_f32; 13];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            let mut u_got = u_init;
+            // SAFETY: AVX2+FMA verified above.
+            unsafe { silu_mul_inplace_avx2(&mut u_got, &g) };
+            for (i, (&gv, &got)) in g.iter().zip(&u_got).enumerate() {
+                if gv.is_nan() {
+                    assert!(got.is_nan(), "silu must preserve NaN at {i}, got {got}");
+                } else if gv < -88.0 {
+                    assert_eq!(got, 0.0, "silu({gv}) must underflow to 0.0 at {i}, got {got}");
+                } else {
+                    let expected = u_init[i] * (gv / (1.0 + (-gv).exp()));
+                    let tol = 1e-4 * (1.0 + expected.abs());
+                    assert!(
+                        (got - expected).abs() <= tol,
+                        "silu mismatch at {i} (g={gv}): got={got} expected={expected}"
+                    );
+                }
+            }
+        }
+
+        // 2. softcap_slice_inplace parity including tail (len = 13) and extreme values
+        let mut sc = g;
+        softcap_slice_inplace(&mut sc, 30.0);
+        for (i, (&orig, &got)) in g.iter().zip(&sc).enumerate() {
+            if orig.is_nan() {
+                assert!(got.is_nan(), "softcap must preserve NaN at {i}");
+            } else {
+                let expected = softcap(orig, 30.0);
+                assert!(
+                    (got - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
+                    "softcap mismatch at {i} (x={orig}): got={got} expected={expected}"
+                );
+            }
+        }
+
+        // 3. rmsnorm_into parity with len % 16 != 0 (len = 29)
+        let x: Vec<f32> = (0..29).map(|i| ((i as f32) - 14.0) * 0.13).collect();
+        let w: Vec<f32> = (0..29).map(|i| 0.8 + (i as f32) * 0.02).collect();
+        let mut out = vec![0.0f32; 29];
+        rmsnorm_into(&x, &w, 1e-6, &mut out);
+        let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 29.0;
+        let inv = (1.0 / (mean_sq + 1e-6).sqrt()) as f32;
+        for i in 0..29 {
+            let expected = x[i] * inv * w[i];
+            assert!(
+                (out[i] - expected).abs() <= 1e-5,
+                "rmsnorm mismatch at {i}: got={} expected={expected}",
+                out[i]
+            );
+        }
+
+        // 4. Batched matmul with t = 5 (exercises j + 4 <= t VNNI 4x4 / AVX2 2x2 paths)
+        let (od, id, t) = (12usize, 128usize, 5usize);
+        let mut raw = Vec::with_capacity(od * id * 2);
+        for r in 0..od {
+            for c in 0..id {
+                let v = (((r * 19 + c * 11) % 37) as f32 - 18.0) * 0.04;
+                raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let mut w_t4 = HostWeight::Q4(Q4Matrix::from_bf16_bytes(&raw, od, id).unwrap());
+        w_t4.repack_q4_4row_tiles();
+        let xs: Vec<PreparedInput> = (0..t)
+            .map(|j| {
+                let xv: Vec<f32> = (0..id)
+                    .map(|c| (((j * 13 + c * 5) % 29) as f32 - 14.0) * 0.05)
+                    .collect();
+                PreparedInput::new_for(xv, true)
+            })
+            .collect();
+        let mut batch_out = vec![0.0f32; t * od];
+        w_t4.matmul(&xs, &mut batch_out);
+        for j in 0..t {
+            let mut single_out = vec![0.0f32; od];
+            w_t4.matmul_single(xs[j].as_ref(), &mut single_out);
+            for r in 0..od {
+                let a = batch_out[j * od + r];
+                let b = single_out[r];
+                assert!(
+                    (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
+                    "batch5 matmul mismatch at j={j} r={r}: batch={a} single={b}"
+                );
             }
         }
     }

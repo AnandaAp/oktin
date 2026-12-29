@@ -1424,4 +1424,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_ladder_dot_rows_4_parity() {
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || -> f32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+            u * 2.0 - 1.0
+        };
+        let (rows, cols) = (8usize, 128usize);
+        let mut raw = Vec::with_capacity(rows * cols * 2);
+        for _ in 0..rows * cols {
+            raw.extend_from_slice(&crate::quant::f32_to_bf16_bits(next()).to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+        for tier in [
+            QuantTier::Q8G64,
+            QuantTier::Q6G64,
+            QuantTier::Q5G64,
+            QuantTier::Q4I64,
+        ] {
+            let m = LadderMatrix::from_bf16_bytes(tier, &raw, rows, cols).unwrap();
+            for r0 in [0usize, 4usize] {
+                let mut out4 = [0.0f32; 4];
+                m.dot_rows_4(r0, &x, &mut out4);
+                for k in 0..4 {
+                    let expected = m.dot_row(r0 + k, &x);
+                    assert!(
+                        (out4[k] - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
+                        "dot_rows_4 mismatch for {tier:?} row {}: got={} expected={expected}",
+                        r0 + k,
+                        out4[k]
+                    );
+                }
+            }
+        }
+    }
 }
