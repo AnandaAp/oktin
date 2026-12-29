@@ -309,7 +309,10 @@ fn main() {
             }
         }
         if !cfg!(target_os = "windows") {
-            cmd.args(["-Xcompiler", "-fPIC"]);
+            cmd.args([
+                "-Xcompiler",
+                "-fPIC,-Os,-ffunction-sections,-fdata-sections,-fno-exceptions,-fno-rtti",
+            ]);
         }
         let status = cmd
             .args(["-c", src, "-o"])
