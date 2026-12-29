@@ -79,6 +79,17 @@ struct BenchRun {
     decode_tps: f64,
 }
 
+/// Scale the default IPC read timeout for `oktin bench` so long-context prefills
+/// (e.g. 8K-20K tokens on 14B/32B or CPU) do not hit the 120s default `SO_RCVTIMEO`
+/// when `OKTIN_IPC_TIMEOUT_SECS` is not explicitly configured.
+fn bench_read_timeout(prompt_bytes: usize) -> Duration {
+    if prompt_bytes >= 4096 {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
 fn run_once(
     client: &mut IpcClient,
     req_id: &str,
@@ -88,6 +99,9 @@ fn run_once(
     total_runs: usize,
     show_progress: bool,
 ) -> Result<BenchRun, String> {
+    if std::env::var("OKTIN_IPC_TIMEOUT_SECS").is_err() {
+        let _ = client.set_read_timeout(Some(bench_read_timeout(prompt.len())));
+    }
     if show_progress {
         eprint!("\r[run {run_idx}/{total_runs}] prefill / waiting for first token...        ");
         let _ = std::io::stderr().flush();
@@ -159,6 +173,18 @@ fn run_once(
                 if show_progress {
                     eprintln!();
                 }
+                if matches!(
+                    &e,
+                    oktin_ipc::IpcError::Io(io_err)
+                        if matches!(
+                            io_err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        )
+                ) {
+                    return Err(format!(
+                        "read_line timed out waiting for daemon (set OKTIN_IPC_TIMEOUT_SECS=0 or higher for very long prefills): {e}"
+                    ));
+                }
                 return Err(format!("read_line failed: {e}"));
             }
         }
@@ -204,7 +230,13 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 pub fn cmd_bench(
     args: &[String],
-    ensure_daemon: impl FnOnce(&std::path::Path, &str, &str, &str) -> Result<IpcClient, String>,
+    ensure_daemon: impl FnOnce(
+        &std::path::Path,
+        &str,
+        &str,
+        &str,
+        Option<usize>,
+    ) -> Result<IpcClient, String>,
 ) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
@@ -214,9 +246,24 @@ pub fn cmd_bench(
             oktin_protocol::LogLevel::Error,
             "oktin-cli",
             "missing_model_arg",
-            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
+            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--ctx N] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
         );
         std::process::exit(1);
+    };
+    let bench_value_flags = [
+        "--model", "--device", "--quant", "--runs", "--soak", "--prompt", "--socket",
+    ];
+    let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &bench_value_flags) {
+        Ok(c) => c,
+        Err(msg) => {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Error,
+                "oktin-cli",
+                "invalid_ctx",
+                "{msg}"
+            );
+            std::process::exit(1);
+        }
     };
     let device_raw = parse_flag_value(args, "--device").unwrap_or_else(|| "auto".to_string());
     let Some(device_norm) = oktin_daemon::normalize_device_label(&device_raw) else {
@@ -240,6 +287,11 @@ pub fn cmd_bench(
         parse_flag_value(args, "--prompt").unwrap_or_else(|| DEFAULT_BENCH_PROMPT.to_string());
     let prefix_hit = parse_prefix_hit_flag(args);
     let as_json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--shed-noise") {
+        // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+        unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };
+    }
+    let requested_shed_noise = std::env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
 
     let show_progress = !as_json;
     let mut existing_client: Option<IpcClient> = None;
@@ -261,7 +313,7 @@ pub fn cmd_bench(
                 .map(|i| &line[i..])
                 .unwrap_or(&line);
             if let Some(loaded) = extract_json_string(models_slice, "id")
-                && loaded.eq_ignore_ascii_case(&model)
+                && bench_model_matches_loaded(&loaded, &model)
             {
                 matches_model = true;
             }
@@ -276,7 +328,10 @@ pub fn cmd_bench(
                     .unwrap_or(false)
             }
         };
-        if matches_model && matches_device {
+        let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
+        let matches_shed_noise =
+            oktin_daemon::daemon_matches_shed_noise(&socket_path, requested_shed_noise);
+        if matches_model && matches_device && matches_ctx && matches_shed_noise {
             existing_client = Some(c);
         } else {
             if show_progress {
@@ -286,7 +341,7 @@ pub fn cmd_bench(
                     format!("{runs} run(s)")
                 };
                 eprintln!(
-                    "Benchmarking {model} ({device}, {quant}, {mode_desc}) — restarting daemon for requested model/device..."
+                    "Benchmarking {model} ({device}, {quant}, {mode_desc}) — restarting daemon for requested model/device/ctx..."
                 );
             }
             drop(c);
@@ -307,7 +362,7 @@ pub fn cmd_bench(
             };
             eprintln!("Benchmarking {model} ({device}, {quant}, {mode_desc}) — starting daemon...");
         }
-        match ensure_daemon(&socket_path, &model, device_norm, &quant) {
+        match ensure_daemon(&socket_path, &model, device_norm, &quant, explicit_ctx) {
             Ok(c) => c,
             Err(err) => {
                 oktin_protocol::oktin_log!(
@@ -515,6 +570,32 @@ pub fn cmd_bench(
     }
 }
 
+fn bench_model_matches_loaded(loaded: &str, requested: &str) -> bool {
+    if loaded.eq_ignore_ascii_case(requested) {
+        return true;
+    }
+    let req_path = std::path::Path::new(requested);
+    if let Some(file_name) = req_path.file_name().and_then(|s| s.to_str()) {
+        if loaded.eq_ignore_ascii_case(file_name) {
+            return true;
+        }
+        // Handle file paths like `/path/to/qwen3-1.7b/model.safetensors.index.json`
+        let lower_name = file_name.to_ascii_lowercase();
+        if (lower_name.ends_with(".safetensors")
+            || lower_name.ends_with(".safetensors.index.json")
+            || lower_name.ends_with(".oktin"))
+            && let Some(parent_name) = req_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            && loaded.eq_ignore_ascii_case(parent_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +646,41 @@ mod tests {
         assert!((slower.delta_ms - 50.0).abs() < 1e-9);
         assert!((slower.ratio - 0.8).abs() < 1e-9);
         assert!((slower.speedup_pct - (-25.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bench_model_matches_loaded_handles_paths_and_ids() {
+        assert!(bench_model_matches_loaded("qwen3-1.7b", "qwen3-1.7b"));
+        assert!(bench_model_matches_loaded("qwen3-1.7b", "QWEN3-1.7B"));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b"
+        ));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b/model.safetensors.index.json"
+        ));
+        assert!(!bench_model_matches_loaded("qwen3-1.7b", "qwen3-14b"));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b/MODEL.SAFETENSORS"
+        ));
+        assert!(bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-1.7b/CACHE.OKTIN"
+        ));
+        assert!(!bench_model_matches_loaded("qwen3-1.7b", "model.safetensors"));
+        assert!(!bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "/root/.local/share/oktin/models/qwen3-14b/model.safetensors"
+        ));
+    }
+
+    #[test]
+    fn bench_read_timeout_scales_for_long_prompts() {
+        assert_eq!(bench_read_timeout(0), Duration::from_secs(120));
+        assert_eq!(bench_read_timeout(4095), Duration::from_secs(120));
+        assert_eq!(bench_read_timeout(4096), Duration::from_secs(600));
+        assert_eq!(bench_read_timeout(65536), Duration::from_secs(600));
     }
 }
