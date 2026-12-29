@@ -828,7 +828,9 @@ unsafe fn dot_ladder_4rows_avx2(
                 let mut a1 = _mm256_setzero_ps();
                 macro_rules! fma_step {
                     ($off:expr, $xv:ident, $acc:ident) => {{
-                        let qi = _mm256_cvtepi8_epi32(_mm_loadl_epi64(q_ptr.add($off) as *const __m128i));
+                        let qi = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            q_ptr.add($off) as *const __m128i
+                        ));
                         $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(qi), $xv, $acc);
                     }};
                 }
@@ -1429,7 +1431,9 @@ mod tests {
     fn test_ladder_dot_rows_4_parity() {
         let mut state: u64 = 0x517c_c1b7_2722_0a95;
         let mut next = || -> f32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((state >> 33) as f32) / ((1u64 << 31) as f32);
             u * 2.0 - 1.0
         };
@@ -1449,13 +1453,12 @@ mod tests {
             for r0 in [0usize, 4usize] {
                 let mut out4 = [0.0f32; 4];
                 m.dot_rows_4(r0, &x, &mut out4);
-                for k in 0..4 {
+                for (k, &got) in out4.iter().enumerate() {
                     let expected = m.dot_row(r0 + k, &x);
                     assert!(
-                        (out4[k] - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
-                        "dot_rows_4 mismatch for {tier:?} row {}: got={} expected={expected}",
-                        r0 + k,
-                        out4[k]
+                        (got - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
+                        "dot_rows_4 mismatch for {tier:?} row {}: got={got} expected={expected}",
+                        r0 + k
                     );
                 }
             }

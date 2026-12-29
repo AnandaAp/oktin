@@ -14,9 +14,9 @@
 //! - head-major, pre-reserved KV cache per layer and a pre-computed RoPE frequency table.
 
 use oktin_loader::{AdviceHint, ModelFormatLoader};
-use oktin_quant::quant::{Q4_GROUP_SIZE, Q4Matrix};
 #[cfg(test)]
 use oktin_quant::quant::dot_q4_g64_row;
+use oktin_quant::quant::{Q4_GROUP_SIZE, Q4Matrix};
 use oktin_quant::quant_ladder::{LadderMatrix, QuantTier};
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -593,7 +593,10 @@ unsafe fn fast_exp_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::_
         let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
         let ln2_hi = _mm256_set1_ps(0.693_359_4);
         let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4);
-        let n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let n = _mm256_round_ps(
+            _mm256_mul_ps(x, log2e),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
         let r = _mm256_fnmadd_ps(n, ln2_hi, x);
         let r = _mm256_fnmadd_ps(n, ln2_lo, r);
         let c5 = _mm256_set1_ps(1.987_569_2e-4);
@@ -610,7 +613,10 @@ unsafe fn fast_exp_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::_
         let r2 = _mm256_mul_ps(r, r);
         let poly = _mm256_fmadd_ps(p, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0)));
         let ni = _mm256_cvtps_epi32(n);
-        let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+        let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_add_epi32(ni, _mm256_set1_epi32(127)),
+            23,
+        ));
         _mm256_blendv_ps(_mm256_mul_ps(poly, pow2n), orig_x, is_nan)
     }
 }
@@ -1408,11 +1414,7 @@ unsafe fn dot_q4_g64_avx2_8rows(
                     let pe = _mm256_maddubs_epi16(lo, xe);
                     let po = _mm256_maddubs_epi16(hi, xo);
                     let d32 = _mm256_madd_epi16(_mm256_add_epi16(pe, po), ones16);
-                    $acc = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(d32),
-                        _mm256_set1_ps($sw_xs),
-                        $acc,
-                    );
+                    $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d32), _mm256_set1_ps($sw_xs), $acc);
                 }};
             }
             step_acc!(tpg0, sw0[0], a0);
@@ -1619,8 +1621,10 @@ unsafe fn dot_q4_g64_avx2_4x2_tiled(
                         ones16,
                     );
                     let sw = $sw;
-                    $acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps(sw * xs0), $acc0);
-                    $acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(sw * xs1), $acc1);
+                    $acc0 =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps(sw * xs0), $acc0);
+                    $acc1 =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(sw * xs1), $acc1);
                 }};
             }
             step_row!(tpg, *tsg, a00, a01);
@@ -1675,9 +1679,21 @@ unsafe fn dot_q4_g64_vnni_4x4(
         } else {
             q4_row_ptrs(m, r0)
         };
-        let (p1, ps1, s1, ss1) = if tiled { (p0.add(32), ps0, s0.add(1), ss0) } else { q4_row_ptrs(m, r0 + 1) };
-        let (p2, ps2, s2, ss2) = if tiled { (p0.add(64), ps0, s0.add(2), ss0) } else { q4_row_ptrs(m, r0 + 2) };
-        let (p3, ps3, s3, ss3) = if tiled { (p0.add(96), ps0, s0.add(3), ss0) } else { q4_row_ptrs(m, r0 + 3) };
+        let (p1, ps1, s1, ss1) = if tiled {
+            (p0.add(32), ps0, s0.add(1), ss0)
+        } else {
+            q4_row_ptrs(m, r0 + 1)
+        };
+        let (p2, ps2, s2, ss2) = if tiled {
+            (p0.add(64), ps0, s0.add(2), ss0)
+        } else {
+            q4_row_ptrs(m, r0 + 2)
+        };
+        let (p3, ps3, s3, ss3) = if tiled {
+            (p0.add(96), ps0, s0.add(3), ss0)
+        } else {
+            q4_row_ptrs(m, r0 + 3)
+        };
 
         for g in 0..gpr {
             if tiled && g + 3 < gpr {
@@ -2162,9 +2178,7 @@ impl HostWeight {
                         && x.q8_bias.len() >= gpr
                     {
                         // SAFETY: AVX-512 VNNI availability and slice lengths verified.
-                        return unsafe {
-                            dot_q4_g64_vnni(m, r, x.q8_eo, x.q8_scales, x.q8_bias)
-                        };
+                        return unsafe { dot_q4_g64_vnni(m, r, x.q8_eo, x.q8_scales, x.q8_bias) };
                     }
                     if has_avx2_fma()
                         && x.q8_eo.len() >= m.in_dim
@@ -2270,8 +2284,7 @@ impl HostWeight {
                 while i < n {
                     let r = r0 + i;
                     // SAFETY: AVX-512 VNNI and slice lengths verified.
-                    chunk[i] =
-                        unsafe { dot_q4_g64_vnni(m, r, x.q8_eo, x.q8_scales, x.q8_bias) };
+                    chunk[i] = unsafe { dot_q4_g64_vnni(m, r, x.q8_eo, x.q8_scales, x.q8_bias) };
                     i += 1;
                 }
                 return;
@@ -2299,8 +2312,7 @@ impl HostWeight {
                 while i < n {
                     let r = r0 + i;
                     // SAFETY: AVX2+FMA and slice lengths verified.
-                    chunk[i] =
-                        unsafe { dot_q4_g64_avx2_q8(m, r, x.q8_eo, x.q8_scales, x.q8_bias) };
+                    chunk[i] = unsafe { dot_q4_g64_avx2_q8(m, r, x.q8_eo, x.q8_scales, x.q8_bias) };
                     i += 1;
                 }
                 return;
@@ -3977,7 +3989,7 @@ impl CpuLayer {
             v_turbo: Vec::new(),
             v_turbo_scale: Vec::new(),
         };
-        if let Some(t) = timings.as_deref_mut() {
+        if let Some(t) = timings {
             t.merge(&local_timings.into_inner());
         }
         Ok(layer)
@@ -5666,15 +5678,26 @@ mod v014_arch_tests {
             data: Vec<u8>,
         }
         impl ModelFormatLoader for MiniLoader {
-            fn format(&self) -> ModelFormat { ModelFormat::SafeTensors }
-            fn metadata(&self) -> &ModelMetadata { &self.meta }
-            fn tensor_entries(&self) -> &[TensorEntry] { &self.entries }
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
             fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
-                let e = self.entries.iter().find(|e| e.name == name)
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
                     .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
                 Ok(&self.data[e.data_offset as usize..e.data_offset as usize + e.byte_len])
             }
-            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> { Ok(()) }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
         }
         let hidden = 64usize;
         let mut data = Vec::new();
@@ -5723,15 +5746,9 @@ mod v014_arch_tests {
         };
         // 1. No cache: cache_hits and cache_misses must both stay 0
         let mut t_nocache = LoadPhaseTimings::default();
-        let _ = CpuLayer::load_with_cache_timings(
-            &loader,
-            0,
-            true,
-            None,
-            None,
-            Some(&mut t_nocache),
-        )
-        .expect("nocache load");
+        let _ =
+            CpuLayer::load_with_cache_timings(&loader, 0, true, None, None, Some(&mut t_nocache))
+                .expect("nocache load");
         assert_eq!(t_nocache.cache_hits, 0);
         assert_eq!(t_nocache.cache_misses, 0);
 
@@ -5876,13 +5893,26 @@ mod v014_arch_tests {
                     rm_out[r],
                     t4_out[r]
                 );
-                let err_cache = (cache_rm_out[r] - cache_t4_out[r]).abs();
-                assert!(
-                    err_cache <= 1e-6,
-                    "({out_dim}x{in_dim}) row {r} cached_rm vs cached_t4: {} vs {} (err={err_cache})",
-                    cache_rm_out[r],
-                    cache_t4_out[r]
-                );
+                if matches!(&t4_w, HostWeight::Q4(m) if m.tiled_4row) {
+                    let err_cache = (cache_rm_out[r] - cache_t4_out[r]).abs();
+                    assert!(
+                        err_cache <= 1e-6,
+                        "({out_dim}x{in_dim}) row {r} cached_rm vs cached_t4: {} vs {} (err={err_cache})",
+                        cache_rm_out[r],
+                        cache_t4_out[r]
+                    );
+                } else {
+                    // On non-tiled platforms (e.g. ARM64 NEON/dotprod), a forced tiled-4 matrix
+                    // falls back to FP32 scalar while row-major uses NEON sdot (INT8 activations),
+                    // so verify cached_t4 matches the exact FP32 scalar reference.
+                    let err_cache = (cache_t4_out[r] - scalar_out[r]).abs();
+                    assert!(
+                        err_cache <= 1e-6,
+                        "({out_dim}x{in_dim}) row {r} cached_t4 vs scalar: {} vs {} (err={err_cache})",
+                        cache_t4_out[r],
+                        scalar_out[r]
+                    );
+                }
                 // Direct scalar parity on tiled Q4Matrix (q8_eo vs f32 scales with sqrt(in_dim),
                 // and exact 0.0 error vs row-major AVX2).
                 let dot_single = t4_w.dot_row(r, x_ref);
@@ -6014,7 +6044,15 @@ mod v014_arch_tests {
 
             let (mut q_fused, mut k_fused, mut v_fused) =
                 (vec![0.0f32; qd], vec![0.0f32; kvd], vec![0.0f32; kvd]);
-            run_qkv_single_fused(&q_w, &k_w, &v_w, x, &mut q_fused, &mut k_fused, &mut v_fused);
+            run_qkv_single_fused(
+                &q_w,
+                &k_w,
+                &v_w,
+                x,
+                &mut q_fused,
+                &mut k_fused,
+                &mut v_fused,
+            );
 
             for (name, seq, fused) in [
                 ("Q", &q_seq[..], &q_fused[..]),
@@ -6087,7 +6125,10 @@ mod v014_arch_tests {
                 if gv.is_nan() {
                     assert!(got.is_nan(), "silu must preserve NaN at {i}, got {got}");
                 } else if gv < -88.0 {
-                    assert_eq!(got, 0.0, "silu({gv}) must underflow to 0.0 at {i}, got {got}");
+                    assert_eq!(
+                        got, 0.0,
+                        "silu({gv}) must underflow to 0.0 at {i}, got {got}"
+                    );
                 } else {
                     let expected = u_init[i] * (gv / (1.0 + (-gv).exp()));
                     let tol = 1e-4 * (1.0 + expected.abs());
@@ -6343,6 +6384,4 @@ pub(crate) fn apply_repetition_penalty_with_scratch(
 }
 
 mod cpu_resident;
-pub use cpu_resident::{
-    CpuResidentEngine, advise_layer_slice_willneed, index_tensors_by_layer,
-};
+pub use cpu_resident::{CpuResidentEngine, advise_layer_slice_willneed, index_tensors_by_layer};

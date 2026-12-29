@@ -728,7 +728,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_dp4a_prefill_async_m16_parity() {
-        use crate::resident::{f32_to_bf16_bits, DeviceBuf, DeviceWeight};
+        use crate::resident::{DeviceBuf, DeviceWeight, f32_to_bf16_bits};
         use std::ffi::c_void;
 
         unsafe extern "C" {

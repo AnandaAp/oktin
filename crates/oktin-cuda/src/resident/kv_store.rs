@@ -126,10 +126,8 @@ impl ResidentCudaEngine {
                 self.cuda_graph_kv_exec = std::ptr::null_mut();
             }
             if !self.cuda_graph_kv_long.is_null() || !self.cuda_graph_kv_long_exec.is_null() {
-                let _ = oktin_cuda_graph_destroy(
-                    self.cuda_graph_kv_long,
-                    self.cuda_graph_kv_long_exec,
-                );
+                let _ =
+                    oktin_cuda_graph_destroy(self.cuda_graph_kv_long, self.cuda_graph_kv_long_exec);
                 self.cuda_graph_kv_long = std::ptr::null_mut();
                 self.cuda_graph_kv_long_exec = std::ptr::null_mut();
             }
@@ -315,9 +313,11 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
             match self.prefill_batch_gpu(prefix, 0) {
                 Ok(_) => {
                     self.cached_tokens.extend_from_slice(prefix);
-                    last_tok = self.forward_token(tokens[last_idx], last_idx).map_err(|e| {
-                        oktin_protocol::EngineError::new("cuda_prefill", e.to_string())
-                    })?;
+                    last_tok = self
+                        .forward_token(tokens[last_idx], last_idx)
+                        .map_err(|e| {
+                            oktin_protocol::EngineError::new("cuda_prefill", e.to_string())
+                        })?;
                     self.cached_tokens.push(tokens[last_idx]);
                 }
                 Err(_) => {

@@ -726,11 +726,11 @@ impl IpcServer {
             loop {
                 let (mut stream, _) = self.listener.accept()?;
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                if let Ok(line) = read_bounded_line(&mut stream, 256) {
-                    if constant_time_eq(line.as_bytes(), expected.as_bytes()) {
-                        let _ = stream.set_read_timeout(None);
-                        return Ok(stream);
-                    }
+                if let Ok(line) = read_bounded_line(&mut stream, 256)
+                    && constant_time_eq(line.as_bytes(), expected.as_bytes())
+                {
+                    let _ = stream.set_read_timeout(None);
+                    return Ok(stream);
                 }
             }
         }
@@ -804,7 +804,10 @@ impl IpcClient {
         read_bounded_ipc_line(&mut self.reader, MAX_IPC_FRAME_BYTES)
     }
 
-    pub fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<(), IpcError> {
+    pub fn set_read_timeout(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(), IpcError> {
         self.reader.get_ref().set_read_timeout(timeout)?;
         Ok(())
     }

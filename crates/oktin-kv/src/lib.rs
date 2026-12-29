@@ -802,7 +802,12 @@ impl KvCacheManager {
 
     /// Inserts a metadata-only 128-bit keyed KV block (no RAM tensor payload) for resident
     /// engines whose KV buffers live in VRAM/CPU-resident slabs.
-    pub fn insert_block_meta_128(&mut self, key: (u64, u64), token_count: usize, role: KvBlockRole) {
+    pub fn insert_block_meta_128(
+        &mut self,
+        key: (u64, u64),
+        token_count: usize,
+        role: KvBlockRole,
+    ) {
         self.seq += 1;
         let block = KvBlock {
             hash: key.0,
@@ -900,7 +905,8 @@ impl KvCacheManager {
             .matched_tokens
             / self.block_size)
             * self.block_size;
-        let hashes = self.prefix_block_hashes_128(session_key, &tokens[..radix_cap.min(tokens.len())]);
+        let hashes =
+            self.prefix_block_hashes_128(session_key, &tokens[..radix_cap.min(tokens.len())]);
         let mut cached_tokens = 0usize;
         let mut payloads = Vec::new();
 

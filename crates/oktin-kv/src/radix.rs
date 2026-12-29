@@ -219,7 +219,8 @@ impl RadixPrefixTree {
                 }
             } else {
                 stack.push((nid, true));
-                let children: Vec<usize> = self.nodes[nid].children.iter().map(|&(_, c)| c).collect();
+                let children: Vec<usize> =
+                    self.nodes[nid].children.iter().map(|&(_, c)| c).collect();
                 for cid in children {
                     stack.push((cid, false));
                 }
@@ -386,7 +387,10 @@ impl RadixPrefixTree {
         let mut roots_to_tombstone = Vec::new();
         let mut dfs = vec![root];
         while let Some(nid) = dfs.pop() {
-            if nid != root && !self.nodes[nid].tombstoned && self.nodes[nid].session_key == session_key && self.nodes[nid].slot_id == Some(slot_id)
+            if nid != root
+                && !self.nodes[nid].tombstoned
+                && self.nodes[nid].session_key == session_key
+                && self.nodes[nid].slot_id == Some(slot_id)
             {
                 roots_to_tombstone.push(nid);
                 continue;

@@ -33,7 +33,6 @@ pub struct CpuResidentEngine {
     has_linear_attention: bool,
 }
 
-
 /// Minimum available host RAM (MiB) required before issuing speculative `MADV_WILLNEED`
 /// readahead for the next layer. Below this threshold we skip prefetching to avoid page-cache
 /// thrashing or OOM pressure on memory-constrained devices.
@@ -63,10 +62,10 @@ pub(crate) fn parse_tensor_layer_index(name: &str) -> Option<usize> {
 }
 
 /// Groups tensor names by layer index in a single `O(n_tensors)` pass with zero `String` allocations.
-pub fn index_tensors_by_layer<'a>(
-    entries: &'a [oktin_loader::TensorEntry],
+pub fn index_tensors_by_layer(
+    entries: &[oktin_loader::TensorEntry],
     n_layers: usize,
-) -> Vec<Vec<&'a str>> {
+) -> Vec<Vec<&str>> {
     let mut by_layer = vec![Vec::new(); n_layers];
     for e in entries {
         if let Some(idx) = parse_tensor_layer_index(&e.name)
@@ -97,8 +96,8 @@ pub fn advise_layer_slice_willneed(
         .iter()
         .filter_map(|&name| entry_sizes.get(name).copied())
         .sum();
-    let required_mb = WILLNEED_MIN_AVAIL_RAM_MB
-        .max(layer_bytes.div_ceil(1024 * 1024).saturating_mul(2));
+    let required_mb =
+        WILLNEED_MIN_AVAIL_RAM_MB.max(layer_bytes.div_ceil(1024 * 1024).saturating_mul(2));
     if avail_mb < required_mb {
         return 0;
     }

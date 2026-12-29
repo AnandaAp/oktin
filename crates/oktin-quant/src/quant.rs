@@ -30,7 +30,6 @@ fn bf16_bytes_to_f32(lo: u8, hi: u8) -> f32 {
     f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
 }
 
-
 /// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
 #[inline]
 pub fn f32_to_bf16_bits(val: f32) -> u16 {
@@ -76,7 +75,7 @@ fn quantize_group64_scalar_core<const BF16_SCALE: bool>(
     };
     let inv_scale = 1.0 / eff_scale;
 
-    for pair in 0..(Q4_GROUP_SIZE / 2) {
+    for (pair, dst) in out_packed.iter_mut().enumerate().take(Q4_GROUP_SIZE / 2) {
         let b0 = pair * 4;
         let b1 = pair * 4 + 2;
         let v0_raw = bf16_bytes_to_f32(group_bf16[b0], group_bf16[b0 + 1]);
@@ -85,7 +84,7 @@ fn quantize_group64_scalar_core<const BF16_SCALE: bool>(
         let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
         let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
         let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-        out_packed[pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+        *dst = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
     }
     (scale_bf16, eff_scale)
 }
@@ -158,12 +157,18 @@ unsafe fn quantize_group64_avx2_core<const BF16_SCALE: bool>(
         let a_scaled = _mm256_mul_ps(vals[chunk * 2], inv_scale_v);
         let a_clamped = _mm256_min_ps(_mm256_max_ps(a_scaled, lo_clamp), hi_clamp);
         let a_round_off = _mm256_or_ps(_mm256_and_ps(a_clamped, sign_bit), half_down);
-        let qa = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_add_ps(a_clamped, a_round_off)), bias8);
+        let qa = _mm256_add_epi32(
+            _mm256_cvttps_epi32(_mm256_add_ps(a_clamped, a_round_off)),
+            bias8,
+        );
 
         let b_scaled = _mm256_mul_ps(vals[chunk * 2 + 1], inv_scale_v);
         let b_clamped = _mm256_min_ps(_mm256_max_ps(b_scaled, lo_clamp), hi_clamp);
         let b_round_off = _mm256_or_ps(_mm256_and_ps(b_clamped, sign_bit), half_down);
-        let qb = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_add_ps(b_clamped, b_round_off)), bias8);
+        let qb = _mm256_add_epi32(
+            _mm256_cvttps_epi32(_mm256_add_ps(b_clamped, b_round_off)),
+            bias8,
+        );
 
         let p16 = _mm256_packus_epi32(qa, qb);
         let p16_ord = _mm256_permute4x64_epi64(p16, 0xD8);
@@ -205,6 +210,8 @@ pub fn quantize_group64_bf16scale(
     quantize_group64_scalar_core::<true>(group_bf16, out_packed)
 }
 
+type TilePairFn<'a> = &'a (dyn Fn(usize, &mut [u8], &mut [f32]) + Sync);
+
 /// Shared Rayon parallel chunk driver for `(packed, scales)` pairs so `from_bf16_bytes`,
 /// `from_raw_bf16_scales_tiled4`, and `repack_4row_tiles` share one monomorphization.
 fn par_for_each_tile_pair(
@@ -212,7 +219,7 @@ fn par_for_each_tile_pair(
     scales: &mut [f32],
     packed_chunk: usize,
     scales_chunk: usize,
-    f: &(dyn Fn(usize, &mut [u8], &mut [f32]) + Sync),
+    f: TilePairFn<'_>,
 ) {
     use rayon::prelude::*;
     packed
@@ -434,19 +441,20 @@ impl Q4Matrix {
         let tile_p_bytes = 4 * ppr;
         let tile_s_elems = 4 * gpr;
 
-        let repack_tile = |tp: &mut [u8], ts: &mut [f32], scratch_p: &mut [u8], scratch_s: &mut [f32]| {
-            for g in 0..gpr {
-                let dp = g * 128;
-                let ds = g * 4;
-                for k in 0..4 {
-                    let sp = k * ppr + g * 32;
-                    scratch_p[dp + k * 32..dp + (k + 1) * 32].copy_from_slice(&tp[sp..sp + 32]);
-                    scratch_s[ds + k] = ts[k * gpr + g];
+        let repack_tile =
+            |tp: &mut [u8], ts: &mut [f32], scratch_p: &mut [u8], scratch_s: &mut [f32]| {
+                for g in 0..gpr {
+                    let dp = g * 128;
+                    let ds = g * 4;
+                    for k in 0..4 {
+                        let sp = k * ppr + g * 32;
+                        scratch_p[dp + k * 32..dp + (k + 1) * 32].copy_from_slice(&tp[sp..sp + 32]);
+                        scratch_s[ds + k] = ts[k * gpr + g];
+                    }
                 }
-            }
-            tp.copy_from_slice(scratch_p);
-            ts.copy_from_slice(scratch_s);
-        };
+                tp.copy_from_slice(scratch_p);
+                ts.copy_from_slice(scratch_s);
+            };
 
         const MIN_PAR_ELEMS: usize = 32 * 1024;
         let tiled_p = &mut self.packed[..full_tiles * tile_p_bytes];
@@ -1079,9 +1087,34 @@ mod tests {
         // 3. Exact tie-breaking and half-step boundaries (scale = 1.0 via max_abs = 7.0)
         let mut ties = [0u16; 64];
         let special_f32: &[f32] = &[
-            7.0, -7.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5, 4.5, -4.5, 5.5, -5.5,
-            6.5, -6.5, 0.49999997, -0.49999997, 0.49609375, -0.49609375, 0.50390625,
-            -0.50390625, 6.96875, -6.96875, -0.0, 0.0, 1e-30, -1e-30,
+            7.0,
+            -7.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            4.5,
+            -4.5,
+            5.5,
+            -5.5,
+            6.5,
+            -6.5,
+            0.49999997,
+            -0.49999997,
+            0.49609375,
+            -0.49609375,
+            0.50390625,
+            -0.50390625,
+            6.96875,
+            -6.96875,
+            -0.0,
+            0.0,
+            1e-30,
+            -1e-30,
         ];
         for (i, &val) in special_f32.iter().enumerate() {
             ties[i] = (val.to_bits() >> 16) as u16;
@@ -1101,7 +1134,9 @@ mod tests {
         for _ in 0..256 {
             let mut g = [0u16; 64];
             for slot in &mut g {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 *slot = (seed >> 48) as u16;
             }
             test_groups.push(g);
@@ -1212,4 +1247,3 @@ mod tests {
         }
     }
 }
-

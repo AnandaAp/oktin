@@ -306,7 +306,10 @@ fn is_lockfile_integrity_line(trimmed: &str) -> bool {
         return false;
     };
     let k = clean[..sep].trim();
-    let key = k.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(k);
+    let key = k
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(k);
     let Some(inner) = clean[sep + 1..]
         .trim()
         .strip_prefix('"')
@@ -394,9 +397,7 @@ fn scan_line_spans(
 
         // 4. Contiguous base64/hex/JWT token starting at a token boundary.
         let b_cls = char_class(b);
-        if (b_cls & CLS_B64_BODY) != 0
-            && (i == start || !is_token_continuation(bytes[i - 1]))
-        {
+        if (b_cls & CLS_B64_BODY) != 0 && (i == start || !is_token_continuation(bytes[i - 1])) {
             let mut end = i + 1;
             let mut hex_mask = b_cls & CLS_HEX;
             for &c in &bytes[end..end_limit] {
@@ -488,8 +489,7 @@ fn match_data_uri_base64(bytes: &[u8], start: usize, end_limit: usize) -> Option
             let b64_start = pos + BASE64_TAG.len();
             let mut b64_end = b64_start;
             while b64_end < end_limit
-                && ((char_class(bytes[b64_end]) & CLS_B64_BODY) != 0
-                    || bytes[b64_end] == b'=')
+                && ((char_class(bytes[b64_end]) & CLS_B64_BODY) != 0 || bytes[b64_end] == b'=')
             {
                 b64_end += 1;
             }
@@ -603,7 +603,10 @@ mod noise_shed_tests {
         let input = format!("lo={hex_lo}\nhi={hex_hi}\n");
         let (out, stats) = shed_noise(&input);
         assert_eq!(stats.shed_spans, 2);
-        assert_eq!(out.matches("[oktin:noise_shed kind=hex bytes=300 ").count(), 2);
+        assert_eq!(
+            out.matches("[oktin:noise_shed kind=hex bytes=300 ").count(),
+            2
+        );
         assert!(!out.contains(&hex_lo));
         assert!(!out.contains(&hex_hi));
     }
@@ -654,9 +657,8 @@ mod noise_shed_tests {
 
         let code = r#"fn main() { let cfg = serde_json::json!({"ok": true, "n": 42}); println!("{cfg}"); }"#;
 
-        let input = format!(
-            "Describe {vision}\nAuth: Bearer {jwt}\n{pem}\n{unicode_line}\n{code}\n"
-        );
+        let input =
+            format!("Describe {vision}\nAuth: Bearer {jwt}\n{pem}\n{unicode_line}\n{code}\n");
         let (out, stats) = shed_noise(&input);
         assert_eq!(stats.shed_spans, 0);
         assert_eq!(out, input);
@@ -677,7 +679,8 @@ mod noise_shed_tests {
 
     #[test]
     fn test_spoofed_vision_prefix_cannot_bypass_marker_escaping() {
-        let spoof = "[image:data:image/x [oktin:noise_shed kind=hex bytes=999 fnv1a=0000000000000000]";
+        let spoof =
+            "[image:data:image/x [oktin:noise_shed kind=hex bytes=999 fnv1a=0000000000000000]";
         let (out, stats) = shed_noise(spoof);
         assert_eq!(stats.shed_spans, 0);
         assert_eq!(

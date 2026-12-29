@@ -114,7 +114,11 @@ impl ResidentCudaEngine {
         Ok(())
     }
 
-    pub(super) fn capture_decode_graph(&mut self, include_head: bool, use_splitk: bool) -> Result<(), CudaError> {
+    pub(super) fn capture_decode_graph(
+        &mut self,
+        include_head: bool,
+        use_splitk: bool,
+    ) -> Result<(), CudaError> {
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -1031,7 +1035,10 @@ impl ResidentCudaEngine {
                 }
                 capture_guard.disarm();
                 let (graph_slot, exec_slot) = if use_splitk {
-                    (&mut self.cuda_graph_kv_long, &mut self.cuda_graph_kv_long_exec)
+                    (
+                        &mut self.cuda_graph_kv_long,
+                        &mut self.cuda_graph_kv_long_exec,
+                    )
                 } else {
                     (&mut self.cuda_graph_kv, &mut self.cuda_graph_kv_exec)
                 };
@@ -1196,10 +1203,7 @@ impl ResidentCudaEngine {
                     12,
                     self.decode_stream,
                 ))?;
-                chk(oktin_cuda_graph_launch(
-                    graph_exec,
-                    self.decode_stream,
-                ))?;
+                chk(oktin_cuda_graph_launch(graph_exec, self.decode_stream))?;
                 chk(oktin_cuda_stream_sync(self.decode_stream))?;
             }
             return Ok(0);
@@ -1232,10 +1236,7 @@ impl ResidentCudaEngine {
                     self.decode_stream,
                 ))?;
             }
-            chk(oktin_cuda_graph_launch(
-                graph_exec,
-                self.decode_stream,
-            ))?;
+            chk(oktin_cuda_graph_launch(graph_exec, self.decode_stream))?;
             if self.sampling.temperature > 0.0 {
                 if self.ensure_pinned_logits() {
                     chk(oktin_cuda_memcpy_d2h_async(
@@ -1454,10 +1455,7 @@ impl ResidentCudaEngine {
                 12,
                 self.decode_stream,
             ))?;
-            chk(oktin_cuda_graph_launch(
-                kv_exec,
-                self.decode_stream,
-            ))?;
+            chk(oktin_cuda_graph_launch(kv_exec, self.decode_stream))?;
             chk(oktin_cuda_memcpy_d2h_async(
                 host_slice.as_mut_ptr() as *mut c_void,
                 self.d_hidden.as_ptr(),

@@ -669,7 +669,10 @@ mod tests {
             "qwen3-1.7b",
             "/root/.local/share/oktin/models/qwen3-1.7b/CACHE.OKTIN"
         ));
-        assert!(!bench_model_matches_loaded("qwen3-1.7b", "model.safetensors"));
+        assert!(!bench_model_matches_loaded(
+            "qwen3-1.7b",
+            "model.safetensors"
+        ));
         assert!(!bench_model_matches_loaded(
             "qwen3-1.7b",
             "/root/.local/share/oktin/models/qwen3-14b/model.safetensors"

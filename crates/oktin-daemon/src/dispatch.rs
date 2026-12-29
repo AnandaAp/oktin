@@ -450,9 +450,7 @@ pub(crate) fn dispatch_request(
                         } else {
                             None
                         };
-                        if let Some(ref mut draft) =
-                            draft_guard.as_mut().and_then(|g| g.as_mut())
-                        {
+                        if let Some(ref mut draft) = draft_guard.as_mut().and_then(|g| g.as_mut()) {
                             if prefix_plan.prefix_reuse_len == 0 {
                                 draft.clear_kv();
                             } else {
@@ -590,7 +588,12 @@ pub(crate) fn dispatch_request(
                             Ok((cached_tokens, _new_prefill, output_tokens)) => {
                                 if ResidentPrefixBridge::is_enabled(&state.zdr) {
                                     if let Ok(mut rp) = state.resident_prefix.lock() {
-                                        rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
+                                        rp.commit(
+                                            &state.zdr,
+                                            session_key,
+                                            prefix_plan.epoch,
+                                            token_ids,
+                                        );
                                     }
                                 } else {
                                     ce.clear_kv();
@@ -940,10 +943,10 @@ pub(crate) fn dispatch_request(
                             if let Ok(mut rp) = state.resident_prefix.lock() {
                                 rp.clear_active();
                             }
-                        } else if ResidentPrefixBridge::is_enabled(&state.zdr) {
-                            if let Ok(mut rp) = state.resident_prefix.lock() {
-                                rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
-                            }
+                        } else if ResidentPrefixBridge::is_enabled(&state.zdr)
+                            && let Ok(mut rp) = state.resident_prefix.lock()
+                        {
+                            rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
                         }
                         let _ = emitter.flush(writer, &req.id);
                         let total_s = started.elapsed().as_secs_f32();

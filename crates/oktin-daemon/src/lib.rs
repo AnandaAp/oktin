@@ -145,9 +145,7 @@ impl ResidentPrefixBridge {
 
         let kv_live_tokens = self.kv.lookup_prefix_session_len(session_key, tokens);
         let max_aligned = (tokens.len().saturating_sub(1) / block_sz) * block_sz;
-        let prefix_reuse_len = (first_diff * block_sz)
-            .min(kv_live_tokens)
-            .min(max_aligned);
+        let prefix_reuse_len = (first_diff * block_sz).min(kv_live_tokens).min(max_aligned);
 
         ResidentPrefixPlan {
             prefix_reuse_len,
@@ -159,7 +157,13 @@ impl ResidentPrefixBridge {
     /// Records the committed resident prompt blocks after prefill completes cleanly,
     /// skipping commit if an invalidation/clear raced with the in-flight request (`epoch` mismatch).
     #[inline(never)]
-    pub fn commit(&mut self, zdr: &ZdrPolicy, session_key: u64, expected_epoch: u64, tokens: &[u32]) {
+    pub fn commit(
+        &mut self,
+        zdr: &ZdrPolicy,
+        session_key: u64,
+        expected_epoch: u64,
+        tokens: &[u32],
+    ) {
         if !Self::is_enabled(zdr) || self.epoch != expected_epoch {
             return;
         }
@@ -755,8 +759,13 @@ impl LoadProgress {
         }
         let now = std::time::Instant::now();
         let since_ms = now.duration_since(self.last_emit).as_millis();
-        if !should_emit_load_progress(self.is_tty, done, self.total, self.last_pct_bucket, since_ms)
-        {
+        if !should_emit_load_progress(
+            self.is_tty,
+            done,
+            self.total,
+            self.last_pct_bucket,
+            since_ms,
+        ) {
             return;
         }
         let elapsed_s = now.duration_since(self.started).as_secs_f64();
@@ -1441,7 +1450,8 @@ mod pid_tests {
         assert_eq!(resolve_max_seq(Some(20480), 2048), 20480);
 
         // Sidecar match handles trailing newline and missing file
-        let sock = std::env::temp_dir().join(format!("oktin_ctx_match_{}.sock", std::process::id()));
+        let sock =
+            std::env::temp_dir().join(format!("oktin_ctx_match_{}.sock", std::process::id()));
         let ctx_path = daemon_ctx_path(&sock);
         let _ = std::fs::remove_file(&ctx_path);
         assert!(daemon_matches_ctx(&sock, None));
@@ -1454,8 +1464,10 @@ mod pid_tests {
 
     #[test]
     fn test_daemon_matches_shed_noise_sidecar() {
-        let sock =
-            std::env::temp_dir().join(format!("oktin_shed_noise_match_{}.sock", std::process::id()));
+        let sock = std::env::temp_dir().join(format!(
+            "oktin_shed_noise_match_{}.sock",
+            std::process::id()
+        ));
         let sidecar = daemon_shed_noise_path(&sock);
         let _ = std::fs::remove_file(&sidecar);
 
@@ -1531,7 +1543,10 @@ mod pid_tests {
             assert!(rp.cached_radix_tokens() > 0);
         }
         state.set_zdr_policy(strict);
-        assert_eq!(state.resident_prefix.lock().unwrap().cached_radix_tokens(), 0);
+        assert_eq!(
+            state.resident_prefix.lock().unwrap().cached_radix_tokens(),
+            0
+        );
     }
 
     #[test]

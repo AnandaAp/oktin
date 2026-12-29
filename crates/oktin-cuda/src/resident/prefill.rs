@@ -230,12 +230,8 @@ impl ResidentCudaEngine {
         if alloc_m == 0 {
             return Ok(Some(0));
         }
-        let chunk_size = resolve_prefill_chunk(
-            self.governor_prefill_chunk,
-            alloc_m,
-            total,
-            is_sm75_plus,
-        );
+        let chunk_size =
+            resolve_prefill_chunk(self.governor_prefill_chunk, alloc_m, total, is_sm75_plus);
         let yield_ms = self.governor_yield_ms;
         let mut offset = 0usize;
         while offset < total {
@@ -885,8 +881,16 @@ mod prefill_chunk_tests {
 
         let k_ptr = unsafe { (d_k.as_ptr() as *const u16).add(extra_k) as *const c_void };
         let v_ptr = unsafe { (d_v.as_ptr() as *const u16).add(extra_v) as *const c_void };
-        assert_eq!((k_ptr as usize) % 2, 0, "k_ptr must satisfy 2-byte BF16 alignment");
-        assert_eq!((v_ptr as usize) % 2, 0, "v_ptr must satisfy 2-byte BF16 alignment");
+        assert_eq!(
+            (k_ptr as usize) % 2,
+            0,
+            "k_ptr must satisfy 2-byte BF16 alignment"
+        );
+        assert_eq!(
+            (v_ptr as usize) % 2,
+            0,
+            "v_ptr must satisfy 2-byte BF16 alignment"
+        );
         if unalign_k {
             assert_ne!((k_ptr as usize) % 16, 0);
         } else {
@@ -936,19 +940,11 @@ mod prefill_chunk_tests {
         unsafe {
             assert_eq!(oktin_cuda_synchronize(), 0);
             assert_eq!(
-                oktin_cuda_memcpy_d2h(
-                    h_ref.as_mut_ptr() as *mut c_void,
-                    d_ref.as_ptr(),
-                    q_len * 4,
-                ),
+                oktin_cuda_memcpy_d2h(h_ref.as_mut_ptr() as *mut c_void, d_ref.as_ptr(), q_len * 4,),
                 0
             );
             assert_eq!(
-                oktin_cuda_memcpy_d2h(
-                    h_out.as_mut_ptr() as *mut c_void,
-                    d_out.as_ptr(),
-                    q_len * 4,
-                ),
+                oktin_cuda_memcpy_d2h(h_out.as_mut_ptr() as *mut c_void, d_out.as_ptr(), q_len * 4,),
                 0
             );
         }
@@ -958,8 +954,14 @@ mod prefill_chunk_tests {
         let mut nr = 0.0f64;
         let mut no = 0.0f64;
         for (&r, &o) in h_ref.iter().zip(h_out.iter()) {
-            assert!(r.is_finite(), "non-finite reference for hd={head_dim} m={batch_m} pos={start_pos}");
-            assert!(o.is_finite(), "non-finite output for hd={head_dim} m={batch_m} pos={start_pos}");
+            assert!(
+                r.is_finite(),
+                "non-finite reference for hd={head_dim} m={batch_m} pos={start_pos}"
+            );
+            assert!(
+                o.is_finite(),
+                "non-finite output for hd={head_dim} m={batch_m} pos={start_pos}"
+            );
             let d = (r - o).abs();
             if d > max_abs {
                 max_abs = d;
@@ -1075,7 +1077,9 @@ mod prefill_chunk_tests {
         ];
         for (bm, sp, nh, nkv, hd, label) in int_guard_cases {
             let rc = unsafe {
-                oktin_gqa_attention_kv_bf16_flash_batch(sq, sk, sv, so, bm, sp, nh, nkv, hd, 0.08838835)
+                oktin_gqa_attention_kv_bf16_flash_batch(
+                    sq, sk, sv, so, bm, sp, nh, nkv, hd, 0.08838835,
+                )
             };
             assert_eq!(rc, -1, "expected -1 for integer guard case: {label}");
         }

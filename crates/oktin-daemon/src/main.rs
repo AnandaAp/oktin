@@ -465,8 +465,7 @@ fn cmd_up(args: &[String]) {
         }
         let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
         let total_layers = loader.metadata().layer_count as usize;
-        let max_seq =
-            oktin_daemon::resolve_max_seq(explicit_ctx, if use_q4 { 2048 } else { 1024 });
+        let max_seq = oktin_daemon::resolve_max_seq(explicit_ctx, if use_q4 { 2048 } else { 1024 });
         if let Some(req) = explicit_ctx
             && let Some(model_max) = loader.metadata().max_position_embeddings
             && req > model_max as usize
@@ -749,10 +748,8 @@ fn cmd_up(args: &[String]) {
     };
     let _ = oktin_daemon::write_sidecar_private(&pid_path, &process::id().to_string());
     let _ = oktin_daemon::write_sidecar_private(&device_path, device_label);
-    let _ = oktin_daemon::write_sidecar_private(
-        &shed_noise_path,
-        if shed_noise { "1" } else { "0" },
-    );
+    let _ =
+        oktin_daemon::write_sidecar_private(&shed_noise_path, if shed_noise { "1" } else { "0" });
     if let Some(active_ctx) = loaded_max_seq {
         let _ = oktin_daemon::write_sidecar_private(&ctx_path, &active_ctx.to_string());
     } else {
@@ -1525,8 +1522,7 @@ fn cmd_run(args: &[String]) {
             }
         };
         let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
-        let requested_shed_noise =
-            std::env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
+        let requested_shed_noise = std::env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
         let matches_shed_noise =
             oktin_daemon::daemon_matches_shed_noise(&socket_path, requested_shed_noise);
         if matches_model && matches_device && matches_ctx && matches_shed_noise {
@@ -1698,8 +1694,7 @@ fn cmd_default(args: &[String]) {
             } else {
                 ("cpu", "q4")
             };
-            let mut client =
-                match ensure_daemon_running(&socket_path, &model, dev, quant, None) {
+            let mut client = match ensure_daemon_running(&socket_path, &model, dev, quant, None) {
                 Ok(c) => c,
                 Err(err) => {
                     oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");

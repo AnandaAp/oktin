@@ -784,8 +784,8 @@ mod pr3a_pinned_upload_tests {
     #[test]
     fn test_pinned_h2d_uploader_multi_chunk_wraparound() {
         let stream_before = unsafe { oktin_cuda_get_active_stream() };
-        let mut uploader = PinnedH2DUploader::with_chunk_bytes(64 * 1024)
-            .expect("PinnedH2DUploader init");
+        let mut uploader =
+            PinnedH2DUploader::with_chunk_bytes(64 * 1024).expect("PinnedH2DUploader init");
         assert_eq!(
             unsafe { oktin_cuda_get_active_stream() },
             stream_before,
@@ -797,7 +797,9 @@ mod pr3a_pinned_upload_tests {
 
         // Multi-chunk upload exceeding 2x chunk_bytes (forces >= 4 slot wraps)
         let n_f32 = (64 * 1024 * 5) / 4 + 17;
-        let expected: Vec<f32> = (0..n_f32).map(|i| ((i % 251) as f32) * 0.125 - 10.0).collect();
+        let expected: Vec<f32> = (0..n_f32)
+            .map(|i| ((i % 251) as f32) * 0.125 - 10.0)
+            .collect();
         let raw = unsafe {
             std::slice::from_raw_parts(expected.as_ptr() as *const u8, expected.len() * 4)
         };

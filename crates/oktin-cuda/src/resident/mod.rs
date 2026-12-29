@@ -202,10 +202,8 @@ impl Drop for ResidentCudaEngine {
                 self.cuda_graph_kv_exec = std::ptr::null_mut();
             }
             if !self.cuda_graph_kv_long.is_null() || !self.cuda_graph_kv_long_exec.is_null() {
-                let _ = oktin_cuda_graph_destroy(
-                    self.cuda_graph_kv_long,
-                    self.cuda_graph_kv_long_exec,
-                );
+                let _ =
+                    oktin_cuda_graph_destroy(self.cuda_graph_kv_long, self.cuda_graph_kv_long_exec);
                 self.cuda_graph_kv_long = std::ptr::null_mut();
                 self.cuda_graph_kv_long_exec = std::ptr::null_mut();
             }
@@ -359,9 +357,7 @@ impl ResidentCudaEngine {
         let split_k_min_seq = choose_split_k_min_seq(sm_count_usize, cfg.num_heads);
         let (d_split_acc, d_split_m, d_split_l) = if split_k_long > 1 {
             let oom_bytes = |bytes_u128: u128| CudaError::OutOfMemory {
-                requested_mb: bytes_u128
-                    .div_ceil(1024 * 1024)
-                    .min(u64::MAX as u128) as u64,
+                requested_mb: bytes_u128.div_ceil(1024 * 1024).min(u64::MAX as u128) as u64,
                 usable_mb: 0,
             };
             let acc_bytes = cfg
@@ -2690,7 +2686,10 @@ mod pr_c_tests {
                 h_zero.len() * 4,
             )
         });
-        assert!(h_zero.iter().all(|&v| v == 0.0), "seq_len=0 must output 0.0");
+        assert!(
+            h_zero.iter().all(|&v| v == 0.0),
+            "seq_len=0 must output 0.0"
+        );
 
         // 3. split_k == 1 delegates cleanly to non-Split-K kernel with exact parity.
         {
@@ -2891,9 +2890,17 @@ mod pr_c_tests {
                 for d in 0..hd {
                     let is_outlier = (d & 15) == 0;
                     let k_val: i32 = if t == 0 {
-                        if is_outlier { 115 } else { ((d as i32 * 7 + kv_h as i32 * 13) % 41) - 20 }
+                        if is_outlier {
+                            115
+                        } else {
+                            ((d as i32 * 7 + kv_h as i32 * 13) % 41) - 20
+                        }
                     } else if t == needle_pos {
-                        if is_outlier { 125 } else { (((d + kv_h) as i32 * 11) % 61) - 30 }
+                        if is_outlier {
+                            125
+                        } else {
+                            (((d + kv_h) as i32 * 11) % 61) - 30
+                        }
                     } else if is_outlier {
                         (((t * 17 + d * 3 + kv_h * 5) % 199) as i32) - 99
                     } else {
@@ -2919,8 +2926,8 @@ mod pr_c_tests {
                 for d in 0..hd {
                     let is_outlier = (d & 15) == 0;
                     let mag = if is_outlier { 1.8 } else { 0.25 };
-                    h_q_batch[base + d] =
-                        (((m * 13 + h * 7 + d * 3) as f32) * 0.17).sin() * mag + if is_outlier { 1.2 } else { 0.0 };
+                    h_q_batch[base + d] = (((m * 13 + h * 7 + d * 3) as f32) * 0.17).sin() * mag
+                        + if is_outlier { 1.2 } else { 0.0 };
                 }
             }
         }

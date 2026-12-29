@@ -170,7 +170,10 @@ pub fn parse_q4_cache_bytes_with_options(
 
         let to_usize = |v: u64| {
             usize::try_from(v).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Q4 cache dimension exceeds usize")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Q4 cache dimension exceeds usize",
+                )
             })
         };
         let out_dim = to_usize(read_u64(buf, &mut cursor)?)?;
@@ -417,7 +420,6 @@ impl Drop for Q4CacheWriter {
     }
 }
 
-
 /// Bounded queue depth for [`AsyncQ4CacheWriter`]. Caps peak in-flight RAM while overlapping
 /// disk I/O + FNV-1a checksum hashing with CPU quantization and GPU H2D uploads.
 pub const ASYNC_Q4_CACHE_QUEUE_DEPTH: usize = 3;
@@ -644,7 +646,9 @@ impl AsyncQ4CacheWriter {
         if let Some(handle) = self.handle.take() {
             match handle.join() {
                 Ok(res) => res,
-                Err(_) => Err(io::Error::other("AsyncQ4CacheWriter worker thread panicked")),
+                Err(_) => Err(io::Error::other(
+                    "AsyncQ4CacheWriter worker thread panicked",
+                )),
             }
         } else {
             Ok(())
@@ -895,10 +899,8 @@ mod tests {
 
     #[test]
     fn test_async_q4_cache_writer_roundtrip_and_sync_parity() {
-        let dir = std::env::temp_dir().join(format!(
-            "oktin-async-q4-parity-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("oktin-async-q4-parity-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let sync_path = dir.join("sync.oktin");
@@ -942,7 +944,10 @@ mod tests {
 
         let sync_bytes = fs::read(&sync_path).unwrap();
         let async_bytes = fs::read(&async_path).unwrap();
-        assert_eq!(sync_bytes, async_bytes, "async .oktin must match sync byte-for-byte");
+        assert_eq!(
+            sync_bytes, async_bytes,
+            "async .oktin must match sync byte-for-byte"
+        );
 
         let mmap = Q4CacheMmap::open_verified(&async_path, fp).unwrap();
         assert_eq!(mmap.len(), 2);
@@ -965,10 +970,7 @@ mod tests {
 
     #[test]
     fn test_async_q4_cache_writer_drop_aborts_and_cleans_tmp() {
-        let dir = std::env::temp_dir().join(format!(
-            "oktin-async-q4-abort-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("oktin-async-q4-abort-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let final_path = dir.join("aborted.oktin");
@@ -988,35 +990,34 @@ mod tests {
             // Drop without calling finish()
         }
 
-        assert!(!final_path.exists(), "aborted cache must not be renamed to final path");
+        assert!(
+            !final_path.exists(),
+            "aborted cache must not be renamed to final path"
+        );
         let leftover_tmp = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
-        assert!(!leftover_tmp, "aborted cache must remove temporary file on drop");
+        assert!(
+            !leftover_tmp,
+            "aborted cache must remove temporary file on drop"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_async_q4_cache_writer_backpressure_and_error_propagation() {
-        let dir = std::env::temp_dir().join(format!(
-            "oktin_async_q4_bp_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("oktin_async_q4_bp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         // 1. Backpressure: write 12 entries through a bounded queue of depth 2.
         let path = dir.join("bp.oktin");
         let fp = compute_fingerprint("bp-test", 1234, 12);
-        let mut writer = AsyncQ4CacheWriter::create_with_depth(
-            &path,
-            fp,
-            Q4CacheMetadata::default(),
-            2,
-        )
-        .unwrap();
+        let mut writer =
+            AsyncQ4CacheWriter::create_with_depth(&path, fp, Q4CacheMetadata::default(), 2)
+                .unwrap();
         let sink: &mut dyn Q4CacheSink = &mut writer;
         for i in 0..12usize {
             let name = format!("model.layers.{i}.self_attn.q_proj.weight");
@@ -1045,13 +1046,9 @@ mod tests {
         // 2. Worker I/O error propagation: target path is an existing directory so atomic rename fails.
         let bad_target = dir.join("is_a_dir.oktin");
         fs::create_dir_all(&bad_target).unwrap();
-        let mut bad_writer = AsyncQ4CacheWriter::create_with_depth(
-            &bad_target,
-            fp,
-            Q4CacheMetadata::default(),
-            2,
-        )
-        .unwrap();
+        let mut bad_writer =
+            AsyncQ4CacheWriter::create_with_depth(&bad_target, fp, Q4CacheMetadata::default(), 2)
+                .unwrap();
         bad_writer
             .write_entry(&Q4CacheEntry {
                 name: "w",
@@ -1073,7 +1070,10 @@ mod tests {
         let mut dead_writer = AsyncQ4CacheWriter {
             tx: Some(tx_dead),
             handle: Some(std::thread::spawn(|| {
-                Err(io::Error::new(io::ErrorKind::WriteZero, "simulated mid-stream write error"))
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "simulated mid-stream write error",
+                ))
             })),
             queue_budget: std::sync::Arc::new((
                 std::sync::Mutex::new((0usize, false)),
@@ -1093,8 +1093,14 @@ mod tests {
             .write_entry(&sample_entry)
             .expect_err("first write after worker exit must fail");
         assert_eq!(err1.kind(), io::ErrorKind::BrokenPipe);
-        assert!(dead_writer.failed, "failed flag must latch true on SendError");
-        assert!(dead_writer.tx.is_none(), "tx must be cleared after SendError");
+        assert!(
+            dead_writer.failed,
+            "failed flag must latch true on SendError"
+        );
+        assert!(
+            dead_writer.tx.is_none(),
+            "tx must be cleared after SendError"
+        );
         let err2 = dead_writer
             .write_entry(&sample_entry)
             .expect_err("second write must short-circuit with BrokenPipe");
@@ -1244,7 +1250,10 @@ mod tests {
             .expect("QueueBudgetCloseGuard must wake blocked caller");
         assert_eq!(kind, io::ErrorKind::BrokenPipe);
         let writer2 = caller2.join().unwrap();
-        assert_eq!(writer2.finish().unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(
+            writer2.finish().unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
     }
 
     #[test]
