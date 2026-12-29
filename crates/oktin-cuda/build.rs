@@ -1,4 +1,5 @@
 use std::env;
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,6 +61,33 @@ fn find_nvcc() -> Option<PathBuf> {
     None
 }
 
+fn nvcc_supports_compress_mode(nvcc: &Path) -> bool {
+    let Ok(output) = Command::new(nvcc).arg("--help").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut in_block = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--compress-mode") {
+            if trimmed.contains("size") {
+                return true;
+            }
+            in_block = true;
+        } else if in_block {
+            if trimmed.is_empty() || trimmed.starts_with("--") {
+                in_block = false;
+            } else if trimmed.contains("size") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn supported_nvcc_archs(nvcc: &Path) -> Vec<String> {
     let Ok(output) = Command::new(nvcc).arg("--list-gpu-arch").output() else {
         return Vec::new();
@@ -104,6 +132,16 @@ fn detect_gpu_archs() -> Vec<String> {
         }
     }
     archs
+}
+
+fn arch_compute_cap(arch: &str) -> Option<u32> {
+    let trimmed = arch.trim();
+    let code = trimmed
+        .strip_prefix("sm_")
+        .or_else(|| trimmed.strip_prefix("compute_"))
+        .unwrap_or(trimmed);
+    let digits: String = code.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
 }
 
 fn arch_to_gencode(arch: &str) -> String {
@@ -234,25 +272,47 @@ fn main() {
         out_dir.join("liboktin_kernels.a")
     };
 
+    let ptx_arch = arch_list
+        .iter()
+        .max_by_key(|a| arch_compute_cap(a).unwrap_or(0));
+    let has_sm61_code = ptx_arch
+        .and_then(|a| arch_compute_cap(a))
+        .is_some_and(|cc| cc >= 61);
+
+    let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
     let sources = [
         ("kernels/oktin_kernels.cu", &obj_path),
         ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
     ];
     for (src, dst) in sources {
         let mut cmd = Command::new(&nvcc);
-        cmd.args(["-O3", "--use_fast_math", "-Xfatbin=-compress-all"]);
+        cmd.args([
+            "-O3",
+            "-std=c++17",
+            "--use_fast_math",
+            "-Xfatbin=-compress-all",
+        ]);
+        if supports_compress_mode {
+            cmd.args(["--compress-mode", "size"]);
+        }
+        if has_sm61_code {
+            cmd.arg("-DOKTIN_HAS_SM61_CODE");
+        }
         if arch_list.len() == 1 {
             cmd.arg(format!("-arch={}", arch_list[0]));
         } else {
             for arch in &arch_list {
                 cmd.arg(arch_to_gencode(arch));
             }
-            if let Some(highest) = arch_list.last() {
+            if let Some(highest) = ptx_arch {
                 cmd.arg(arch_to_ptx_gencode(highest));
             }
         }
         if !cfg!(target_os = "windows") {
-            cmd.args(["-Xcompiler", "-fPIC"]);
+            cmd.args([
+                "-Xcompiler",
+                "-fPIC,-Os,-ffunction-sections,-fdata-sections,-fno-exceptions,-fno-rtti",
+            ]);
         }
         let status = cmd
             .args(["-c", src, "-o"])

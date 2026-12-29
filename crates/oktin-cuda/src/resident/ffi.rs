@@ -9,8 +9,11 @@ unsafe extern "C" {
     pub(super) fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_synchronize() -> i32;
     pub(super) fn oktin_cuda_stream_create(out_stream: *mut *mut c_void) -> i32;
+    pub(super) fn oktin_cuda_stream_create_detached(out_stream: *mut *mut c_void) -> i32;
     pub(super) fn oktin_cuda_stream_destroy(stream: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_stream_sync(stream: *mut c_void) -> i32;
+    #[cfg(test)]
+    pub(super) fn oktin_cuda_get_active_stream() -> *mut c_void;
     pub(super) fn oktin_cuda_set_active_stream(stream: *mut c_void);
     pub(super) fn oktin_cuda_memcpy_h2d_async(
         dst: *mut c_void,
@@ -25,6 +28,7 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     pub(super) fn oktin_cuda_graph_begin_capture(stream: *mut c_void) -> i32;
+    pub(super) fn oktin_cuda_graph_abort_capture(stream: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_graph_end_and_instantiate(
         stream: *mut c_void,
         out_graph: *mut *mut c_void,
@@ -149,6 +153,7 @@ unsafe extern "C" {
     ) -> i32;
     pub(super) fn oktin_cuda_host_alloc(host_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_host_free(host_ptr: *mut c_void) -> i32;
+    pub(super) fn oktin_prepare_residual_rmsnorm_q8_smem(hidden: i32) -> i32;
     pub(super) fn oktin_quantize_q8_g64(
         d_x: *const f32,
         d_out_pairs: *mut c_void,
@@ -230,6 +235,9 @@ unsafe extern "C" {
         head_dim: i32,
         rotary_dim: i32,
         d_params: *const i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_argmax_fast(
         d_logits: *const f32,
@@ -291,6 +299,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_bf16_batch(
         d_q: *const f32,
@@ -330,6 +341,9 @@ unsafe extern "C" {
         head_dim: i32,
         rotary_dim: i32,
         d_params: *const i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_rope_kv_append_q8_batch(
         d_q: *mut f32,
@@ -346,6 +360,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_q8_g(
         d_q: *const f32,
@@ -354,6 +371,21 @@ unsafe extern "C" {
         d_k_scales: *const f32,
         d_v_scales: *const f32,
         d_out: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_q8_q8_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q8: *const i8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
         num_heads: i32,
         num_kv_heads: i32,
         head_dim: i32,
@@ -388,6 +420,9 @@ unsafe extern "C" {
         head_dim: i32,
         rotary_dim: i32,
         d_params: *const i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_rope_kv_append_k8v4_batch(
         d_q: *mut f32,
@@ -404,6 +439,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         rotary_dim: i32,
+        d_q_norm_w: *const c_void,
+        d_k_norm_w: *const c_void,
+        rms_eps: f32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_k8v4_g(
         d_q: *const f32,
@@ -417,6 +455,94 @@ unsafe extern "C" {
         head_dim: i32,
         d_params: *const i32,
         scale: f32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_k8v4_q8_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q4: *const u8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+    ) -> i32;
+    pub(super) fn oktin_cuda_sm_count() -> i32;
+    pub(super) fn oktin_gqa_attention_kv_k8v4_splitk_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q4: *const u8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out: *mut f32,
+        d_split_acc: *mut f32,
+        d_split_m: *mut f32,
+        d_split_l: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+        split_k: i32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_k8v4_q8_splitk_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q4: *const u8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        d_split_acc: *mut f32,
+        d_split_m: *mut f32,
+        d_split_l: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+        split_k: i32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_q8_splitk_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q8: *const i8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out: *mut f32,
+        d_split_acc: *mut f32,
+        d_split_m: *mut f32,
+        d_split_l: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+        split_k: i32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_q8_q8_splitk_g(
+        d_q: *const f32,
+        d_k_cache_q8: *const i8,
+        d_v_cache_q8: *const i8,
+        d_k_scales: *const f32,
+        d_v_scales: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        d_split_acc: *mut f32,
+        d_split_m: *mut f32,
+        d_split_l: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+        split_k: i32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_k8v4_batch(
         d_q: *const f32,
@@ -434,6 +560,15 @@ unsafe extern "C" {
     ) -> i32;
     pub(super) fn oktin_quantize_q8_g64_batch(
         d_x: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        batch_m: i32,
+        n: i32,
+    ) -> i32;
+    pub(super) fn oktin_swiglu_silu_mul_quantize_q8_g64_batch(
+        d_gate: *const f32,
+        d_up: *const f32,
         d_out_pairs: *mut c_void,
         d_out_scales: *mut f32,
         d_out_bias: *mut f32,
@@ -498,6 +633,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn oktin_cuda_event_create(out_event: *mut *mut c_void) -> i32;
     pub fn oktin_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn oktin_cuda_event_sync(event: *mut c_void) -> i32;
     pub fn oktin_cuda_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> i32;
     pub fn oktin_cuda_event_destroy(event: *mut c_void) -> i32;
     pub fn oktin_cuda_malloc_host(out_ptr: *mut *mut c_void, bytes: usize) -> i32;

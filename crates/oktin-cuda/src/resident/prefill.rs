@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
-    /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to 64 prompt tokens.
+    /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to `PREFILL_CHUNK` (256) prompt tokens.
     pub(super) fn prefill_batch_gpu(
         &mut self,
         tokens: &[u32],
@@ -168,19 +168,41 @@ impl ResidentCudaEngine {
         if total == 0 {
             return Ok(Some(0));
         }
-        let desired_m = total.min(PREFILL_CHUNK);
-        let needs_alloc = match self.prefill_scratch {
-            Some(ref s) => s.max_m < desired_m,
-            None => true,
-        };
-        if needs_alloc {
+        let is_sm75_plus = super::cuda_sm_version()
+            .map(|(maj, min)| maj * 10 + min >= 75)
+            .unwrap_or(false);
+        let desired_m = resolve_prefill_chunk(
+            self.governor_prefill_chunk,
+            PREFILL_CHUNK,
+            total,
+            is_sm75_plus,
+        );
+        if desired_m == 0 {
+            return Ok(Some(0));
+        }
+        let current_m = self.prefill_scratch.as_ref().map_or(0, |s| s.max_m);
+        if current_m < desired_m {
             match PrefillScratch::alloc(cfg, desired_m) {
                 Ok(s) => self.prefill_scratch = Some(s),
-                Err(_) if desired_m > 128 => {
-                    // Graceful low-VRAM fallback: stay safe at 128-token chunks.
-                    self.prefill_scratch = Some(PrefillScratch::alloc(cfg, 128)?);
+                Err(first_err) => {
+                    // Graceful low-VRAM fallback: step down through smaller chunk sizes while
+                    // keeping any already-allocated scratch buffer if growth fails.
+                    let mut last_err = first_err;
+                    for &fallback_m in &[128usize, 64, 32, 8] {
+                        if fallback_m < desired_m && fallback_m > current_m {
+                            match PrefillScratch::alloc(cfg, fallback_m) {
+                                Ok(s) => {
+                                    self.prefill_scratch = Some(s);
+                                    break;
+                                }
+                                Err(e) => last_err = e,
+                            }
+                        }
+                    }
+                    if self.prefill_scratch.is_none() {
+                        return Err(last_err);
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
         let sc = self
@@ -205,16 +227,15 @@ impl ResidentCudaEngine {
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
 
-        let default_chunk = if total <= alloc_m {
-            total.max(1)
-        } else {
-            alloc_m
-        };
-        let chunk_size = if self.governor_prefill_chunk > 0 {
-            self.governor_prefill_chunk.clamp(8, alloc_m)
-        } else {
-            default_chunk
-        };
+        if alloc_m == 0 {
+            return Ok(Some(0));
+        }
+        let chunk_size = resolve_prefill_chunk(
+            self.governor_prefill_chunk,
+            alloc_m,
+            total,
+            is_sm75_plus,
+        );
         let yield_ms = self.governor_yield_ms;
         let mut offset = 0usize;
         while offset < total {
@@ -222,7 +243,11 @@ impl ResidentCudaEngine {
                 return Ok(None);
             }
             if offset > 0 && yield_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(yield_ms));
+                if yield_ms == 1 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(yield_ms));
+                }
             }
             let m = (total - offset).min(chunk_size);
             let cur_pos = start_pos + offset;
@@ -354,26 +379,14 @@ impl ResidentCudaEngine {
                             cfg.kv_dim as i32,
                         ))?;
                     }
-                    if let Some(ref qn) = layer.q_norm {
-                        chk(oktin_bf16_rmsnorm(
-                            b_q.as_f32_ptr(),
-                            qn.as_ptr(),
-                            b_q.as_f32_ptr(),
-                            (m * cfg.num_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_eps,
-                        ))?;
-                    }
-                    if let Some(ref kn) = layer.k_norm {
-                        chk(oktin_bf16_rmsnorm(
-                            b_k.as_f32_ptr(),
-                            kn.as_ptr(),
-                            b_k.as_f32_ptr(),
-                            (m * cfg.num_kv_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_eps,
-                        ))?;
-                    }
+                    let q_norm_ptr = layer
+                        .q_norm
+                        .as_ref()
+                        .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                    let k_norm_ptr = layer
+                        .k_norm
+                        .as_ref()
+                        .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
                     match self.kv_quant {
                         oktin_protocol::KvMode::K8V4
                         | oktin_protocol::KvMode::Turbo
@@ -393,6 +406,9 @@ impl ResidentCudaEngine {
                                 cfg.num_kv_heads as i32,
                                 cfg.head_dim as i32,
                                 cfg.rotary_dim as i32,
+                                q_norm_ptr,
+                                k_norm_ptr,
+                                cfg.rms_eps,
                             ))?;
                             chk(oktin_gqa_attention_kv_k8v4_batch(
                                 b_q.as_f32_ptr(),
@@ -425,6 +441,9 @@ impl ResidentCudaEngine {
                                 cfg.num_kv_heads as i32,
                                 cfg.head_dim as i32,
                                 cfg.rotary_dim as i32,
+                                q_norm_ptr,
+                                k_norm_ptr,
+                                cfg.rms_eps,
                             ))?;
                             chk(oktin_gqa_attention_kv_q8_batch(
                                 b_q.as_f32_ptr(),
@@ -455,6 +474,9 @@ impl ResidentCudaEngine {
                                 cfg.num_kv_heads as i32,
                                 cfg.head_dim as i32,
                                 cfg.rotary_dim as i32,
+                                q_norm_ptr,
+                                k_norm_ptr,
+                                cfg.rms_eps,
                             ))?;
                             if cur_pos + m >= 128 && cfg.head_dim <= 256 {
                                 chk(oktin_gqa_attention_kv_bf16_flash_batch(
@@ -555,20 +577,22 @@ impl ResidentCudaEngine {
                         },
                         self.decode_stream,
                     ))?;
-                    chk(oktin_swiglu_silu_mul(
-                        b_gate.as_f32_ptr(),
-                        b_up.as_f32_ptr(),
-                        b_gate.as_f32_ptr(),
-                        (m * cfg.inter_dim) as i32,
-                    ))?;
                     if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
-                        chk(oktin_quantize_q8_g64_batch(
+                        chk(oktin_swiglu_silu_mul_quantize_q8_g64_batch(
                             b_gate.as_f32_ptr(),
+                            b_up.as_f32_ptr(),
                             b_x_pairs.as_ptr(),
                             b_x_scales.as_f32_ptr(),
                             b_x_bias.as_f32_ptr(),
                             m as i32,
                             cfg.inter_dim as i32,
+                        ))?;
+                    } else {
+                        chk(oktin_swiglu_silu_mul(
+                            b_gate.as_f32_ptr(),
+                            b_up.as_f32_ptr(),
+                            b_gate.as_f32_ptr(),
+                            (m * cfg.inter_dim) as i32,
                         ))?;
                     }
                     chk(layer.down_w.gemm_batch_dp4a_on_stream(
@@ -782,5 +806,292 @@ impl ResidentCudaEngine {
             }
         }
         Ok(None)
+    }
+}
+
+pub(crate) fn resolve_prefill_chunk(
+    gov: usize,
+    alloc_m: usize,
+    total: usize,
+    is_sm75_plus: bool,
+) -> usize {
+    if alloc_m == 0 || total == 0 {
+        return 0;
+    }
+    let default_chunk = total.min(alloc_m).max(1);
+    if gov == 0 {
+        return default_chunk;
+    }
+    let min_floor = 8.min(alloc_m);
+    if gov < 64 {
+        return gov.min(alloc_m).max(min_floor).min(total);
+    }
+    if is_sm75_plus {
+        gov.max(128).min(alloc_m).min(total)
+    } else {
+        gov.min(alloc_m).max(min_floor).min(total)
+    }
+}
+
+#[cfg(test)]
+mod prefill_chunk_tests {
+    use super::super::{
+        DeviceBuf, oktin_cuda_memcpy_d2h, oktin_cuda_synchronize,
+        oktin_gqa_attention_kv_bf16_batch, oktin_gqa_attention_kv_bf16_flash_batch,
+    };
+    use super::resolve_prefill_chunk;
+    use std::ffi::c_void;
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let rounding = ((bits >> 16) & 1) + 0x7fff;
+        ((bits.wrapping_add(rounding)) >> 16) as u16
+    }
+
+    fn run_flash_parity_case(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        batch_m: usize,
+        start_pos: usize,
+        unalign_k: bool,
+        unalign_v: bool,
+    ) {
+        let max_seq = start_pos + batch_m;
+        let q_len = batch_m * num_heads * head_dim;
+        let kv_len = max_seq * num_kv_heads * head_dim;
+        let extra_k = if unalign_k { 1usize } else { 0usize };
+        let extra_v = if unalign_v { 1usize } else { 0usize };
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let h_q: Vec<f32> = (0..q_len)
+            .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let h_k: Vec<u16> = (0..kv_len + extra_k)
+            .map(|i| f32_to_bf16_bits((((i * 29 + 7) % 97) as f32 - 48.0) * 0.02))
+            .collect();
+        let h_v: Vec<u16> = (0..kv_len + extra_v)
+            .map(|i| f32_to_bf16_bits((((i * 19 + 11) % 89) as f32 - 44.0) * 0.02))
+            .collect();
+
+        let d_q = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(h_q.as_ptr() as *const u8, h_q.len() * 4)
+        })
+        .unwrap();
+        let d_k = DeviceBuf::upload_bytes(bytemuck_u16_as_bytes(&h_k)).unwrap();
+        let d_v = DeviceBuf::upload_bytes(bytemuck_u16_as_bytes(&h_v)).unwrap();
+        let d_ref = DeviceBuf::alloc(q_len * 4).unwrap();
+        let d_out = DeviceBuf::alloc(q_len * 4).unwrap();
+
+        let k_ptr = unsafe { (d_k.as_ptr() as *const u16).add(extra_k) as *const c_void };
+        let v_ptr = unsafe { (d_v.as_ptr() as *const u16).add(extra_v) as *const c_void };
+        assert_eq!((k_ptr as usize) % 2, 0, "k_ptr must satisfy 2-byte BF16 alignment");
+        assert_eq!((v_ptr as usize) % 2, 0, "v_ptr must satisfy 2-byte BF16 alignment");
+        if unalign_k {
+            assert_ne!((k_ptr as usize) % 16, 0);
+        } else {
+            assert_eq!((k_ptr as usize) % 16, 0);
+        }
+        if unalign_v {
+            assert_ne!((v_ptr as usize) % 16, 0);
+        } else {
+            assert_eq!((v_ptr as usize) % 16, 0);
+        }
+
+        unsafe {
+            assert_eq!(
+                oktin_gqa_attention_kv_bf16_batch(
+                    d_q.as_f32_ptr(),
+                    k_ptr,
+                    v_ptr,
+                    d_ref.as_f32_ptr(),
+                    batch_m as i32,
+                    start_pos as i32,
+                    num_heads as i32,
+                    num_kv_heads as i32,
+                    head_dim as i32,
+                    scale,
+                ),
+                0
+            );
+            assert_eq!(
+                oktin_gqa_attention_kv_bf16_flash_batch(
+                    d_q.as_f32_ptr(),
+                    k_ptr,
+                    v_ptr,
+                    d_out.as_f32_ptr(),
+                    batch_m as i32,
+                    start_pos as i32,
+                    num_heads as i32,
+                    num_kv_heads as i32,
+                    head_dim as i32,
+                    scale,
+                ),
+                0
+            );
+        }
+
+        let mut h_ref = vec![0.0f32; q_len];
+        let mut h_out = vec![0.0f32; q_len];
+        unsafe {
+            assert_eq!(oktin_cuda_synchronize(), 0);
+            assert_eq!(
+                oktin_cuda_memcpy_d2h(
+                    h_ref.as_mut_ptr() as *mut c_void,
+                    d_ref.as_ptr(),
+                    q_len * 4,
+                ),
+                0
+            );
+            assert_eq!(
+                oktin_cuda_memcpy_d2h(
+                    h_out.as_mut_ptr() as *mut c_void,
+                    d_out.as_ptr(),
+                    q_len * 4,
+                ),
+                0
+            );
+        }
+
+        let mut max_abs = 0.0f32;
+        let mut dot = 0.0f64;
+        let mut nr = 0.0f64;
+        let mut no = 0.0f64;
+        for (&r, &o) in h_ref.iter().zip(h_out.iter()) {
+            assert!(r.is_finite(), "non-finite reference for hd={head_dim} m={batch_m} pos={start_pos}");
+            assert!(o.is_finite(), "non-finite output for hd={head_dim} m={batch_m} pos={start_pos}");
+            let d = (r - o).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            dot += (r as f64) * (o as f64);
+            nr += (r as f64) * (r as f64);
+            no += (o as f64) * (o as f64);
+        }
+        let cos = if nr > 0.0 && no > 0.0 {
+            dot / (nr.sqrt() * no.sqrt())
+        } else {
+            1.0
+        };
+        assert!(
+            max_abs <= 1e-4 && cos >= 0.99999,
+            "parity failed hd={head_dim} m={batch_m} pos={start_pos} unalign_k={unalign_k} unalign_v={unalign_v}: max_abs={max_abs:.3e} cos={cos:.8}"
+        );
+    }
+
+    fn bytemuck_u16_as_bytes(s: &[u16]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
+    }
+
+    #[test]
+    fn test_resolve_prefill_chunk_contract() {
+        assert_eq!(resolve_prefill_chunk(0, 0, 128, true), 0);
+        assert_eq!(resolve_prefill_chunk(64, 0, 128, true), 0);
+        assert_eq!(resolve_prefill_chunk(64, 256, 0, true), 0);
+
+        assert_eq!(resolve_prefill_chunk(0, 256, 100, false), 100);
+        assert_eq!(resolve_prefill_chunk(0, 256, 512, true), 256);
+
+        assert_eq!(resolve_prefill_chunk(32, 96, 16, true), 16);
+        assert_eq!(resolve_prefill_chunk(32, 96, 256, true), 32);
+        assert_eq!(resolve_prefill_chunk(32, 96, 256, false), 32);
+        assert_eq!(resolve_prefill_chunk(48, 256, 256, true), 48);
+
+        assert_eq!(resolve_prefill_chunk(64, 256, 256, false), 64);
+        assert_eq!(resolve_prefill_chunk(64, 256, 256, true), 128);
+        assert_eq!(resolve_prefill_chunk(64, 96, 256, true), 96);
+        assert_eq!(resolve_prefill_chunk(64, 256, 80, true), 80);
+        assert_eq!(resolve_prefill_chunk(192, 256, 256, true), 192);
+        assert_eq!(resolve_prefill_chunk(128, 256, 256, false), 128);
+
+        // Additional exact matrix cases (sm_75+ vs sm_50, floor 8, total clamp)
+        assert_eq!(resolve_prefill_chunk(64, 128, 256, true), 128);
+        assert_eq!(resolve_prefill_chunk(64, 128, 256, false), 64);
+        assert_eq!(resolve_prefill_chunk(128, 256, 256, true), 128);
+        assert_eq!(resolve_prefill_chunk(48, 256, 256, false), 48);
+        assert_eq!(resolve_prefill_chunk(1, 256, 256, true), 8);
+        assert_eq!(resolve_prefill_chunk(4, 256, 256, false), 8);
+        assert_eq!(resolve_prefill_chunk(64, 128, 10, true), 10);
+
+        // Tiny alloc_m < 8 exact clamped values
+        assert_eq!(resolve_prefill_chunk(32, 4, 256, true), 4);
+        assert_eq!(resolve_prefill_chunk(64, 4, 256, true), 4);
+        assert_eq!(resolve_prefill_chunk(64, 4, 256, false), 4);
+    }
+
+    #[test]
+    fn test_flash_batch_hd128_q4_parity_and_guards() {
+        for &m in &[1usize, 3, 5, 65, 129] {
+            run_flash_parity_case(4, 2, 128, m, 0, false, false);
+            run_flash_parity_case(4, 2, 128, m, 17, false, false);
+        }
+        // Generic fallback head_dim != 128
+        run_flash_parity_case(4, 2, 64, 5, 3, false, false);
+        run_flash_parity_case(4, 2, 96, 3, 5, false, false);
+        // Unaligned 2-byte-aligned (% 2 == 0 && % 16 != 0) parity on head_dim == 128:
+        // both-unaligned, K-only unaligned, and V-only unaligned (verifies && uint4 guard).
+        run_flash_parity_case(4, 2, 128, 7, 9, true, true);
+        run_flash_parity_case(4, 2, 128, 5, 17, true, false);
+        run_flash_parity_case(4, 2, 128, 5, 17, false, true);
+
+        // Host wrapper canonical guard tests:
+        // Step 1: batch_m == 0 short-circuits to 0 even with null pointers.
+        unsafe {
+            assert_eq!(
+                oktin_gqa_attention_kv_bf16_flash_batch(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    4,
+                    2,
+                    128,
+                    0.08838835,
+                ),
+                0,
+                "batch_m == 0 must return 0 before pointer guards"
+            );
+        }
+
+        // Steps 2-4: isolated integer validation with non-null sentinel pointers
+        // and all other integer args fixed at valid baseline (4, 0, 4, 2, 128).
+        let sq = 0x1000usize as *const f32;
+        let sk = 0x1000usize as *const c_void;
+        let sv = 0x1000usize as *const c_void;
+        let so = 0x1000usize as *mut f32;
+        let int_guard_cases = [
+            (-1, 0, 4, 2, 128, "batch_m == -1"),
+            (4, 0, 4, 2, 0, "head_dim == 0"),
+            (4, 0, 4, 2, -1, "head_dim == -1"),
+            (4, 0, 4, 2, 257, "head_dim == 257"),
+            (4, 0, 0, 2, 128, "num_heads == 0"),
+            (4, 0, -2, 2, 128, "num_heads == -2"),
+            (4, 0, 4, 0, 128, "num_kv_heads == 0"),
+            (4, 0, 4, -1, 128, "num_kv_heads == -1"),
+            (4, 0, 3, 2, 128, "num_heads % num_kv_heads != 0"),
+            (4, -1, 4, 2, 128, "start_pos == -1"),
+        ];
+        for (bm, sp, nh, nkv, hd, label) in int_guard_cases {
+            let rc = unsafe {
+                oktin_gqa_attention_kv_bf16_flash_batch(sq, sk, sv, so, bm, sp, nh, nkv, hd, 0.08838835)
+            };
+            assert_eq!(rc, -1, "expected -1 for integer guard case: {label}");
+        }
+
+        // Step 5: isolated null-pointer guards (1 null, 3 non-null sentinels) on valid integer baseline.
+        let null_guard_cases = [
+            (std::ptr::null(), sk, sv, so, "d_q == null"),
+            (sq, std::ptr::null(), sv, so, "d_k_cache_bf16 == null"),
+            (sq, sk, std::ptr::null(), so, "d_v_cache_bf16 == null"),
+            (sq, sk, sv, std::ptr::null_mut(), "d_out == null"),
+        ];
+        for (pq, pk, pv, po, label) in null_guard_cases {
+            let rc = unsafe {
+                oktin_gqa_attention_kv_bf16_flash_batch(pq, pk, pv, po, 4, 0, 4, 2, 128, 0.08838835)
+            };
+            assert_eq!(rc, -1, "expected -1 for null-pointer guard case: {label}");
+        }
     }
 }

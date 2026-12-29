@@ -6,6 +6,7 @@ use crate::CudaError;
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
     pub fn clear_kv(&mut self) {
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();
         if let Some(overflow) = &mut self.cpu_overflow {
             overflow.clear_kv();
@@ -53,10 +54,42 @@ impl ResidentCudaEngine {
         Ok(())
     }
 
-    /// Reclaims ALL temporary working-set VRAM (prefill scratch, speculative verify logits,
+    /// Reclaims host-side scratch RAM (and hybrid CPU overflow KV if present) without evicting
+    /// GPU VRAM KV caches or captured CUDA Graphs.
+    pub fn trim_host_ram(&mut self) -> usize {
+        let mut reclaimed = 0usize;
+        let before_logits = self.host_logits_scratch.capacity();
+        self.host_logits_scratch.clear();
+        self.host_logits_scratch.shrink_to_fit();
+        reclaimed += before_logits.saturating_sub(self.host_logits_scratch.capacity())
+            * std::mem::size_of::<f32>();
+
+        let before_hidden = self.host_hidden_scratch.capacity();
+        self.host_hidden_scratch.clear();
+        self.host_hidden_scratch.shrink_to_fit();
+        reclaimed += before_hidden.saturating_sub(self.host_hidden_scratch.capacity())
+            * std::mem::size_of::<f32>();
+
+        let before_recent = self.recent_unique_scratch.capacity();
+        self.recent_unique_scratch.clear();
+        self.recent_unique_scratch.shrink_to_fit();
+        reclaimed += before_recent.saturating_sub(self.recent_unique_scratch.capacity())
+            * std::mem::size_of::<u32>();
+
+        if let Some(overflow) = &mut self.cpu_overflow {
+            overflow.clear_kv();
+            // Keep GPU prefix cache cursor in sync with the cleared CPU overflow KV cache
+            // so the next hybrid request re-prefills from pos 0 instead of panicking OOB.
+            oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+            self.cached_tokens.clear();
+        }
+        reclaimed
+    }
+
+    /// Reclaims temporary working-set VRAM (prefill scratch, speculative verify logits,
     /// captured CUDA graphs, and GPU KV caches) without unloading model weights or exiting.
     /// Next request transparently re-allocates KV buffers and re-captures graphs.
-    pub fn trim_memory(&mut self) -> usize {
+    pub fn trim_vram(&mut self) -> usize {
         let mut reclaimed = 0usize;
         if let Some(sc) = self.prefill_scratch.take() {
             reclaimed += sc.b_tokens.bytes()
@@ -82,10 +115,23 @@ impl ResidentCudaEngine {
                 self.cuda_graph = std::ptr::null_mut();
                 self.cuda_graph_exec = std::ptr::null_mut();
             }
+            if !self.cuda_graph_long.is_null() || !self.cuda_graph_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(self.cuda_graph_long, self.cuda_graph_long_exec);
+                self.cuda_graph_long = std::ptr::null_mut();
+                self.cuda_graph_long_exec = std::ptr::null_mut();
+            }
             if !self.cuda_graph_kv.is_null() || !self.cuda_graph_kv_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_kv, self.cuda_graph_kv_exec);
                 self.cuda_graph_kv = std::ptr::null_mut();
                 self.cuda_graph_kv_exec = std::ptr::null_mut();
+            }
+            if !self.cuda_graph_kv_long.is_null() || !self.cuda_graph_kv_long_exec.is_null() {
+                let _ = oktin_cuda_graph_destroy(
+                    self.cuda_graph_kv_long,
+                    self.cuda_graph_kv_long_exec,
+                );
+                self.cuda_graph_kv_long = std::ptr::null_mut();
+                self.cuda_graph_kv_long_exec = std::ptr::null_mut();
             }
             if !self.cuda_graph_head.is_null() || !self.cuda_graph_head_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph_head, self.cuda_graph_head_exec);
@@ -100,6 +146,11 @@ impl ResidentCudaEngine {
         self.v_scales.clear();
         self.clear_kv();
         reclaimed
+    }
+
+    /// Reclaims both host-side scratch RAM and temporary working-set VRAM.
+    pub fn trim_memory(&mut self) -> usize {
+        self.trim_host_ram() + self.trim_vram()
     }
 
     pub fn total_vram_bytes(&self) -> usize {
@@ -192,10 +243,27 @@ impl ResidentCudaEngine {
             + self.d_x_bias.bytes()
             + self.d_argmax_vals.bytes()
             + self.d_argmax_idxs.bytes()
+            + self.d_split_acc.as_ref().map_or(0, |b| b.bytes())
+            + self.d_split_m.as_ref().map_or(0, |b| b.bytes())
+            + self.d_split_l.as_ref().map_or(0, |b| b.bytes())
     }
 
+    /// Truncates the resident CUDA KV cache and `cached_tokens` to at most `new_len` tokens.
+    /// Used by Phase 2A exact prefix-split tombstoning to halt strictly at the validated
+    /// block boundary prior to any modified or tombstoned block.
+    ///
+    /// Note: `ResidentCudaEngine` currently only runs standard GQA/MHA transformer layers
+    /// (no recurrent/linear-attention state); if hybrid recurrent layers are ever added,
+    /// fall back to `self.clear_kv()` just like `CpuResidentEngine::truncate_kv`.
     pub fn truncate_kv(&mut self, new_len: usize) {
-        self.cached_tokens.truncate(new_len);
+        if new_len == 0 || new_len > self.cfg.max_seq {
+            self.clear_kv();
+            return;
+        }
+        if new_len < self.cached_tokens.len() {
+            oktin_protocol::zeroize_u32(&mut self.cached_tokens[new_len..]);
+            self.cached_tokens.truncate(new_len);
+        }
         let kvd = self.cfg.kv_dim;
         if let Some(overflow) = &mut self.cpu_overflow {
             overflow.truncate_kv(new_len, kvd);
@@ -225,24 +293,65 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
                 "prefill requires at least 1 token",
             ));
         }
+        if tokens.len() > self.cfg.max_seq {
+            return Err(oktin_protocol::EngineError::new(
+                "ctx_overflow",
+                format!(
+                    "prefill length {} exceeds max_seq {}",
+                    tokens.len(),
+                    self.cfg.max_seq
+                ),
+            ));
+        }
         self.ensure_kv_allocated()
             .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
         self.clear_kv();
         let mut last_tok = tokens[0];
-        for (pos, &tok) in tokens.iter().enumerate() {
-            last_tok = self
-                .forward_token(tok, pos)
-                .map_err(|e| oktin_protocol::EngineError::new("cuda_prefill", e.to_string()))?;
-            self.cached_tokens.push(tok);
+        // Batch-prefill `tokens[..len - 1]` and evaluate the final token via `forward_token`
+        // so `d_logits` has identical repetition-penalty semantics for all prompt lengths.
+        if tokens.len() >= 5 {
+            let prefix = &tokens[..tokens.len() - 1];
+            let last_idx = tokens.len() - 1;
+            match self.prefill_batch_gpu(prefix, 0) {
+                Ok(_) => {
+                    self.cached_tokens.extend_from_slice(prefix);
+                    last_tok = self.forward_token(tokens[last_idx], last_idx).map_err(|e| {
+                        oktin_protocol::EngineError::new("cuda_prefill", e.to_string())
+                    })?;
+                    self.cached_tokens.push(tokens[last_idx]);
+                }
+                Err(_) => {
+                    self.clear_kv();
+                    for (pos, &tok) in tokens.iter().enumerate() {
+                        last_tok = self.forward_token(tok, pos).map_err(|e| {
+                            oktin_protocol::EngineError::new("cuda_prefill", e.to_string())
+                        })?;
+                        self.cached_tokens.push(tok);
+                    }
+                }
+            }
+        } else {
+            for (pos, &tok) in tokens.iter().enumerate() {
+                last_tok = self
+                    .forward_token(tok, pos)
+                    .map_err(|e| oktin_protocol::EngineError::new("cuda_prefill", e.to_string()))?;
+                self.cached_tokens.push(tok);
+            }
         }
         let mut logits = vec![0.0f32; self.cfg.vocab];
         let bytes = logits.len() * std::mem::size_of::<f32>();
         let rc = unsafe {
-            oktin_cuda_memcpy_d2h(
+            let cp = oktin_cuda_memcpy_d2h_async(
                 logits.as_mut_ptr() as *mut c_void,
                 self.d_logits.as_ptr() as *const c_void,
                 bytes,
-            )
+                self.decode_stream,
+            );
+            if cp != 0 {
+                cp
+            } else {
+                oktin_cuda_stream_sync(self.decode_stream)
+            }
         };
         if rc != 0 {
             return Err(oktin_protocol::EngineError::new(
@@ -269,11 +378,17 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
         let mut logits = vec![0.0f32; self.cfg.vocab];
         let bytes = logits.len() * std::mem::size_of::<f32>();
         let rc = unsafe {
-            oktin_cuda_memcpy_d2h(
+            let cp = oktin_cuda_memcpy_d2h_async(
                 logits.as_mut_ptr() as *mut c_void,
                 self.d_logits.as_ptr() as *const c_void,
                 bytes,
-            )
+                self.decode_stream,
+            );
+            if cp != 0 {
+                cp
+            } else {
+                oktin_cuda_stream_sync(self.decode_stream)
+            }
         };
         if rc != 0 {
             return Err(oktin_protocol::EngineError::new(
