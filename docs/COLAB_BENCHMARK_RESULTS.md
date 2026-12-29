@@ -323,3 +323,21 @@ Environment: Windows `x86_64`, 4 physical cores (8 logical, AVX2/FMA/F16C), Dual
 | Baseline (`10931f7`) | `1,129–5,426 ms` | `666–715 ms` | `15.01–15.25 tok/s` | `~16.6 GB/s` | `5,060 MiB` |
 | `5e338f6` (4-row tiled) | `1,229 ms` | `842.00 ms` | `15.82–16.20 tok/s` | `~17.6 GB/s` | `5,060 MiB` |
 | **`8aeba60` (8-row NTA + 4-row tiled + fused QKV + EGM fixes)** | **`1,118.09 ms`** | **`492.29 ms`** (`-31%`) | **`19.31 tok/s`** (**`+26.6%`**) | **`~21.0 GB/s`** | **`5,056 MiB`** (`-4 MiB`) |
+
+---
+
+## 15. Colab T4 (`sm_75`) — `perf/all-combined` (`8aeba60`, Post-CPU Saturation)
+
+Environment: `Tesla T4` (`sm_75`, driver `580.82.07`, `15,360 MiB` total VRAM), `rustc 1.101.0`, `Qwen/Qwen3-1.7B` (`q4`, `ctx=2048`). Session stopped immediately after run (`No active sessions found on server.`).
+
+- **`oktin-cuda --features cuda` (`sm_75`):** **`24 passed; 0 failed; 1 ignored`** (`7.69s`).
+- **Linux Stripped Release Binary Sizes (`8aeba60`):**
+  - **Linux CPU-only:** `1,382,968 B` (`1.319 MiB`, **`-128 B`** vs `10931f7`, `83.0 KiB` under `1.400 MiB`).
+  - **Linux CUDA `sm_75`:** `1,941,496 B` (`1.852 MiB`, **`-176 B`** vs `10931f7`).
+
+| Device | `load_ms` | TTFT | Output | Decode TPS | Peak RSS / VRAM | Power / Temp |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **CPU (Colab 2-vCPU Xeon)** | `2,071.35 ms` | `1,467.46 ms` | `457 tok` | **`5.30 tok/s`** | `1,183 MiB` / `0 MiB` | `13.88 W` / `44.0 C` |
+| **CUDA (`Tesla T4`, `sm_75`)** | `13,358.29 ms` (cold) | **`55.21 ms`** | `512 tok` | **`163.66 tok/s`** | `1,103 MiB` / `1,253 MiB` | `70.33 W` / `52.0 C` |
+
+- *Colab L4 (`sm_89`) note:* Allocation attempt returned `HTTP 503` (Colab backend capacity temporarily unavailable); `0` active sessions remaining.
