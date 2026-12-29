@@ -4692,7 +4692,7 @@ __global__ void kernel_gqa_attention_kv_bf16_flash_batch_hd128_q4(
     float sum_w[TILE_Q];
     #pragma unroll
     for (int ql = 0; ql < TILE_Q; ++ql) {
-        max_w[ql] = -1e30f;
+        max_w[ql] = -INFINITY;
         sum_w[ql] = 0.0f;
         #pragma unroll
         for (int i = 0; i < ITEMS; ++i) {
@@ -4754,7 +4754,7 @@ __global__ void kernel_gqa_attention_kv_bf16_flash_batch_hd128_q4(
                 float sc[ROWS_PER_WARP];
                 int row_idx[ROWS_PER_WARP];
                 int rc = 0;
-                float tile_max = -1e30f;
+                float tile_max = -INFINITY;
 
                 #pragma unroll
                 for (int ri = 0; ri < ROWS_PER_WARP; ++ri) {
@@ -4819,7 +4819,7 @@ __global__ void kernel_gqa_attention_kv_bf16_flash_batch_hd128_q4(
         __syncthreads(); // unconditional (all 256 threads)
 
         if (tid < HD) {
-            float g_max = -1e30f;
+            float g_max = -INFINITY;
             #pragma unroll
             for (int w = 0; w < NUM_WARPS; ++w) {
                 if (s_sum[ql][w] > 0.0f && s_max[ql][w] > g_max) {
@@ -4855,11 +4855,14 @@ int oktin_gqa_attention_kv_bf16_flash_batch(
     if (batch_m < 0) return -1;
     if (head_dim <= 0 || head_dim > 256) return -1;
     if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 || start_pos < 0) return -1;
+    if (start_pos > INT_MAX - batch_m) return -1;
     if (!d_q || !d_k_cache_bf16 || !d_v_cache_bf16 || !d_out) return -1;
     if (head_dim == 128) {
+        int grid_y = (batch_m > INT_MAX - 3) ? -1 : (batch_m + 3) / 4;
+        if (grid_y <= 0 || grid_y > 65535) return -1;
         int aligned_16 = (((uintptr_t)d_k_cache_bf16 & 15u) == 0u)
                       && (((uintptr_t)d_v_cache_bf16 & 15u) == 0u);
-        dim3 grid(num_heads, (batch_m + 3) / 4);
+        dim3 grid(num_heads, grid_y);
         kernel_gqa_attention_kv_bf16_flash_batch_hd128_q4<<<grid, 256, 0, decode_stream()>>>(
             d_q,
             (const __nv_bfloat16*)d_k_cache_bf16,
@@ -4868,6 +4871,7 @@ int oktin_gqa_attention_kv_bf16_flash_batch(
         );
         return (int)cudaGetLastError();
     }
+    if (batch_m > 65535) return -1;
     dim3 grid(num_heads, batch_m);
     kernel_gqa_attention_kv_bf16_flash_batch<<<grid, 256, 0, decode_stream()>>>(
         d_q,

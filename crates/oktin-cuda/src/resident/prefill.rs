@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
-    /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to 64 prompt tokens.
+    /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to `PREFILL_CHUNK` (256) prompt tokens.
     pub(super) fn prefill_batch_gpu(
         &mut self,
         tokens: &[u32],
@@ -168,19 +168,41 @@ impl ResidentCudaEngine {
         if total == 0 {
             return Ok(Some(0));
         }
-        let desired_m = total.min(PREFILL_CHUNK);
-        let needs_alloc = match self.prefill_scratch {
-            Some(ref s) => s.max_m < desired_m,
-            None => true,
-        };
-        if needs_alloc {
+        let is_sm75_plus = super::cuda_sm_version()
+            .map(|(maj, min)| maj * 10 + min >= 75)
+            .unwrap_or(false);
+        let desired_m = resolve_prefill_chunk(
+            self.governor_prefill_chunk,
+            PREFILL_CHUNK,
+            total,
+            is_sm75_plus,
+        );
+        if desired_m == 0 {
+            return Ok(Some(0));
+        }
+        let current_m = self.prefill_scratch.as_ref().map_or(0, |s| s.max_m);
+        if current_m < desired_m {
             match PrefillScratch::alloc(cfg, desired_m) {
                 Ok(s) => self.prefill_scratch = Some(s),
-                Err(_) if desired_m > 128 => {
-                    // Graceful low-VRAM fallback: stay safe at 128-token chunks.
-                    self.prefill_scratch = Some(PrefillScratch::alloc(cfg, 128)?);
+                Err(first_err) => {
+                    // Graceful low-VRAM fallback: step down through smaller chunk sizes while
+                    // keeping any already-allocated scratch buffer if growth fails.
+                    let mut last_err = first_err;
+                    for &fallback_m in &[128usize, 64, 32, 8] {
+                        if fallback_m < desired_m && fallback_m > current_m {
+                            match PrefillScratch::alloc(cfg, fallback_m) {
+                                Ok(s) => {
+                                    self.prefill_scratch = Some(s);
+                                    break;
+                                }
+                                Err(e) => last_err = e,
+                            }
+                        }
+                    }
+                    if self.prefill_scratch.is_none() {
+                        return Err(last_err);
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
         let sc = self
@@ -208,9 +230,6 @@ impl ResidentCudaEngine {
         if alloc_m == 0 {
             return Ok(Some(0));
         }
-        let is_sm75_plus = super::cuda_sm_version()
-            .map(|(maj, min)| maj * 10 + min >= 75)
-            .unwrap_or(false);
         let chunk_size = resolve_prefill_chunk(
             self.governor_prefill_chunk,
             alloc_m,
@@ -817,8 +836,8 @@ pub(crate) fn resolve_prefill_chunk(
 #[cfg(test)]
 mod prefill_chunk_tests {
     use super::super::{
-        DeviceBuf, oktin_cuda_memcpy_d2h, oktin_gqa_attention_kv_bf16_batch,
-        oktin_gqa_attention_kv_bf16_flash_batch,
+        DeviceBuf, oktin_cuda_memcpy_d2h, oktin_cuda_synchronize,
+        oktin_gqa_attention_kv_bf16_batch, oktin_gqa_attention_kv_bf16_flash_batch,
     };
     use super::resolve_prefill_chunk;
     use std::ffi::c_void;
@@ -915,6 +934,7 @@ mod prefill_chunk_tests {
         let mut h_ref = vec![0.0f32; q_len];
         let mut h_out = vec![0.0f32; q_len];
         unsafe {
+            assert_eq!(oktin_cuda_synchronize(), 0);
             assert_eq!(
                 oktin_cuda_memcpy_d2h(
                     h_ref.as_mut_ptr() as *mut c_void,
