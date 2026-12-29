@@ -2,6 +2,7 @@ pub mod calibrate;
 pub mod cuda_loader;
 pub mod noise_shed;
 pub mod profiles;
+pub mod rocm_loader;
 
 use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;

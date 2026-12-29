@@ -43,6 +43,11 @@ pub(crate) fn dispatch_request(
             {
                 ce.clear_kv();
             }
+            if let Ok(mut bg) = state.backend_engine.lock()
+                && let Some(ref mut be) = *bg
+            {
+                be.trim();
+            }
             #[cfg(feature = "cuda")]
             {
                 if let Ok(mut cg) = state.cuda.engine.lock()
@@ -59,7 +64,6 @@ pub(crate) fn dispatch_request(
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
         }
         Method::Trim => {
-            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             let mut reclaimed_bytes = 0usize;
             if let Ok(mut rp) = state.resident_prefix.lock() {
                 rp.clear_all();
@@ -82,6 +86,11 @@ pub(crate) fn dispatch_request(
                 && let Some(ref mut ce) = *cq
             {
                 ce.clear_kv();
+            }
+            if let Ok(mut bg) = state.backend_engine.lock()
+                && let Some(ref mut be) = *bg
+            {
+                reclaimed_bytes += be.trim();
             }
             #[cfg(feature = "cuda")]
             {
@@ -678,6 +687,8 @@ pub(crate) fn dispatch_request(
                 {
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
+                    // Reset backend KV state per request for ZDR isolation and clean seq_pos.
+                    be.trim();
                     match be.prefill(token_ids) {
                         Ok(mut logits) => {
                             let ttft_ms = started.elapsed().as_millis() as u64;
@@ -1099,10 +1110,7 @@ pub(crate) fn dispatch_request(
             let mut weights_mb = 0.0f64;
             let mut kv_cache_mb = 0.0f64;
             let mut scratch_mb = 0.0f64;
-            #[cfg(feature = "cuda")]
             let mut vram_mb = 0u64;
-            #[cfg(not(feature = "cuda"))]
-            let vram_mb = 0u64;
             #[cfg(feature = "cuda")]
             if let Ok(cg) = state.cuda.engine.lock()
                 && let Some(ref ce) = *cg
@@ -1111,6 +1119,15 @@ pub(crate) fn dispatch_request(
                 kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
                 scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
                 vram_mb = (ce.total_vram_bytes() / (1024 * 1024)) as u64;
+            }
+            if weights_mb == 0.0
+                && let Ok(bg) = state.backend_engine.lock()
+                && let Some(ref be) = *bg
+            {
+                let st = be.stats();
+                weights_mb = st.weights_bytes as f64 / (1024.0 * 1024.0);
+                kv_cache_mb = st.active_kv_bytes as f64 / (1024.0 * 1024.0);
+                vram_mb = (st.weights_bytes.saturating_add(st.active_kv_bytes)) / (1024 * 1024);
             }
             if weights_mb == 0.0
                 && let Ok(cq) = state.cpu_q4_engine.lock()

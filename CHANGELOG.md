@@ -2,6 +2,42 @@
 
 All notable changes to Oktin are documented here, separated into **Added** (new features) and **Fixed** (bug fixes, security hardening, thermal/stability fixes, and cleanup).
 
+## [Unreleased]
+
+### Fixed
+
+- **ROCm `doctor` text & Windows wheel SDK archiver (thanks `@mhndayesh`, #54):** `oktin doctor` no longer reports "NVIDIA GPU detected, use `--features cuda`" on AMD builds (it now distinguishes `gfx*` GPUs, reports `--features rocm`, and shows HIP-runtime detection in the ROCm line), and `crates/oktin-rocm/build.rs` also looks for `llvm-ar.exe` under `<root>\lib\llvm\bin\` (ROCm wheel SDK layout). Not yet verified on AMD hardware.
+- **ROCm `--features rocm` build, `cmd_up` GPU gate & Q/K/V/O attention bias (thanks `@mhndayesh`, #54):** Fixed 12 API-drift compile errors in `crates/oktin-daemon/src/rocm_loader.rs` (`TensorDtype`, `weights_slice()`, self-contained `f16_bits_to_f32()`, `Option<usize>` `head_dim`, `u32`→`usize` casts) and moved pure-Rust loader helpers out of `#![cfg(feature = "rocm")]` with unit tests so default CI guards against future drift; changed `cmd_up` in `crates/oktin-daemon/src/main.rs` from `not(feature = "cuda")` to `not(any(feature = "cuda", feature = "rocm"))` so `--features rocm` honors `--device gpu`/`auto`; and added optional `q_bias`/`k_bias`/`v_bias`/`o_bias` support in `RocmTransformerLayer` and `RocmTransformerModel::forward_token()` (needed for Qwen2-family models). Verified coherent `Qwen2.5-0.5B-Instruct` output on RX 9070 XT (`gfx1201`).
+- **ROCm VRAM-resident decode path, `MemoryStats` wiring & warning cleanup (thanks `@mhndayesh`, #54):** Moved ROCm norms, biases, KV cache (`d_k_caches`/`d_v_caches` with on-device `oktin_hip_memcpy_d2d` growth), and pre-allocated decode scratch (`RocmDecodeScratch`) onto VRAM so `RocmTransformerModel::forward_token()` runs entirely on-device with 1 H2D embed upload, 1 `hipDeviceSynchronize`, and 1 D2H logits download per token (down from ~250 sync/alloc round-trips per token); cached `warpSize` in `oktin_hip_q4_g64_gemv` / `oktin_hip_bf16_gemv`; extended `run_live_hip_parity()` to 8 live HIP ops (adding `rope_apply` and `gqa_attention_kv`); wired `state.backend_engine` into `Method::MemoryStats`, `Method::SessionClear`, and `Method::Trim` so `oktin bench --json` reports real ROCm `weights_mb`, `kv_cache_mb`, and `vram_mb`; and silenced the `unused_mut` warning in `main.rs` on `--features rocm` builds. Live RX 9070 XT benchmark re-run pending on #54.
+
+## [0.1.4.1] - 2026-12-29
+
+### Added
+
+- **ROCm Daemon Dispatch & Live HIP Parity (`oktin-rocm`, `oktin-daemon`, #65):**
+  - Added `crates/oktin-daemon/src/rocm_loader.rs` (`#[cfg(feature = "rocm")]`) to pack SafeTensors weights into the `Q4_G64` layout expected by `backends/rocm/q4_gemv.hip` and load `RocmTransformerModel` into `state.backend_engine`; `dispatch.rs` calls `be.trim()` before `be.prefill(token_ids)`.
+  - Bound `oktin_hip_swiglu_silu_mul`, `oktin_hip_add_inplace_f32`, `oktin_hip_argmax_sample`, and `oktin_hip_rep_penalty` in `crates/oktin-rocm/src/lib.rs`, and added `run_live_hip_parity()` (6 live HIP kernels vs CPU reference, tolerance `1e-4`), invoked by `oktin parity --all-backends` on `--features rocm` builds.
+  - Added `detect_active_gpu_banner()` in `crates/oktin-daemon/src/main.rs` (CUDA then ROCm) to report the real active AMD GPU and free VRAM in the startup banner, removed the obsolete `rocm_dispatch_unwired` warning, and added an explicit `gpu_fallback_to_cpu` warning if `--device gpu` falls back with no GPU engine loaded.
+  - *Honesty note:* verified via `cargo fmt`, `cargo clippy` (default & `--features cuda,nvrtc`), and `cargo test --locked --workspace` on an RTX 3050 host; live AMD `--features rocm` daemon verification is pending on Issue #54 (`@mhndayesh`, RX 9070 XT `gfx1201`).
+
+### Fixed
+
+- **`oktin-edge` usage parsing, `stream` flag & IPC error handling (#72, thanks `@brianluby`):**
+  - Added `parse_done_usage()` to slice the nested `"usage"` object at all six `done` sites so API responses and tenant metering no longer silently report `0` / `$0.00`.
+  - Added `parse_top_level_bool()` so a nested `"stream":true` inside a chat message can no longer spoof top-level `"stream":false` on `/v1/chat/completions` or `/v1/messages`.
+  - Buffered routes now return `HTTP 502` and SSE routes emit an `api_error` event (`+ [DONE]` on OpenAI) when the daemon IPC stream fails or closes before `done`/`error`/`cancelled`.
+- **`oktin-edge` DNS-rebind `Host` guard & `/v1/embeddings` input cap (#73, #78, thanks `@brianluby`):**
+  - Added `is_loopback_host()` validation in no-auth loopback mode (blocking rebound non-loopback `Host` headers and missing `Host` with `403`, plus strict digit-only port validation for bracketed `[::1]:port`).
+  - Capped `/v1/embeddings` input arrays at `MAX_EMBED_INPUTS = 2048` with `HTTP 400` before IPC work.
+  - Updated `spawn_embed_daemon` mock in `edge_hardening_regression.rs` to return `format_delta` + `format_done` on `Method::InferStream` (#78).
+- **`oktin-hw` unknown-RAM sentinel overflow (#74, thanks `@brianluby`):**
+  - Used `saturating_mul` for `avail_ram_mb * 4` (`governor.rs`) and `base_ram * 92` (`lib.rs`) so unreadable `/proc/meminfo` (`u64::MAX`) no longer panics/aborts in containers or wraps in release builds.
+- **Release CI & Docs Hygiene (#67, #68, #70, #78):**
+  - Added `timeout-minutes: 15` and `continue-on-error` for `macos-latest` in `.github/workflows/release-assets.yml` so stalled macOS runners never block Linux/Windows release assets.
+  - Aligned GitHub Actions updates via `dev`: `actions/labeler@v7`, matched `actions/upload-artifact@v7` + `actions/download-artifact@v7`, and kept `dtolnay/rust-toolchain@1.101` pinned (reverted nonexistent `1.120`).
+  - Added `contrib.rocks` ~72h CDN cache note in `README.md` and synced docs for ROCm dispatch/parity.
+  - *SemVer note:* `Cargo.toml` crate version remains `0.1.4` because Cargo/SemVer requires three-component versions (`MAJOR.MINOR.PATCH`); `v0.1.4.1` is the patch release tag.
+
 ## [0.1.4] - 2026-12-28
 
 ### Added

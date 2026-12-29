@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing release tag to build and attach pre-built binaries to
         required: false
-        default: v0.1.4
+        default: v0.1.4.1
         type: string
 
 permissions:
@@ -18,6 +18,8 @@ jobs:
   build:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     env:
       SOURCE_DATE_EPOCH: "1700000000"
     strategy:
@@ -106,7 +108,7 @@ jobs:
           Copy-Item target/release/oktin.exe, target/release/oktin-edge.exe, LICENSE, NOTICE stage/
           Compress-Archive -Path stage/* -DestinationPath "dist/${{ matrix.asset }}" -Force
           Remove-Item -Recurse -Force stage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: asset-${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -136,7 +138,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.101
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
