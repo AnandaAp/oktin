@@ -165,14 +165,49 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             }
         }
         Method::InferStream => {
-            let prompt = req.prompt.as_deref().unwrap_or("");
-            if prompt.is_empty() {
+            let raw_prompt = req.prompt.as_deref().unwrap_or("");
+            if raw_prompt.is_empty() {
                 let _ = write_ndjson_line(
                     writer,
                     &format_error(&req.id, "missing_prompt", "prompt is required"),
                 );
                 return;
             }
+
+            struct ZeroizeStringGuard(Option<String>, bool);
+            impl Drop for ZeroizeStringGuard {
+                #[inline(never)]
+                fn drop(&mut self) {
+                    if self.1
+                        && let Some(ref mut buf) = self.0
+                    {
+                        // SAFETY: zeroizing all UTF-8 bytes to 0x00 keeps valid UTF-8 before drop.
+                        unsafe { oktin_protocol::zeroize_bytes(buf.as_bytes_mut()) };
+                    }
+                }
+            }
+            let zdr_zeroize = state.zdr.mode != ZdrMode::Standard;
+            let _shed_prompt_guard = if state.shed_noise {
+                let (shed_out, stats) = crate::noise_shed::shed_noise(raw_prompt);
+                if std::env::var("OKTIN_LOAD_TIMING").ok().as_deref() == Some("1") {
+                    oktin_log!(
+                        LogLevel::Info,
+                        "oktin-daemon",
+                        "noise_shed",
+                        "shed_spans={} bytes_before={} bytes_after={}",
+                        stats.shed_spans,
+                        stats.bytes_before,
+                        stats.bytes_after
+                    );
+                }
+                match shed_out {
+                    std::borrow::Cow::Owned(s) => ZeroizeStringGuard(Some(s), zdr_zeroize),
+                    std::borrow::Cow::Borrowed(_) => ZeroizeStringGuard(None, false),
+                }
+            } else {
+                ZeroizeStringGuard(None, false)
+            };
+            let prompt: &str = _shed_prompt_guard.0.as_deref().unwrap_or(raw_prompt);
 
             let cancel_flag = state.register_request(&req.id);
             let started = Instant::now();
@@ -229,7 +264,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     // Already formatted as multi-turn chat prompt; do not double-wrap.
                     tok.encode_with_special(prompt)
                 } else {
-                    let formatted = if tok.has_special_tokens("<|im_start|>", "<|im_end|>") {
+                    let mut formatted = if tok.has_special_tokens("<|im_start|>", "<|im_end|>") {
                         if let Some(s) = sys {
                             format!(
                                 "<|im_start|>system\n{s}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
@@ -268,7 +303,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     } else {
                         prompt.to_string()
                     };
-                    tok.encode_with_special(&formatted)
+                    let ids = tok.encode_with_special(&formatted);
+                    if zdr_zeroize {
+                        // SAFETY: zeroizing all bytes to 0x00 keeps valid UTF-8 before drop.
+                        unsafe { oktin_protocol::zeroize_bytes(formatted.as_bytes_mut()) };
+                    }
+                    ids
                 }
             } else if let Some(s) = sys {
                 tokenize_words(&format!("{s}\n\n{prompt}"))
@@ -649,13 +689,13 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     let mut cancelled = false;
                     let max_new = ce.sampling.max_tokens.clamp(1, 2048);
                     #[cfg(feature = "vision")]
-                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> = if let Some(raw) =
-                        req.prompt.as_deref()
-                        && let Some(start) = raw.find("[image:data:image/")
-                        && let Some(end_rel) = raw[start..].find(']')
+                    let vis_prefix: Option<(Vec<f32>, Vec<u32>)> = if let Some(start) =
+                        prompt.find("[image:data:image/")
+                        && let Some(end_rel) = prompt[start..].find(']')
                         && let Some(loader) = state.model.as_ref()
                         && oktin_core::vision::VisionProjector::is_vision_loader(loader.as_ref())
                     {
+                        let raw = prompt;
                         let uri = &raw[start + 7..start + end_rel];
                         let zeroize = state.zdr.mode != ZdrMode::Standard;
                         let vp = match oktin_core::vision::VisionProjector::from_loader(

@@ -173,6 +173,27 @@ pub fn zeroize_u32(buf: &mut [u32]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// FNV-1a 64-bit offset basis (`0xcbf29ce484222325`).
+pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime (`0x0100000001b3`).
+pub const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Updates a running FNV-1a 64-bit hash with `bytes`.
+#[inline]
+pub fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+/// Computes the FNV-1a 64-bit hash of `bytes`.
+#[inline]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
+}
+
 /// Statistics accumulated during speculative decoding verification rounds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SpeculativeStats {
@@ -935,5 +956,14 @@ mod tests {
             assert!(!ema.should_draft());
         }
         assert!(ema.should_draft());
+    }
+
+    #[test]
+    fn test_fnv1a_64_vectors_and_incremental_update() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+        let h1 = fnv1a_64_update(FNV1A_64_OFFSET_BASIS, b"foo");
+        let h2 = fnv1a_64_update(h1, b"bar");
+        assert_eq!(h2, fnv1a_64(b"foobar"));
     }
 }

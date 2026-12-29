@@ -1,5 +1,6 @@
 pub mod calibrate;
 pub mod cuda_loader;
+pub mod noise_shed;
 pub mod profiles;
 
 use oktin_core::{CoreError, TransformerEngine};
@@ -69,6 +70,7 @@ pub struct DaemonState {
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
+    pub shed_noise: bool,
     pub load_ms: AtomicU64,
 }
 
@@ -143,6 +145,7 @@ impl DaemonState {
             profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
+            shed_noise: false,
             load_ms: AtomicU64::new(0),
         }
     }

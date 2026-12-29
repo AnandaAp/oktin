@@ -115,6 +115,8 @@ fn cmd_up(args: &[String]) {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(4);
     let speculative_ngram = args.iter().any(|a| a == "--speculative-ngram");
+    let shed_noise = args.iter().any(|a| a == "--shed-noise")
+        || env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
     let serve_value_flags = [
         "--socket",
         "--model",
@@ -308,6 +310,7 @@ fn cmd_up(args: &[String]) {
 
     let mut raw_state = DaemonState::with_loader(profile, model, tokenizer, model_name);
     raw_state.set_zdr_policy(zdr);
+    raw_state.shed_noise = shed_noise;
     raw_state
         .speculative_ngram
         .store(speculative_ngram, std::sync::atomic::Ordering::SeqCst);
@@ -935,6 +938,9 @@ fn ensure_daemon_running(
     if env::var("OKTIN_SPECULATIVE_NGRAM").ok().as_deref() == Some("1") {
         cmd.arg("--speculative-ngram");
     }
+    if env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1") {
+        cmd.arg("--shed-noise");
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
@@ -1296,6 +1302,11 @@ fn cmd_run(args: &[String]) {
             "--speculative-ngram" => {
                 // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
                 unsafe { std::env::set_var("OKTIN_SPECULATIVE_NGRAM", "1") };
+                continue;
+            }
+            "--shed-noise" => {
+                // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+                unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };
                 continue;
             }
             _ if arg.starts_with("--ctx=") => {

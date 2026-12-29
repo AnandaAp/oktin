@@ -261,6 +261,10 @@ pub fn cmd_bench(
         parse_flag_value(args, "--prompt").unwrap_or_else(|| DEFAULT_BENCH_PROMPT.to_string());
     let prefix_hit = parse_prefix_hit_flag(args);
     let as_json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--shed-noise") {
+        // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+        unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };
+    }
 
     let show_progress = !as_json;
     let mut existing_client: Option<IpcClient> = None;

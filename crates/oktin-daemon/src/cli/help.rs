@@ -59,6 +59,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --draft-model <path>   Optional draft model for speculative decoding\n\
                --speculative-k <n>    Draft lookahead token count (1-8, default: 4)\n\
                --speculative-ngram    Opt-in suffix n-gram self-speculation (greedy only)\n\
+               --shed-noise           Opt-in pre-tokenize noise shedding\n\
                --socket <path>        Override Unix domain socket / IPC endpoint\n\
                --no-cache             Disable .oktin Q4 mmap cache\n\
                --verify-cache         Verify full payload FNV-1a checksum on .oktin open\n\
@@ -86,6 +87,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --socket <path>                     Override IPC socket path\n\
                --verify-cache                      Verify full .oktin checksum on open\n\
                --speculative-ngram                 Opt-in suffix n-gram self-speculation (greedy only)\n\
+               --shed-noise                        Opt-in pre-tokenize noise shedding\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
                --allow-kv-spill                    Permit disk .kv spill (standard mode only)\n\
                --allow-runs-log                    Permit runs.jsonl receipt log (standard mode only)\n\
@@ -270,6 +272,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\
                --prompt <text>     Custom benchmark prompt\n\
+               --shed-noise        Opt-in pre-tokenize noise shedding\n\
                --socket <path>     Override IPC socket path\n\
                --json              Emit machine-readable JSON receipt\n\
                -h, --help          Show this help"
