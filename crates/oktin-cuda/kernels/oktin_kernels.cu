@@ -4652,6 +4652,197 @@ __global__ void kernel_gqa_attention_kv_bf16_flash_batch(
     }
 }
 
+__global__ void kernel_gqa_attention_kv_bf16_flash_batch_hd128_q4(
+    const float* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    float* __restrict__ out,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    float scale,
+    int use_vec16
+) {
+    constexpr int TILE_Q = 4;
+    constexpr int TILE_KV = 32;
+    constexpr int NUM_WARPS = 8;
+    constexpr int BLOCK_THREADS = 256;
+    constexpr int HD = 128;
+    constexpr int ITEMS = 4;      // HD / 32
+    constexpr int ROWS_PER_WARP = TILE_KV / NUM_WARPS; // 4
+
+    int h = blockIdx.x;
+    int m0 = blockIdx.y * TILE_Q;
+    if (h >= num_heads || m0 >= batch_m) return;
+
+    int valid_q = min(TILE_Q, batch_m - m0);
+    int max_seq_len = start_pos + m0 + valid_q;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int kv_group = num_heads / num_kv_heads;
+    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int q_dim = num_heads * HD;
+    int kv_stride = num_kv_heads * HD;
+
+    float q_reg[TILE_Q][ITEMS];
+    float acc[TILE_Q][ITEMS];
+    float max_w[TILE_Q];
+    float sum_w[TILE_Q];
+    #pragma unroll
+    for (int ql = 0; ql < TILE_Q; ++ql) {
+        max_w[ql] = -1e30f;
+        sum_w[ql] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < ITEMS; ++i) {
+            acc[ql][i] = 0.0f;
+        }
+        if (ql < valid_q) {
+            const float* q_head = q + (size_t)(m0 + ql) * q_dim + (size_t)h * HD;
+            #pragma unroll
+            for (int i = 0; i < ITEMS; ++i) {
+                q_reg[ql][i] = __ldg(&q_head[lane + i * 32]);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < ITEMS; ++i) {
+                q_reg[ql][i] = 0.0f;
+            }
+        }
+    }
+
+    // SMEM budget: 8192 + 8192 + 128 + 128 + 4096 = 20,736 B (~20.25 KB <= 48 KB)
+    __shared__ __align__(16) __nv_bfloat16 s_k[TILE_KV][HD];
+    __shared__ __align__(16) __nv_bfloat16 s_v[TILE_KV][HD];
+    __shared__ float s_max[TILE_Q][NUM_WARPS];
+    __shared__ float s_sum[TILE_Q][NUM_WARPS];
+    __shared__ float s_acc[NUM_WARPS][HD];
+
+    for (int t0 = 0; t0 < max_seq_len; t0 += TILE_KV) {
+        int tile_len = min(TILE_KV, max_seq_len - t0);
+        if (use_vec16) {
+            // 16 uint4s per row (16 * 8 BF16 = 128 BF16 = 256 bytes)
+            int total_vec = tile_len * 16;
+            for (int v = tid; v < total_vec; v += BLOCK_THREADS) {
+                int row = v >> 4;
+                int col = (v & 15) << 3;
+                size_t base = (size_t)(t0 + row) * kv_stride + (size_t)kv_h * HD + col;
+                *reinterpret_cast<uint4*>(&s_k[row][col]) =
+                    __ldg(reinterpret_cast<const uint4*>(&k_cache[base]));
+                *reinterpret_cast<uint4*>(&s_v[row][col]) =
+                    __ldg(reinterpret_cast<const uint4*>(&v_cache[base]));
+            }
+        } else {
+            int total_el = tile_len * HD;
+            for (int idx = tid; idx < total_el; idx += BLOCK_THREADS) {
+                int row = idx / HD;
+                int col = idx % HD;
+                size_t base = (size_t)(t0 + row) * kv_stride + (size_t)kv_h * HD + col;
+                s_k[row][col] = __ldg(&k_cache[base]);
+                s_v[row][col] = __ldg(&v_cache[base]);
+            }
+        }
+        __syncthreads();
+
+        // Compute per-query tile scores and rescale ONCE per tile
+        #pragma unroll
+        for (int ql = 0; ql < TILE_Q; ++ql) {
+            if (ql < valid_q) {
+                int m = m0 + ql;
+                int causal_limit = start_pos + m;
+                float sc[ROWS_PER_WARP];
+                int row_idx[ROWS_PER_WARP];
+                int rc = 0;
+                float tile_max = -1e30f;
+
+                #pragma unroll
+                for (int ri = 0; ri < ROWS_PER_WARP; ++ri) {
+                    int r = warp_id + ri * NUM_WARPS;
+                    if (r < tile_len && (t0 + r) <= causal_limit) {
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < ITEMS; ++i) {
+                            dot = fmaf(q_reg[ql][i], oktin_bf16_to_f32(s_k[r][lane + i * 32]), dot);
+                        }
+                        #pragma unroll
+                        for (int offset = 16; offset > 0; offset >>= 1) {
+                            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+                        }
+                        float score = dot * scale;
+                        sc[rc] = score;
+                        row_idx[rc] = r;
+                        if (score > tile_max) tile_max = score;
+                        rc++;
+                    }
+                }
+
+                if (rc > 0) {
+                    float new_max = fmaxf(max_w[ql], tile_max);
+                    float exp_old = (sum_w[ql] > 0.0f) ? __expf(max_w[ql] - new_max) : 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < ITEMS; ++i) {
+                        acc[ql][i] *= exp_old;
+                    }
+                    float tile_sum = sum_w[ql] * exp_old;
+                    for (int k = 0; k < rc; ++k) {
+                        float w = __expf(sc[k] - new_max);
+                        tile_sum += w;
+                        int r = row_idx[k];
+                        #pragma unroll
+                        for (int i = 0; i < ITEMS; ++i) {
+                            acc[ql][i] = fmaf(w, oktin_bf16_to_f32(s_v[r][lane + i * 32]), acc[ql][i]);
+                        }
+                    }
+                    sum_w[ql] = tile_sum;
+                    max_w[ql] = new_max;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int ql = 0; ql < TILE_Q; ++ql) {
+            s_max[ql][warp_id] = max_w[ql];
+            s_sum[ql][warp_id] = sum_w[ql];
+        }
+    }
+
+    // Sequential cross-warp reduction reusing s_acc[8][128]
+    for (int ql = 0; ql < valid_q; ++ql) {
+        #pragma unroll
+        for (int i = 0; i < ITEMS; ++i) {
+            s_acc[warp_id][lane + i * 32] = acc[ql][i];
+        }
+        __syncthreads(); // unconditional (all 256 threads)
+
+        if (tid < HD) {
+            float g_max = -1e30f;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                if (s_sum[ql][w] > 0.0f && s_max[ql][w] > g_max) {
+                    g_max = s_max[ql][w];
+                }
+            }
+            float g_sum = 0.0f;
+            float g_acc = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                if (s_sum[ql][w] > 0.0f) {
+                    float alpha = __expf(s_max[ql][w] - g_max);
+                    g_sum += s_sum[ql][w] * alpha;
+                    g_acc += s_acc[w][tid] * alpha;
+                }
+            }
+            int m = m0 + ql;
+            out[(size_t)m * q_dim + (size_t)h * HD + tid] = (g_sum > 0.0f) ? (g_acc / g_sum) : 0.0f;
+        }
+        __syncthreads(); // unconditional (outside if (tid < HD))
+    }
+}
+
 int oktin_gqa_attention_kv_bf16_flash_batch(
     const float* d_q,
     const void* d_k_cache_bf16,
@@ -4660,8 +4851,23 @@ int oktin_gqa_attention_kv_bf16_flash_batch(
     int batch_m, int start_pos,
     int num_heads, int num_kv_heads, int head_dim, float scale
 ) {
-    if (batch_m <= 0) return 0;
+    if (batch_m == 0) return 0;
+    if (batch_m < 0) return -1;
     if (head_dim <= 0 || head_dim > 256) return -1;
+    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 || start_pos < 0) return -1;
+    if (!d_q || !d_k_cache_bf16 || !d_v_cache_bf16 || !d_out) return -1;
+    if (head_dim == 128) {
+        int aligned_16 = (((uintptr_t)d_k_cache_bf16 & 15u) == 0u)
+                      && (((uintptr_t)d_v_cache_bf16 & 15u) == 0u);
+        dim3 grid(num_heads, (batch_m + 3) / 4);
+        kernel_gqa_attention_kv_bf16_flash_batch_hd128_q4<<<grid, 256, 0, decode_stream()>>>(
+            d_q,
+            (const __nv_bfloat16*)d_k_cache_bf16,
+            (const __nv_bfloat16*)d_v_cache_bf16,
+            d_out, batch_m, start_pos, num_heads, num_kv_heads, scale, aligned_16
+        );
+        return (int)cudaGetLastError();
+    }
     dim3 grid(num_heads, batch_m);
     kernel_gqa_attention_kv_bf16_flash_batch<<<grid, 256, 0, decode_stream()>>>(
         d_q,
