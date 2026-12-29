@@ -1318,8 +1318,12 @@ int oktin_swiglu_silu_mul_quantize_q8_g64_batch(
     int batch_m,
     int n
 ) {
+    if (batch_m <= 0 || n <= 0) return 0;
+    if (!d_gate || !d_up || !d_out_pairs || !d_out_scales || !d_out_bias) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((n & 63) != 0) return (int)cudaErrorInvalidValue;
     int n_groups = n >> 6;
-    if (n_groups <= 0 || batch_m <= 0) return 0;
     dim3 grid(n_groups, batch_m);
     kernel_swiglu_silu_mul_quantize_q8_g64_batch<<<grid, 64, 0, decode_stream()>>>(
         d_gate, d_up, (int2*)d_out_pairs, d_out_scales, d_out_bias, batch_m, n_groups

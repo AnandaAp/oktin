@@ -904,7 +904,7 @@ int oktin_mini_blas_q4_dp4a_prefill(
                 if ((maj * 10 + min) >= 75) {
                     cudaFuncAttributes attr{};
                     if (cudaFuncGetAttributes(&attr, kernel_mini_blas_q4_wmma_prefill) == cudaSuccess) {
-                        st = (attr.binaryVersion >= 75) ? 2 : 1;
+                        st = (attr.binaryVersion >= 75 && attr.ptxVersion >= 75) ? 2 : 1;
                         if (st == 2) {
                             (void)cudaFuncSetAttribute(
                                 kernel_mini_blas_q4_wmma_prefill,
