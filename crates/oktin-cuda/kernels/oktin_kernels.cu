@@ -5863,7 +5863,9 @@ int oktin_gqa_attention_kv_k8v4_splitk_g(
         );
     }
     int gqa_ratio = num_heads / num_kv_heads;
-    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= 32) {
+    int min_ctas = oktin_cuda_sm_count() / 2;
+    if (min_ctas < 32) min_ctas = 32;
+    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= min_ctas) {
         dim3 grid((unsigned)num_kv_heads, (unsigned)split_k);
         kernel_gqa_attention_kv_splitk_gqa_hd128<true><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
@@ -5914,7 +5916,9 @@ int oktin_gqa_attention_kv_k8v4_q8_splitk_g(
         );
     }
     int gqa_ratio = num_heads / num_kv_heads;
-    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= 32) {
+    int min_ctas = oktin_cuda_sm_count() / 2;
+    if (min_ctas < 32) min_ctas = 32;
+    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= min_ctas) {
         dim3 grid((unsigned)num_kv_heads, (unsigned)split_k);
         kernel_gqa_attention_kv_splitk_gqa_hd128<true><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
@@ -5962,7 +5966,9 @@ int oktin_gqa_attention_kv_q8_splitk_g(
         );
     }
     int gqa_ratio = num_heads / num_kv_heads;
-    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= 32) {
+    int min_ctas = oktin_cuda_sm_count() / 2;
+    if (min_ctas < 32) min_ctas = 32;
+    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= min_ctas) {
         dim3 grid((unsigned)num_kv_heads, (unsigned)split_k);
         kernel_gqa_attention_kv_splitk_gqa_hd128<false><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -6013,7 +6019,9 @@ int oktin_gqa_attention_kv_q8_q8_splitk_g(
         );
     }
     int gqa_ratio = num_heads / num_kv_heads;
-    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= 32) {
+    int min_ctas = oktin_cuda_sm_count() / 2;
+    if (min_ctas < 32) min_ctas = 32;
+    if (gqa_ratio >= 2 && gqa_ratio <= 8 && (num_kv_heads * split_k) >= min_ctas) {
         dim3 grid((unsigned)num_kv_heads, (unsigned)split_k);
         kernel_gqa_attention_kv_splitk_gqa_hd128<false><<<grid, 256, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q8, d_k_scales, d_v_scales,
@@ -6576,14 +6584,29 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
 
 template <bool IS_K8V4>
 static bool oktin_hmma_fa2_available() {
-    static std::atomic<int> state{0}; // 0=unchecked, 1=unavailable, 2=available
-    int s = state.load(std::memory_order_relaxed);
+    static std::atomic<int> state[16]{}; // 0=unchecked, 1=unavailable, 2=available
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    int s = state[dev].load(std::memory_order_acquire);
     if (s != 0) return s == 2;
-    cudaFuncAttributes attr{};
-    bool ok = (cudaFuncGetAttributes(&attr, kernel_gqa_attention_kv_hmma_fa2_hd128<IS_K8V4>) == cudaSuccess)
-        && attr.binaryVersion >= 80
-        && attr.ptxVersion >= 80;
-    state.store(ok ? 2 : 1, std::memory_order_relaxed);
+    int maj = 0, min = 0;
+    bool ok = false;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess
+        && cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess
+        && (maj * 10 + min) >= 80) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, kernel_gqa_attention_kv_hmma_fa2_hd128<IS_K8V4>) == cudaSuccess) {
+            ok = (attr.binaryVersion >= 80 && attr.ptxVersion >= 80);
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+    state[dev].store(ok ? 2 : 1, std::memory_order_release);
     return ok;
 }
 
@@ -7002,16 +7025,18 @@ __global__ void kernel_quantize_bf16_to_q4_g64_ieee(
         if (av > amax) amax = av;
     }
 
-    float scale = (amax > 0.0f) ? __fdiv_rn(amax, 7.0f) : 0.0f;
+    // Match CPU oktin-quant (quantize_group64_scalar/avx2):
+    // round-half-away-from-zero (roundf) and zero-group raw_scale=1.0 with 1e-30 floor.
+    float scale = (amax > 0.0f) ? fmaxf(__fdiv_rn(amax, 7.0f), 1e-30f) : 1.0f;
     out_scales[g] = oktin_f32_to_bf16(scale);
-    float eff_scale = oktin_bf16_to_f32(out_scales[g]);
-    float inv = (eff_scale > 0.0f) ? __fdiv_rn(1.0f, eff_scale) : 0.0f;
+    float eff_scale = fmaxf(oktin_bf16_to_f32(out_scales[g]), 1e-30f);
+    float inv = __fdiv_rn(1.0f, eff_scale);
 
     uint8_t* dst = out_q4 + g * 32;
     #pragma unroll
     for (int i = 0; i < 32; ++i) {
-        float q0 = rintf(vals[i * 2] * inv);
-        float q1 = rintf(vals[i * 2 + 1] * inv);
+        float q0 = roundf(vals[i * 2] * inv);
+        float q1 = roundf(vals[i * 2 + 1] * inv);
         int i0 = (int)fmaxf(-8.0f, fminf(7.0f, q0)) + 8;
         int i1 = (int)fmaxf(-8.0f, fminf(7.0f, q1)) + 8;
         dst[i] = (uint8_t)((i0 & 0x0F) | ((i1 & 0x0F) << 4));

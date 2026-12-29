@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
-    /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to `PREFILL_CHUNK` (256) prompt tokens.
+    /// True batched GPU prefill: reads every layer's weights ONCE per chunk (up to `256`, or `512` on `sm_80+` when VRAM permits).
     pub(super) fn prefill_batch_gpu(
         &mut self,
         tokens: &[u32],
