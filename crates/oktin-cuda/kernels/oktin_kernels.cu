@@ -87,10 +87,6 @@ int oktin_cuda_device_count() {
     return count;
 }
 
-int oktin_cuda_mem_info(size_t* free_bytes, size_t* total_bytes) {
-    return (int)cudaMemGetInfo(free_bytes, total_bytes);
-}
-
 int oktin_cuda_malloc(void** dev_ptr, size_t bytes) {
     return (int)cudaMalloc(dev_ptr, bytes);
 }
@@ -874,26 +870,6 @@ int oktin_add_inplace_f32(float* d_a, const float* d_b, int n) {
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     kernel_add_inplace_f32<<<blocks, threads, 0, decode_stream()>>>(d_a, d_b, n);
-    return (int)cudaGetLastError();
-}
-
-// 10. kv_append_f32: copy src[0..kv_dim] into cache[pos * kv_dim .. (pos+1) * kv_dim]
-__global__ void kernel_kv_append_f32(
-    float* __restrict__ cache,
-    const float* __restrict__ src,
-    int pos,
-    int kv_dim
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < kv_dim) {
-        cache[(size_t)pos * kv_dim + i] = src[i];
-    }
-}
-
-int oktin_kv_append_f32(float* d_cache, const float* d_src, int pos, int kv_dim) {
-    int threads = 256;
-    int blocks = (kv_dim + threads - 1) / threads;
-    kernel_kv_append_f32<<<blocks, threads, 0, decode_stream()>>>(d_cache, d_src, pos, kv_dim);
     return (int)cudaGetLastError();
 }
 
@@ -1843,68 +1819,6 @@ int oktin_embed_lookup_q4_g(
     int blocks = (hidden + threads - 1) / threads;
     kernel_embed_lookup_q4_g<<<blocks, threads, 0, decode_stream()>>>(
         d_table_q4, (const __nv_bfloat16*)d_scales_bf16, d_params, vocab, hidden, d_out
-    );
-    return (int)cudaGetLastError();
-}
-
-__global__ void kernel_rope_apply_g(
-    float* __restrict__ vec,
-    int num_heads,
-    int head_dim,
-    const int* __restrict__ d_params,
-    float theta
-) {
-    int h = blockIdx.x;
-    int idx = threadIdx.x;
-    int half = head_dim / 2;
-    if (h >= num_heads || idx >= half) return;
-
-    int pos = d_params[1];
-    float* head_ptr = vec + (size_t)h * head_dim;
-    float freq = 1.0f / powf(theta, (2.0f * (float)idx) / (float)head_dim);
-    float angle = (float)pos * freq;
-    float cos_a = cosf(angle);
-    float sin_a = sinf(angle);
-
-    float x0 = head_ptr[idx];
-    float x1 = head_ptr[idx + half];
-    head_ptr[idx] = x0 * cos_a - x1 * sin_a;
-    head_ptr[idx + half] = x1 * cos_a + x0 * sin_a;
-}
-
-int oktin_rope_apply_g(
-    float* d_vec,
-    int num_heads,
-    int head_dim,
-    const int* d_params,
-    float theta
-) {
-    int half = head_dim / 2;
-    if (half <= 0) return 0;
-    kernel_rope_apply_g<<<num_heads, half, 0, decode_stream()>>>(
-        d_vec, num_heads, head_dim, d_params, theta
-    );
-    return (int)cudaGetLastError();
-}
-
-__global__ void kernel_kv_append_bf16_g(
-    __nv_bfloat16* __restrict__ cache,
-    const float* __restrict__ src,
-    const int* __restrict__ d_params,
-    int kv_dim
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < kv_dim) {
-        int pos = d_params[1];
-        cache[(size_t)pos * kv_dim + i] = oktin_f32_to_bf16(src[i]);
-    }
-}
-
-int oktin_kv_append_bf16_g(void* d_cache_bf16, const float* d_src, const int* d_params, int kv_dim) {
-    int threads = 256;
-    int blocks = (kv_dim + threads - 1) / threads;
-    kernel_kv_append_bf16_g<<<blocks, threads, 0, decode_stream()>>>(
-        (__nv_bfloat16*)d_cache_bf16, d_src, d_params, kv_dim
     );
     return (int)cudaGetLastError();
 }

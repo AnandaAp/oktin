@@ -311,7 +311,7 @@ fn main() {
         if !cfg!(target_os = "windows") {
             cmd.args([
                 "-Xcompiler",
-                "-fPIC,-Os,-ffunction-sections,-fdata-sections,-fno-exceptions,-fno-rtti",
+                "-fPIC,-Os,-ffunction-sections,-fdata-sections,-fno-exceptions,-fno-rtti,-fvisibility=hidden",
             ]);
         }
         let status = cmd
