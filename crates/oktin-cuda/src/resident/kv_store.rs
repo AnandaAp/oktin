@@ -292,11 +292,17 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
         let mut logits = vec![0.0f32; self.cfg.vocab];
         let bytes = logits.len() * std::mem::size_of::<f32>();
         let rc = unsafe {
-            oktin_cuda_memcpy_d2h(
+            let cp = oktin_cuda_memcpy_d2h_async(
                 logits.as_mut_ptr() as *mut c_void,
                 self.d_logits.as_ptr() as *const c_void,
                 bytes,
-            )
+                self.decode_stream,
+            );
+            if cp != 0 {
+                cp
+            } else {
+                oktin_cuda_stream_sync(self.decode_stream)
+            }
         };
         if rc != 0 {
             return Err(oktin_protocol::EngineError::new(
@@ -323,11 +329,17 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
         let mut logits = vec![0.0f32; self.cfg.vocab];
         let bytes = logits.len() * std::mem::size_of::<f32>();
         let rc = unsafe {
-            oktin_cuda_memcpy_d2h(
+            let cp = oktin_cuda_memcpy_d2h_async(
                 logits.as_mut_ptr() as *mut c_void,
                 self.d_logits.as_ptr() as *const c_void,
                 bytes,
-            )
+                self.decode_stream,
+            );
+            if cp != 0 {
+                cp
+            } else {
+                oktin_cuda_stream_sync(self.decode_stream)
+            }
         };
         if rc != 0 {
             return Err(oktin_protocol::EngineError::new(

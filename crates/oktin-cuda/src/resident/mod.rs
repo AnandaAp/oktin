@@ -2830,6 +2830,488 @@ mod pr_c_tests {
             0
         );
     }
+
+    #[test]
+    fn test_q8_long_ctx_20352_outlier_prefill_and_splitk_parity() {
+        let chk = |rc: i32| assert_eq!(rc, 0, "CUDA error code {rc}");
+
+        // Qwen3-1.7B shape at 20,352-token truncated context (`79 * 256 + 128`) + decode at pos 20,352.
+        let nh = 16usize;
+        let nkv = 8usize;
+        let hd = 128usize;
+        let max_seq = 20480usize;
+        let prefill_seq = 20352usize;
+        let prefill_chunk = 128usize;
+        let prefill_start = prefill_seq - prefill_chunk; // 20224 = 79 * 256
+        let decode_seq = prefill_seq + 1; // 20353
+        let needle_pos = 14321usize;
+        let split_k = 8i32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        // Build post-RoPE outlier distribution: 10x-30x spikes on every 16th channel,
+        // dominant attention sink at pos=0, and sparse high-score needle at pos=14321.
+        let mut h_kq = vec![0i8; max_seq * nkv * hd];
+        let mut h_vq8 = vec![0i8; max_seq * nkv * hd];
+        let mut h_ks = vec![0.02f32; max_seq * nkv];
+        let mut h_vs = vec![0.02f32; max_seq * nkv];
+
+        for t in 0..decode_seq {
+            for kv_h in 0..nkv {
+                let s_idx = t * nkv + kv_h;
+                let base = (t * nkv + kv_h) * hd;
+                if t == 0 {
+                    h_ks[s_idx] = 0.25;
+                    h_vs[s_idx] = 0.12;
+                } else if t == needle_pos {
+                    h_ks[s_idx] = 0.30;
+                    h_vs[s_idx] = 0.18;
+                } else {
+                    h_ks[s_idx] = 0.012 + ((t + kv_h * 7) % 11) as f32 * 0.002;
+                    h_vs[s_idx] = 0.015 + ((t * 3 + kv_h) % 9) as f32 * 0.002;
+                }
+                for d in 0..hd {
+                    let is_outlier = (d & 15) == 0;
+                    let k_val: i32 = if t == 0 {
+                        if is_outlier { 115 } else { ((d as i32 * 7 + kv_h as i32 * 13) % 41) - 20 }
+                    } else if t == needle_pos {
+                        if is_outlier { 125 } else { (((d + kv_h) as i32 * 11) % 61) - 30 }
+                    } else if is_outlier {
+                        (((t * 17 + d * 3 + kv_h * 5) % 199) as i32) - 99
+                    } else {
+                        (((t * 31 + d * 13 + kv_h * 7) % 81) as i32) - 40
+                    };
+                    let v_val: i32 = if t == needle_pos {
+                        if (d & 1) == 0 { 110 } else { -95 }
+                    } else if t == 0 {
+                        if (d & 3) == 0 { -80 } else { 40 }
+                    } else {
+                        (((t * 29 + d * 19 + kv_h * 11) % 121) as i32) - 60
+                    };
+                    h_kq[base + d] = k_val.clamp(-127, 127) as i8;
+                    h_vq8[base + d] = v_val.clamp(-127, 127) as i8;
+                }
+            }
+        }
+
+        let mut h_q_batch = vec![0.0f32; prefill_chunk * nh * hd];
+        for m in 0..prefill_chunk {
+            for h in 0..nh {
+                let base = (m * nh + h) * hd;
+                for d in 0..hd {
+                    let is_outlier = (d & 15) == 0;
+                    let mag = if is_outlier { 1.8 } else { 0.25 };
+                    h_q_batch[base + d] =
+                        (((m * 13 + h * 7 + d * 3) as f32) * 0.17).sin() * mag + if is_outlier { 1.2 } else { 0.0 };
+                }
+            }
+        }
+        let h_q_last = &h_q_batch[(prefill_chunk - 1) * nh * hd..prefill_chunk * nh * hd];
+
+        let d_q_batch = DeviceBuf::upload_bytes(f32_bytes(&h_q_batch)).unwrap();
+        let d_q_last = DeviceBuf::upload_bytes(f32_bytes(h_q_last)).unwrap();
+        let d_kq = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(h_kq.as_ptr() as *const u8, h_kq.len())
+        })
+        .unwrap();
+        let d_vq8 = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(h_vq8.as_ptr() as *const u8, h_vq8.len())
+        })
+        .unwrap();
+        let d_ks = DeviceBuf::upload_bytes(f32_bytes(&h_ks)).unwrap();
+        let d_vs = DeviceBuf::upload_bytes(f32_bytes(&h_vs)).unwrap();
+
+        let d_out_prefill = DeviceBuf::alloc(prefill_chunk * nh * hd * 4).unwrap();
+        let d_out_ref = DeviceBuf::alloc(nh * hd * 4).unwrap();
+        let d_out_sk = DeviceBuf::alloc(nh * hd * 4).unwrap();
+        let d_split_acc = DeviceBuf::alloc(nh * (split_k as usize) * hd * 4).unwrap();
+        let d_split_m = DeviceBuf::alloc(nh * (split_k as usize) * 4).unwrap();
+        let d_split_l = DeviceBuf::alloc(nh * (split_k as usize) * 4).unwrap();
+
+        let groups = (nh * hd) / 64;
+        let d_pairs_ref = DeviceBuf::alloc(groups * 8 * 8).unwrap();
+        let d_scales_ref = DeviceBuf::alloc(groups * 4).unwrap();
+        let d_bias_ref = DeviceBuf::alloc(groups * 4).unwrap();
+        let d_pairs_sk = DeviceBuf::alloc(groups * 8 * 8).unwrap();
+        let d_scales_sk = DeviceBuf::alloc(groups * 4).unwrap();
+        let d_bias_sk = DeviceBuf::alloc(groups * 4).unwrap();
+
+        let cpu_attn_f64 = |q_vec: &[f32], seq_len: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; nh * hd];
+            let kv_group = nh / nkv;
+            for h in 0..nh {
+                let kv_h = h / kv_group;
+                let mut scores = vec![0.0f64; seq_len];
+                let mut max_s = f64::NEG_INFINITY;
+                for t in 0..seq_len {
+                    let ks = h_ks[t * nkv + kv_h] as f64;
+                    let k_base = (t * nkv + kv_h) * hd;
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += (q_vec[h * hd + d] as f64) * (h_kq[k_base + d] as f64);
+                    }
+                    let s = dot * ks * (scale as f64);
+                    scores[t] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_w = 0.0f64;
+                let mut acc = [0.0f64; 128];
+                for t in 0..seq_len {
+                    let w = (scores[t] - max_s).exp();
+                    sum_w += w;
+                    let wv = w * (h_vs[t * nkv + kv_h] as f64);
+                    let v_base = (t * nkv + kv_h) * hd;
+                    for d in 0..hd {
+                        acc[d] += wv * (h_vq8[v_base + d] as f64);
+                    }
+                }
+                for d in 0..hd {
+                    out[h * hd + d] = (acc[d] / sum_w) as f32;
+                }
+            }
+            out
+        };
+
+        // 1. Final 128-token prefill chunk (`start_pos = 20224`, last row `seq_len = 20352`)
+        chk(unsafe {
+            oktin_gqa_attention_kv_q8_batch(
+                d_q_batch.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq8.as_ptr() as *const i8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_out_prefill.as_f32_ptr(),
+                prefill_chunk as i32,
+                prefill_start as i32,
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                scale,
+            )
+        });
+        let prefill_params = [0i32, (prefill_seq - 1) as i32, prefill_seq as i32];
+        let d_prefill_params = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(prefill_params.as_ptr() as *const u8, 12)
+        })
+        .unwrap();
+        chk(unsafe {
+            oktin_gqa_attention_kv_q8_g(
+                d_q_last.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq8.as_ptr() as *const i8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_out_ref.as_f32_ptr(),
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                d_prefill_params.as_ptr() as *const i32,
+                scale,
+            )
+        });
+        chk(unsafe { oktin_cuda_synchronize() });
+
+        let mut h_prefill_all = vec![0.0f32; prefill_chunk * nh * hd];
+        let mut h_ref_20352 = vec![0.0f32; nh * hd];
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                h_prefill_all.as_mut_ptr() as *mut c_void,
+                d_out_prefill.as_ptr(),
+                h_prefill_all.len() * 4,
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                h_ref_20352.as_mut_ptr() as *mut c_void,
+                d_out_ref.as_ptr(),
+                h_ref_20352.len() * 4,
+            )
+        });
+        let h_prefill_last = &h_prefill_all[(prefill_chunk - 1) * nh * hd..prefill_chunk * nh * hd];
+        let cpu_20352 = cpu_attn_f64(h_q_last, prefill_seq);
+
+        let mut max_prefill_vs_gpu = 0.0f32;
+        let mut max_prefill_vs_cpu = 0.0f32;
+        for i in 0..nh * hd {
+            max_prefill_vs_gpu = max_prefill_vs_gpu.max((h_prefill_last[i] - h_ref_20352[i]).abs());
+            max_prefill_vs_cpu = max_prefill_vs_cpu.max((h_prefill_last[i] - cpu_20352[i]).abs());
+        }
+        assert!(
+            max_prefill_vs_gpu <= 1e-3,
+            "q8_batch prefill vs q8_g max_abs_diff={max_prefill_vs_gpu} (> 1e-3)"
+        );
+        assert!(
+            max_prefill_vs_cpu <= 5e-3,
+            "q8_batch prefill vs CPU f64 max_abs_diff={max_prefill_vs_cpu} (> 5e-3)"
+        );
+
+        // 2. Decode at pos=20352 (seq_len=20353, split_k=8): f32 Split-K & fused Q8 Split-K
+        let decode_params = [0i32, (decode_seq - 1) as i32, decode_seq as i32];
+        let d_decode_params = DeviceBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(decode_params.as_ptr() as *const u8, 12)
+        })
+        .unwrap();
+        chk(unsafe {
+            oktin_gqa_attention_kv_q8_g(
+                d_q_last.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq8.as_ptr() as *const i8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_out_ref.as_f32_ptr(),
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                d_decode_params.as_ptr() as *const i32,
+                scale,
+            )
+        });
+        chk(unsafe {
+            oktin_gqa_attention_kv_q8_splitk_g(
+                d_q_last.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq8.as_ptr() as *const i8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_out_sk.as_f32_ptr(),
+                d_split_acc.as_f32_ptr(),
+                d_split_m.as_f32_ptr(),
+                d_split_l.as_f32_ptr(),
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                d_decode_params.as_ptr() as *const i32,
+                scale,
+                split_k,
+            )
+        });
+        chk(unsafe {
+            oktin_gqa_attention_kv_q8_q8_g(
+                d_q_last.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq8.as_ptr() as *const i8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_pairs_ref.as_ptr(),
+                d_scales_ref.as_f32_ptr(),
+                d_bias_ref.as_f32_ptr(),
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                d_decode_params.as_ptr() as *const i32,
+                scale,
+            )
+        });
+        chk(unsafe {
+            oktin_gqa_attention_kv_q8_q8_splitk_g(
+                d_q_last.as_f32_ptr(),
+                d_kq.as_ptr() as *const i8,
+                d_vq8.as_ptr() as *const i8,
+                d_ks.as_f32_ptr(),
+                d_vs.as_f32_ptr(),
+                d_pairs_sk.as_ptr(),
+                d_scales_sk.as_f32_ptr(),
+                d_bias_sk.as_f32_ptr(),
+                d_split_acc.as_f32_ptr(),
+                d_split_m.as_f32_ptr(),
+                d_split_l.as_f32_ptr(),
+                nh as i32,
+                nkv as i32,
+                hd as i32,
+                d_decode_params.as_ptr() as *const i32,
+                scale,
+                split_k,
+            )
+        });
+        chk(unsafe { oktin_cuda_synchronize() });
+
+        let mut h_ref_20353 = vec![0.0f32; nh * hd];
+        let mut h_sk_20353 = vec![0.0f32; nh * hd];
+        let mut sc_ref = vec![0.0f32; groups];
+        let mut sc_sk = vec![0.0f32; groups];
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                h_ref_20353.as_mut_ptr() as *mut c_void,
+                d_out_ref.as_ptr(),
+                h_ref_20353.len() * 4,
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                h_sk_20353.as_mut_ptr() as *mut c_void,
+                d_out_sk.as_ptr(),
+                h_sk_20353.len() * 4,
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                sc_ref.as_mut_ptr() as *mut c_void,
+                d_scales_ref.as_ptr(),
+                groups * 4,
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                sc_sk.as_mut_ptr() as *mut c_void,
+                d_scales_sk.as_ptr(),
+                groups * 4,
+            )
+        });
+
+        let cpu_20353 = cpu_attn_f64(h_q_last, decode_seq);
+        let mut max_sk_vs_gpu = 0.0f32;
+        let mut max_sk_vs_cpu = 0.0f32;
+        for i in 0..nh * hd {
+            max_sk_vs_gpu = max_sk_vs_gpu.max((h_sk_20353[i] - h_ref_20353[i]).abs());
+            max_sk_vs_cpu = max_sk_vs_cpu.max((h_sk_20353[i] - cpu_20353[i]).abs());
+        }
+        assert!(
+            max_sk_vs_gpu <= 1e-3,
+            "q8_splitk_g vs q8_g at seq=20353 max_abs_diff={max_sk_vs_gpu} (> 1e-3)"
+        );
+        assert!(
+            max_sk_vs_cpu <= 5e-3,
+            "q8_splitk_g vs CPU f64 at seq=20353 max_abs_diff={max_sk_vs_cpu} (> 5e-3)"
+        );
+        let mut bi_ref = vec![0.0f32; groups];
+        let mut bi_sk = vec![0.0f32; groups];
+        let mut pairs_ref = vec![0i8; d_pairs_ref.bytes()];
+        let mut pairs_sk = vec![0i8; d_pairs_sk.bytes()];
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                bi_ref.as_mut_ptr() as *mut c_void,
+                d_bias_ref.as_ptr(),
+                groups * 4,
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                bi_sk.as_mut_ptr() as *mut c_void,
+                d_bias_sk.as_ptr(),
+                groups * 4,
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                pairs_ref.as_mut_ptr() as *mut c_void,
+                d_pairs_ref.as_ptr(),
+                pairs_ref.len(),
+            )
+        });
+        chk(unsafe {
+            oktin_cuda_memcpy_d2h(
+                pairs_sk.as_mut_ptr() as *mut c_void,
+                d_pairs_sk.as_ptr(),
+                pairs_sk.len(),
+            )
+        });
+
+        let max_sc_diff = sc_ref
+            .iter()
+            .zip(sc_sk.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_sc_diff <= 1e-3,
+            "q8_q8_splitk_g vs q8_q8_g scale max_abs_diff={max_sc_diff} (> 1e-3)"
+        );
+        for g in 0..groups {
+            assert!(
+                (bi_ref[g] - bi_sk[g]).abs() <= 2e-2 * (1.0 + bi_ref[g].abs()),
+                "q8_q8_splitk_g vs q8_q8_g bias g={g}: ref={} got={}",
+                bi_ref[g],
+                bi_sk[g]
+            );
+        }
+        for i in 0..pairs_ref.len() {
+            let diff = (pairs_ref[i] as i16 - pairs_sk[i] as i16).abs();
+            assert!(
+                diff <= 1,
+                "q8_q8_splitk_g vs q8_q8_g pairs i={i}: ref={} got={}",
+                pairs_ref[i],
+                pairs_sk[i]
+            );
+        }
+
+        // 3. Non-blocking stream argmax readback contract (8 alternating-index iterations)
+        struct TestStreamGuard(*mut c_void);
+        impl Drop for TestStreamGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    oktin_cuda_set_active_stream(std::ptr::null_mut());
+                    if !self.0.is_null() {
+                        let _ = oktin_cuda_stream_sync(self.0);
+                        let _ = oktin_cuda_stream_destroy(self.0);
+                    }
+                }
+            }
+        }
+        let mut raw_stream: *mut c_void = std::ptr::null_mut();
+        chk(unsafe { oktin_cuda_stream_create_detached(&mut raw_stream) });
+        let stream_guard = TestStreamGuard(raw_stream);
+        unsafe {
+            oktin_cuda_set_active_stream(stream_guard.0);
+        }
+
+        let vocab = 151936usize;
+        let d_logits = DeviceBuf::alloc(vocab * 4).unwrap();
+        let d_tmp_vals = DeviceBuf::alloc(1024 * 4).unwrap();
+        let d_tmp_idxs = DeviceBuf::alloc(1024 * 4).unwrap();
+        let d_tok_out = DeviceBuf::alloc(4).unwrap();
+        let targets: [u32; 8] = [17, 151900, 42, 99123, 0, 120456, 7777, 151935];
+        let mut h_logits = vec![-1.0f32; vocab];
+        let mut prev_idx: Option<usize> = None;
+
+        for (step, &expected) in targets.iter().enumerate() {
+            if let Some(p) = prev_idx {
+                h_logits[p] = -1.0;
+            }
+            h_logits[expected as usize] = 12.5 + (step as f32) * 0.25;
+            prev_idx = Some(expected as usize);
+
+            let poison: u32 = u32::MAX - (step as u32);
+            chk(unsafe {
+                oktin_cuda_memcpy_h2d_async(
+                    d_tok_out.as_ptr(),
+                    &poison as *const u32 as *const c_void,
+                    4,
+                    stream_guard.0,
+                )
+            });
+            chk(unsafe {
+                oktin_cuda_memcpy_h2d_async(
+                    d_logits.as_ptr(),
+                    h_logits.as_ptr() as *const c_void,
+                    vocab * 4,
+                    stream_guard.0,
+                )
+            });
+            chk(unsafe {
+                oktin_argmax_fast(
+                    d_logits.as_f32_ptr(),
+                    vocab as i32,
+                    d_tmp_vals.as_f32_ptr(),
+                    d_tmp_idxs.as_ptr() as *mut u32,
+                    d_tok_out.as_ptr() as *mut u32,
+                )
+            });
+            let mut got_tok: u32 = 0;
+            chk(unsafe {
+                oktin_cuda_memcpy_d2h_async(
+                    &mut got_tok as *mut u32 as *mut c_void,
+                    d_tok_out.as_ptr(),
+                    4,
+                    stream_guard.0,
+                )
+            });
+            chk(unsafe { oktin_cuda_stream_sync(stream_guard.0) });
+            assert_eq!(
+                got_tok, expected,
+                "non-blocking stream argmax mismatch on iter {step}: got {got_tok}, expected {expected}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
