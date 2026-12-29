@@ -5084,9 +5084,15 @@ __global__ void kernel_gqa_attention_kv_splitk_hd128(
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
         }
         float score = dot * (ks * scale);
-        float new_max = fmaxf(max_w, score);
-        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
-        float exp_cur = __expf(score - new_max);
+        float exp_old, exp_cur;
+        if (score > max_w) {
+            exp_old = (sum_w > 0.0f) ? exp2f((max_w - score) * 1.4426950408889634f) : 0.0f;
+            exp_cur = 1.0f;
+            max_w = score;
+        } else {
+            exp_old = 1.0f;
+            exp_cur = exp2f((score - max_w) * 1.4426950408889634f);
+        }
         float ev = exp_cur * vs;
         if constexpr (IS_K8V4) {
             int v_stride = num_kv_heads * 64;
@@ -5106,7 +5112,6 @@ __global__ void kernel_gqa_attention_kv_splitk_hd128(
             a3 = fmaf(ev, (float)v4.w, a3 * exp_old);
         }
         sum_w = fmaf(sum_w, exp_old, exp_cur);
-        max_w = new_max;
     }
 
     __shared__ float s_max[NUM_WARPS];

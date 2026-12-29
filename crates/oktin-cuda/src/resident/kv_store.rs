@@ -293,15 +293,32 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
                 "prefill requires at least 1 token",
             ));
         }
+        if tokens.len() > self.cfg.max_seq {
+            return Err(oktin_protocol::EngineError::new(
+                "ctx_overflow",
+                format!(
+                    "prefill length {} exceeds max_seq {}",
+                    tokens.len(),
+                    self.cfg.max_seq
+                ),
+            ));
+        }
         self.ensure_kv_allocated()
             .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
         self.clear_kv();
         let mut last_tok = tokens[0];
-        if tokens.len() >= 4 {
-            match self.prefill_batch_gpu(tokens, 0) {
-                Ok(tok) => {
-                    last_tok = tok;
-                    self.cached_tokens.extend_from_slice(tokens);
+        // Batch-prefill `tokens[..len - 1]` and evaluate the final token via `forward_token`
+        // so `d_logits` has identical repetition-penalty semantics for all prompt lengths.
+        if tokens.len() >= 5 {
+            let prefix = &tokens[..tokens.len() - 1];
+            let last_idx = tokens.len() - 1;
+            match self.prefill_batch_gpu(prefix, 0) {
+                Ok(_) => {
+                    self.cached_tokens.extend_from_slice(prefix);
+                    last_tok = self.forward_token(tokens[last_idx], last_idx).map_err(|e| {
+                        oktin_protocol::EngineError::new("cuda_prefill", e.to_string())
+                    })?;
+                    self.cached_tokens.push(tokens[last_idx]);
                 }
                 Err(_) => {
                     self.clear_kv();

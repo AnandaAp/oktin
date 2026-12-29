@@ -821,9 +821,7 @@ impl CpuResidentEngine {
         if let Some(cap) = self.cfg.final_logit_softcapping
             && cap > 0.0
         {
-            for l in &mut logits {
-                *l = softcap(*l, cap);
-            }
+            softcap_slice_inplace(&mut logits, cap);
         }
         logits
     }
@@ -969,9 +967,7 @@ impl CpuResidentEngine {
                 .prepare(&self.decode_scratch.normed_buf, need_lm_prep);
             lm_w.matmul_single(normed_ref, &mut self.logits_scratch);
             if cap > 0.0 {
-                for l in &mut self.logits_scratch {
-                    *l = softcap(*l, cap);
-                }
+                softcap_slice_inplace(&mut self.logits_scratch, cap);
             }
             if rep > 1.0 && win > 0 {
                 seq_hist.clear();

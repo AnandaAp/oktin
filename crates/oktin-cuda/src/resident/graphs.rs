@@ -1159,7 +1159,7 @@ impl ResidentCudaEngine {
             }
         };
         let seq_len = (pos + 1).min(self.cfg.max_seq);
-        let use_long = self.split_k_long > 1 && seq_len >= SPLITK_MIN_SEQ;
+        let use_long = self.split_k_long > 1 && seq_len >= self.split_k_min_seq;
         let graph_exec = if compute_logits {
             if use_long {
                 if self.cuda_graph_long_exec.is_null() {
@@ -1305,7 +1305,7 @@ impl ResidentCudaEngine {
             }
         };
         let seq_len = (pos + 1).min(self.cfg.max_seq);
-        let use_long = self.split_k_long > 1 && seq_len >= SPLITK_MIN_SEQ;
+        let use_long = self.split_k_long > 1 && seq_len >= self.split_k_min_seq;
         let graph_exec = if use_long {
             if self.cuda_graph_long_exec.is_null() {
                 self.capture_decode_graph(true, true)?;
@@ -1418,7 +1418,7 @@ impl ResidentCudaEngine {
             }
         };
         let seq_len = (pos + 1).min(self.cfg.max_seq);
-        let use_long = self.split_k_long > 1 && seq_len >= SPLITK_MIN_SEQ;
+        let use_long = self.split_k_long > 1 && seq_len >= self.split_k_min_seq;
         let kv_exec = if use_long {
             if self.cuda_graph_kv_long_exec.is_null() {
                 self.capture_decode_graph(false, true)?;

@@ -42,6 +42,17 @@ pub const SPLITK_MAX: usize = 16;
 /// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
 pub const SPLITK_MIN_SEQ: usize = 1024;
 
+/// Returns the effective minimum sequence length for activating Split-K (`256` when
+/// `num_heads < sm_count`, otherwise `SPLITK_MIN_SEQ`).
+#[inline]
+pub fn choose_split_k_min_seq(sm_count: usize, num_heads: usize) -> usize {
+    if num_heads < sm_count {
+        256
+    } else {
+        SPLITK_MIN_SEQ
+    }
+}
+
 /// Pure Split-K partition selector: targets ~2 blocks per SM when `num_heads < 2 * sm_count`.
 /// Returns `1` (disabled) for unsupported `head_dim`, short `max_seq`, or `KvMode::Bf16`.
 pub fn choose_split_k_raw(
@@ -51,11 +62,7 @@ pub fn choose_split_k_raw(
     max_seq: usize,
     kv_quant_supported: bool,
 ) -> usize {
-    let effective_min_seq = if num_heads < sm_count {
-        256
-    } else {
-        SPLITK_MIN_SEQ
-    };
+    let effective_min_seq = choose_split_k_min_seq(sm_count, num_heads);
     if !kv_quant_supported
         || head_dim != 128
         || max_seq < effective_min_seq
@@ -141,6 +148,7 @@ pub struct ResidentCudaEngine {
     pinned_logits: *mut f32,
     decode_stream: *mut c_void,
     split_k_long: usize,
+    split_k_min_seq: usize,
     d_split_acc: Option<DeviceBuf>,
     d_split_m: Option<DeviceBuf>,
     d_split_l: Option<DeviceBuf>,
@@ -343,7 +351,12 @@ impl ResidentCudaEngine {
             .saturating_add(scale_bytes.saturating_mul(2));
         let max_slots = 8;
 
+        let sm_count_usize = {
+            let sm = unsafe { oktin_cuda_sm_count() };
+            if sm > 0 { sm as usize } else { 0 }
+        };
         let split_k_long = choose_split_k(&cfg, kv_quant);
+        let split_k_min_seq = choose_split_k_min_seq(sm_count_usize, cfg.num_heads);
         let (d_split_acc, d_split_m, d_split_l) = if split_k_long > 1 {
             let oom_bytes = |bytes_u128: u128| CudaError::OutOfMemory {
                 requested_mb: bytes_u128
@@ -411,6 +424,7 @@ impl ResidentCudaEngine {
             pinned_logits: std::ptr::null_mut(),
             decode_stream: std::ptr::null_mut(),
             split_k_long,
+            split_k_min_seq,
             d_split_acc,
             d_split_m,
             d_split_l,
