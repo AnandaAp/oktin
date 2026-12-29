@@ -33,7 +33,8 @@ impl TerminalCaps {
             .unwrap_or(false);
         let no_color = std::env::var("NO_COLOR")
             .map(|v| !v.is_empty())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || (is_tty && !enable_windows_vt_if_needed());
         let utf8 = detect_utf8();
         Self {
             is_tty,
@@ -56,6 +57,35 @@ impl TerminalCaps {
 fn stderr_is_tty() -> bool {
     use std::io::IsTerminal;
     std::io::stderr().is_terminal()
+}
+
+fn enable_windows_vt_if_needed() -> bool {
+    #[cfg(windows)]
+    {
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+        unsafe extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+            fn GetConsoleMode(h_console: *mut core::ffi::c_void, lp_mode: *mut u32) -> i32;
+            fn SetConsoleMode(h_console: *mut core::ffi::c_void, dw_mode: u32) -> i32;
+        }
+        let h = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        if h.is_null() {
+            return false;
+        }
+        let mut mode: u32 = 0;
+        if unsafe { GetConsoleMode(h, &mut mode) } == 0 {
+            return false;
+        }
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+            return true;
+        }
+        unsafe { SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 fn detect_utf8() -> bool {
@@ -290,12 +320,6 @@ impl<W: Write + Send> ProgressBar<W> {
         self.draw_at(Instant::now(), false);
     }
 
-    #[cfg(test)]
-    fn draw_at(&mut self, now: Instant, force: bool) {
-        self.draw_inner(now, force, false);
-    }
-
-    #[cfg(not(test))]
     fn draw_at(&mut self, now: Instant, force: bool) {
         self.draw_inner(now, force, false);
     }
