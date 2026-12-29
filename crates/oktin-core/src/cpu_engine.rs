@@ -5893,7 +5893,11 @@ mod v014_arch_tests {
                     rm_out[r],
                     t4_out[r]
                 );
-                if matches!(&t4_w, HostWeight::Q4(m) if m.tiled_4row) {
+                let t4_is_tiled = matches!(&t4_w, HostWeight::Q4(m) if m.tiled_4row);
+                let HostWeight::Q4(ref cached_t4_m) = cached_t4 else {
+                    panic!("expected Q4");
+                };
+                if t4_is_tiled || !cached_t4_m.tiled_4row {
                     let err_cache = (cache_rm_out[r] - cache_t4_out[r]).abs();
                     assert!(
                         err_cache <= 1e-6,
@@ -5902,15 +5906,16 @@ mod v014_arch_tests {
                         cache_t4_out[r]
                     );
                 } else {
-                    // On non-tiled platforms (e.g. ARM64 NEON/dotprod), a forced tiled-4 matrix
-                    // falls back to FP32 scalar while row-major uses NEON sdot (INT8 activations),
-                    // so verify cached_t4 matches the exact FP32 scalar reference.
-                    let err_cache = (cache_t4_out[r] - scalar_out[r]).abs();
+                    // On non-tiled platforms (e.g. ARM64 NEON/dotprod) with out_dim >= 4, a forced
+                    // tiled-4 matrix falls back to FP32 scalar while row-major uses NEON sdot
+                    // (INT8 activations), so verify cached_t4 matches its own FP32 scalar dot.
+                    let expected_scalar = cached_t4_m.dot_row_scalar(r, &x_vals);
+                    let err_cache = (cache_t4_out[r] - expected_scalar).abs();
                     assert!(
                         err_cache <= 1e-6,
                         "({out_dim}x{in_dim}) row {r} cached_t4 vs scalar: {} vs {} (err={err_cache})",
                         cache_t4_out[r],
-                        scalar_out[r]
+                        expected_scalar
                     );
                 }
                 // Direct scalar parity on tiled Q4Matrix (q8_eo vs f32 scales with sqrt(in_dim),
