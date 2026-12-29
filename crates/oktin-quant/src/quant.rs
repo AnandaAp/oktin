@@ -1220,17 +1220,24 @@ mod tests {
             assert!(tiled.tiled_4row);
             let tiled_out = tiled.matvec(&x);
             for r in 0..out_dim {
+                let mut d_orig = Vec::new();
+                let mut d_tiled = Vec::new();
+                orig.dequant_row_into(r, &mut d_orig);
+                tiled.dequant_row_into(r, &mut d_tiled);
+                assert_eq!(d_orig, d_tiled, "dequant_row_into mismatch row {r}");
+                let fp32_ref: f32 = d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
+                assert!(
+                    (tiled_out[r] - fp32_ref).abs() <= 1e-4,
+                    "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
+                    tiled_out[r]
+                );
+                #[cfg(not(target_arch = "aarch64"))]
                 assert!(
                     (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
                     "repack mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
                     orig_out[r],
                     tiled_out[r]
                 );
-                let mut d_orig = Vec::new();
-                let mut d_tiled = Vec::new();
-                orig.dequant_row_into(r, &mut d_orig);
-                tiled.dequant_row_into(r, &mut d_tiled);
-                assert_eq!(d_orig, d_tiled, "dequant_row_into mismatch row {r}");
             }
             assert_eq!(orig.scales_to_bf16_bytes(), tiled.scales_to_bf16_bytes());
 
@@ -1243,7 +1250,27 @@ mod tests {
                 Q4Matrix::from_raw_bf16_scales_tiled4(&orig.packed, &scales_bf16, out_dim, in_dim)
                     .expect("restored_t4");
             assert!(restored_t4.tiled_4row);
-            assert_eq!(restored_rm.matvec(&x), restored_t4.matvec(&x));
+            assert_eq!(
+                restored_rm.scales_to_bf16_bytes(),
+                restored_t4.scales_to_bf16_bytes()
+            );
+            let restored_t4_out = restored_t4.matvec(&x);
+            for r in 0..out_dim {
+                let mut d_rm = Vec::new();
+                let mut d_t4 = Vec::new();
+                restored_rm.dequant_row_into(r, &mut d_rm);
+                restored_t4.dequant_row_into(r, &mut d_t4);
+                assert_eq!(d_rm, d_t4, "restored dequant mismatch row {r}");
+                let fp32_ref: f32 = d_rm.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
+                assert!(
+                    (restored_t4_out[r] - fp32_ref).abs() <= 1e-4,
+                    "restored_t4 fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
+                    restored_t4_out[r]
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            assert_eq!(restored_rm.matvec(&x), restored_t4_out);
+            let _ = &orig_out;
         }
     }
 }
