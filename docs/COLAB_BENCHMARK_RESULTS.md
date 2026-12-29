@@ -289,4 +289,23 @@ Environment: Windows `x86_64`, VS 2022 (`17.14`) + CUDA `12.9` (`OKTIN_CUDA_ARCH
 | **CUDA (`--device gpu`, auto `k8v4`)** | `2,590.90 ms` | **`515.64 ms`** | `512 tok` | **`31.20 tok/s`** | `1,029.53 / 87.50 MiB` | **`1,164 MiB`** / `1,117 MiB` | `941 MHz` / `2505 MHz` (full mem) |
 
 - `--prefix-hit` under default `ZdrMode::Strict` confirmed fail-closed isolation (no cross-request prefix reuse without explicit `--zdr-mode standard --allow-prefix-cache`).
-- *Note:* Colab T4 (`sm_75`) verification for `10931f7` was deferred because an existing user L4 session (`gpu-l4-s-ase1b1-3fepzqwa2v9sy`) was active.
+
+---
+
+## 13. Colab T4 (`sm_75`) — `perf/all-combined` (`10931f7`) Full Verification & Binary Size
+
+Environment: `Tesla T4` (`sm_75`, driver `580.82.07`, `15,360 MiB` total VRAM), `rustc 1.101.0`, `Qwen/Qwen3-1.7B` (`q4`, `ctx=2048`). Session stopped immediately after run (`Active assignments: 0`).
+
+- **`oktin-cuda --features cuda` (`sm_75`):** **`24 passed; 0 failed; 1 ignored`** (`6.38s`), including `test_q8_long_ctx_20352_outlier_prefill_and_splitk_parity`.
+- **Linux Stripped Release Binary Sizes (`10931f7`):**
+  - **Linux CPU-only:** `1,383,096 B` (`1.319 MiB`) — **PASS** (`82.9 KiB` under `1.400 MiB` / `1,468,006 B`).
+  - **Linux CUDA `sm_75`:** `1,941,672 B` (`1.852 MiB`) — **`+53.0 KiB` over `1.800 MiB`** (`1,887,436 B`) when all PRs (`PR 0–4` + `Q8 fix` + `PR H1` + `PR H2`) are combined in one binary.
+
+### Back-to-Back `oktin bench` on T4 (`Qwen/Qwen3-1.7B`, `q4`, `ctx=2048`, `--runs 1 --json`)
+
+| Device | `load_ms` | TTFT | Output | Decode TPS | Peak RSS / VRAM | Power / Temp |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **CPU (Colab 2-vCPU Xeon)** | `2,643.25 ms` | `1,439.09 ms` | `367 tok` | **`5.31 tok/s`** | `1,179 MiB` / `0 MiB` | `14.02 W` / `46.0 C` |
+| **CUDA (`Tesla T4`, `sm_75`)** | `17,999.92 ms` (cold) | **`55.72 ms`** | `512 tok` | **`165.40 tok/s`** | `1,103 MiB` / `1,253 MiB` | `69.41 W` / `53.0 C` |
+
+- Zero short-context decode regression vs. pre-PR-0–4 T4 baseline (`165.65 avg tok/s` vs. `165.40 tok/s`).
