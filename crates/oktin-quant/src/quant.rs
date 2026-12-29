@@ -488,7 +488,7 @@ impl Q4Matrix {
     /// Returns `true` when row `r` is stored inside a 4-row interleaved tile (`[tile_t, group_g, row_0..3]`).
     #[inline]
     pub fn is_tiled_row(&self, r: usize) -> bool {
-        self.tiled_4row && r < (self.out_dim & !3)
+        self.tiled_4row && self.in_dim > 0 && r < (self.out_dim & !3)
     }
 
     /// Computes a single row dot product in scalar/portable code, supporting both row-major and tiled layouts.

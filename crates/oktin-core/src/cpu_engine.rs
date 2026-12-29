@@ -1665,9 +1665,36 @@ impl HostWeight {
         matches!(self, Self::Q4(_))
     }
 
-    /// Repacks `Q4_G64` weights into contiguous 4-row interleaved tiles in-place (no-op for other formats).
+    /// Returns `true` when this host has a tiled-4 AVX2/VNNI kernel; on ARM64 NEON/dotprod
+    /// and AVX-512F-only hosts, row-major layout is kept so SIMD kernels stay active.
+    #[inline]
+    fn use_q4_tiled4() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            has_avx512_vnni() || has_avx2_fma()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Runtime invariant guard before entering `unsafe` SIMD Q4 dot kernels.
+    #[inline]
+    fn q4_buffers_valid(m: &Q4Matrix) -> bool {
+        m.in_dim > 0
+            && m.in_dim.is_multiple_of(Q4_GROUP_SIZE)
+            && m.packed.len() >= m.out_dim.saturating_mul(m.in_dim / 2)
+            && m.scales.len() >= m.out_dim.saturating_mul(m.in_dim / Q4_GROUP_SIZE)
+    }
+
+    /// Repacks `Q4_G64` weights into contiguous 4-row interleaved tiles in-place when supported
+    /// by the host SIMD backend (no-op for other formats or non-AVX2/VNNI hosts).
     #[inline]
     pub fn repack_q4_4row_tiles(&mut self) {
+        if !Self::use_q4_tiled4() {
+            return;
+        }
         if let Self::Q4(m) = self {
             m.repack_4row_tiles();
         }
@@ -1704,6 +1731,9 @@ impl HostWeight {
     fn dot_row(&self, r: usize, x: PreparedInputRef<'_>) -> f32 {
         match self {
             Self::Q4(m) => {
+                if !Self::q4_buffers_valid(m) || r >= m.out_dim {
+                    return 0.0;
+                }
                 let ppr = m.in_dim / 2;
                 let gpr = m.in_dim / Q4_GROUP_SIZE;
                 #[cfg(target_arch = "x86_64")]
@@ -1792,7 +1822,9 @@ impl HostWeight {
     #[inline]
     fn dot_chunk_1(&self, r0: usize, x: PreparedInputRef<'_>, chunk: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if let Self::Q4(m) = self {
+        if let Self::Q4(m) = self
+            && Self::q4_buffers_valid(m)
+        {
             let gpr = m.in_dim / Q4_GROUP_SIZE;
             let has_q8 =
                 x.q8_eo.len() >= m.in_dim && x.q8_scales.len() >= gpr && x.q8_bias.len() >= gpr;
@@ -1974,7 +2006,9 @@ impl HostWeight {
                     let rows_in_chunk = chunk.len() / t;
                     let mut i = 0usize;
                     #[cfg(target_arch = "x86_64")]
-                    if let Self::Q4(m) = self {
+                    if let Self::Q4(m) = self
+                        && Self::q4_buffers_valid(m)
+                    {
                         if vnni {
                             while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
                                 for (j, x) in xs.iter().enumerate() {
@@ -2828,7 +2862,11 @@ impl CpuLayer {
                 let t_hit = std::time::Instant::now();
                 let hit = cache.get(&name).and_then(|(od, id, q4, scales)| {
                     if od == e.shape[0] && id == e.shape[1] {
-                        Q4Matrix::from_raw_bf16_scales_tiled4(q4, scales, od, id)
+                        if HostWeight::use_q4_tiled4() {
+                            Q4Matrix::from_raw_bf16_scales_tiled4(q4, scales, od, id)
+                        } else {
+                            Q4Matrix::from_raw_bf16_scales(q4, scales, od, id)
+                        }
                     } else {
                         None
                     }
