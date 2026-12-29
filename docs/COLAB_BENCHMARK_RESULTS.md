@@ -309,3 +309,17 @@ Environment: `Tesla T4` (`sm_75`, driver `580.82.07`, `15,360 MiB` total VRAM), 
 | **CUDA (`Tesla T4`, `sm_75`)** | `17,999.92 ms` (cold) | **`55.72 ms`** | `512 tok` | **`165.40 tok/s`** | `1,103 MiB` / `1,253 MiB` | `69.41 W` / `53.0 C` |
 
 - Zero short-context decode regression vs. pre-PR-0–4 T4 baseline (`165.65 avg tok/s` vs. `165.40 tok/s`).
+
+---
+
+## 14. Local Windows Laptop CPU Bandwidth Saturation (`perf/all-combined` `8aeba60`)
+
+Environment: Windows `x86_64`, 4 physical cores (8 logical, AVX2/FMA/F16C), Dual-Channel DDR4-2400 (`~26–30 GB/s` sustained), `qwen3-1.7b` (`Q4_G64`, `1,089.84 MiB` weights, `ctx=2048`, `3` CPU threads).
+- **Release Binary (`oktin.exe --features cuda`, `sm_50`):** `1,611,264 B` (`1.537 MiB`, `+7.0 KiB` vs `10931f7`), **0 Rust warnings**.
+- **Tests:** `oktin-core` `46/0`, `oktin-quant` `18/0`, `oktin-daemon` `29+12+2/0` (`0 failed`).
+
+| Build | `load_ms` | TTFT | Decode TPS | Effective RAM BW | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Baseline (`10931f7`) | `1,129–5,426 ms` | `666–715 ms` | `15.01–15.25 tok/s` | `~16.6 GB/s` | `5,060 MiB` |
+| `5e338f6` (4-row tiled) | `1,229 ms` | `842.00 ms` | `15.82–16.20 tok/s` | `~17.6 GB/s` | `5,060 MiB` |
+| **`8aeba60` (8-row NTA + 4-row tiled + fused QKV + EGM fixes)** | **`1,118.09 ms`** | **`492.29 ms`** (`-31%`) | **`19.31 tok/s`** (**`+26.6%`**) | **`~21.0 GB/s`** | **`5,056 MiB`** (`-4 MiB`) |
