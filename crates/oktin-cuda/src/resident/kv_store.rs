@@ -248,8 +248,22 @@ impl ResidentCudaEngine {
             + self.d_split_l.as_ref().map_or(0, |b| b.bytes())
     }
 
+    /// Truncates the resident CUDA KV cache and `cached_tokens` to at most `new_len` tokens.
+    /// Used by Phase 2A exact prefix-split tombstoning to halt strictly at the validated
+    /// block boundary prior to any modified or tombstoned block.
+    ///
+    /// Note: `ResidentCudaEngine` currently only runs standard GQA/MHA transformer layers
+    /// (no recurrent/linear-attention state); if hybrid recurrent layers are ever added,
+    /// fall back to `self.clear_kv()` just like `CpuResidentEngine::truncate_kv`.
     pub fn truncate_kv(&mut self, new_len: usize) {
-        self.cached_tokens.truncate(new_len);
+        if new_len == 0 || new_len > self.cfg.max_seq {
+            self.clear_kv();
+            return;
+        }
+        if new_len < self.cached_tokens.len() {
+            oktin_protocol::zeroize_u32(&mut self.cached_tokens[new_len..]);
+            self.cached_tokens.truncate(new_len);
+        }
         let kvd = self.cfg.kv_dim;
         if let Some(overflow) = &mut self.cpu_overflow {
             overflow.truncate_kv(new_len, kvd);

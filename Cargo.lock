@@ -113,6 +113,7 @@ dependencies = [
  "oktin-cuda",
  "oktin-hw",
  "oktin-ipc",
+ "oktin-kv",
  "oktin-loader",
  "oktin-metal",
  "oktin-protocol",
@@ -165,6 +166,9 @@ version = "0.1.4"
 [[package]]
 name = "oktin-kv"
 version = "0.1.4"
+dependencies = [
+ "oktin-protocol",
+]
 
 [[package]]
 name = "oktin-loader"

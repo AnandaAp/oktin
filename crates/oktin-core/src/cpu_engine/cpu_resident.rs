@@ -545,6 +545,26 @@ impl CpuResidentEngine {
         self.logits_scratch.clear();
     }
 
+    /// Truncates the resident KV cache and `cached_tokens` to at most `new_len` tokens.
+    ///
+    /// Used by Phase 2A exact prefix-split tombstoning so prefill restarts strictly at
+    /// the validated block boundary prior to any modified or tombstoned block. Linear-attention
+    /// (GDN/Mamba) models cannot roll back recurrent state in-place, so they clear fully.
+    pub fn truncate_kv(&mut self, new_len: usize) {
+        if new_len == 0 || self.has_linear_attention {
+            self.clear_kv();
+            return;
+        }
+        if new_len < self.cached_tokens.len() {
+            oktin_protocol::zeroize_u32(&mut self.cached_tokens[new_len..]);
+            self.cached_tokens.truncate(new_len);
+        }
+        let kvd = self.cfg.kv_dim;
+        for l in &mut self.layers {
+            l.truncate(new_len, kvd);
+        }
+    }
+
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
         self.sampling = cfg;
         self.repetition_penalty = cfg.repeat_penalty;
@@ -1644,6 +1664,33 @@ mod tests {
             });
         assert_eq!(g, ref_out.len());
         assert_eq!(spec_out, ref_out, "n-gram greedy parity mismatch");
+
+        // Phase 2A tombstone prefix-split exact parity vs cold prefill:
+        // Warm up prompt_a (3 blocks of 4 tokens = 12 tokens), then modify 1 token in block 1
+        // (index 5), truncate_kv strictly to block 1 boundary (4 tokens), and verify bit-exact
+        // greedy output parity against a completely cold prefill of prompt_b.
+        let prompt_a = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let prompt_b = [1u32, 2, 3, 4, 5, 13, 7, 8, 9, 10, 11, 12];
+        let mut eng_warm = make_engine();
+        eng_warm.generate_stream(&prompt_a, 4, None, |_| true);
+        eng_warm.truncate_kv(4);
+        let mut warm_out = Vec::new();
+        let (reused, _new_pf, _) = eng_warm.generate_stream(&prompt_b, 8, None, |t| {
+            warm_out.push(t);
+            true
+        });
+        assert_eq!(reused, 4, "must reuse strictly block 0 (4 tokens)");
+
+        let mut eng_cold = make_engine();
+        let mut cold_out = Vec::new();
+        eng_cold.generate_stream(&prompt_b, 8, None, |t| {
+            cold_out.push(t);
+            true
+        });
+        assert_eq!(
+            warm_out, cold_out,
+            "tombstoned prefix-split prefill must match cold prefill bit-for-bit"
+        );
         assert!(
             eng_spec.cached_tokens.len() >= eng_ref.cached_tokens.len()
                 && eng_spec.cached_tokens.len() <= prompt.len() + spec_out.len()

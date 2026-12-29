@@ -1,6 +1,28 @@
 use super::*;
 
-pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStream>>) {
+#[inline(never)]
+fn log_resident_prefix_telemetry(
+    backend: &str,
+    prefix_hit_tokens: usize,
+    prefix_total_tokens: usize,
+    tombstoned_blocks: usize,
+) {
+    if std::env::var("OKTIN_LOAD_TIMING").ok().as_deref() == Some("1") {
+        oktin_log!(
+            LogLevel::Info,
+            "oktin-daemon",
+            "resident_prefix_tombstone",
+            "backend={backend} prefix_hit_tokens={prefix_hit_tokens} prefix_total_tokens={prefix_total_tokens} tombstoned_blocks={tombstoned_blocks}"
+        );
+    }
+}
+
+pub(crate) fn dispatch_request(
+    req: Request,
+    state: &DaemonState,
+    writer: &Arc<Mutex<IpcStream>>,
+    session_key: u64,
+) {
     match req.method {
         Method::Ping => {
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -10,6 +32,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             let _ = write_ndjson_line(writer, &format_models_list(&req.id, &models));
         }
         Method::SessionClear => {
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.invalidate_session(session_key);
+            }
             if let Ok(mut engine_guard) = state.engine.lock() {
                 engine_guard.clear_session_kv();
             }
@@ -36,6 +61,9 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
         Method::Trim => {
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             let mut reclaimed_bytes = 0usize;
+            if let Ok(mut rp) = state.resident_prefix.lock() {
+                rp.clear_all();
+            }
             if let Ok(mut engine_guard) = state.engine.lock() {
                 if state.zdr.allow_kv_spill {
                     let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
@@ -374,9 +402,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     if let Ok(mut cg) = state.cuda.engine.lock()
                         && let Some(ref mut ce) = *cg
                     {
-                        if !state.zdr.allow_prefix_cache {
+                        let prefix_plan = state
+                            .resident_prefix
+                            .lock()
+                            .map(|mut rp| rp.prepare(&state.zdr, session_key, token_ids))
+                            .unwrap_or_default();
+                        if prefix_plan.prefix_reuse_len == 0 {
                             ce.clear_kv();
+                        } else {
+                            ce.truncate_kv(prefix_plan.prefix_reuse_len);
                         }
+                        log_resident_prefix_telemetry(
+                            "cuda",
+                            prefix_plan.prefix_reuse_len,
+                            token_ids.len(),
+                            prefix_plan.tombstoned_blocks,
+                        );
                         if avail_ram_mb < 512 {
                             let freed = ce.trim_host_ram();
                             oktin_log!(
@@ -400,11 +441,14 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         } else {
                             None
                         };
-                        if !state.zdr.allow_prefix_cache
-                            && let Some(ref mut draft) =
-                                draft_guard.as_mut().and_then(|g| g.as_mut())
+                        if let Some(ref mut draft) =
+                            draft_guard.as_mut().and_then(|g| g.as_mut())
                         {
-                            draft.clear_kv();
+                            if prefix_plan.prefix_reuse_len == 0 {
+                                draft.clear_kv();
+                            } else {
+                                draft.truncate_kv(prefix_plan.prefix_reuse_len);
+                            }
                         }
                         let gpu_res =
                             if let Some(draft) = draft_guard.as_mut().and_then(|g| g.as_mut()) {
@@ -521,11 +565,32 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         }
                         state.unregister_request(&req.id);
                         if cancelled {
+                            if let Ok(mut rp) = state.resident_prefix.lock() {
+                                rp.clear_active();
+                            }
+                            ce.clear_kv();
+                            if let Some(ref mut draft) =
+                                draft_guard.as_mut().and_then(|g| g.as_mut())
+                            {
+                                draft.clear_kv();
+                            }
                             let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                             return;
                         }
                         match gpu_res {
                             Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                if ResidentPrefixBridge::is_enabled(&state.zdr) {
+                                    if let Ok(mut rp) = state.resident_prefix.lock() {
+                                        rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
+                                    }
+                                } else {
+                                    ce.clear_kv();
+                                    if let Some(ref mut draft) =
+                                        draft_guard.as_mut().and_then(|g| g.as_mut())
+                                    {
+                                        draft.clear_kv();
+                                    }
+                                }
                                 let _ = emitter.flush(writer, &req.id);
                                 let total_s = started.elapsed().as_secs_f32();
                                 let total_ms = (total_s * 1000.0) as f64;
@@ -589,6 +654,15 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 );
                             }
                             Err(err) => {
+                                if let Ok(mut rp) = state.resident_prefix.lock() {
+                                    rp.clear_active();
+                                }
+                                ce.clear_kv();
+                                if let Some(ref mut draft) =
+                                    draft_guard.as_mut().and_then(|g| g.as_mut())
+                                {
+                                    draft.clear_kv();
+                                }
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_error(&req.id, "cuda_error", &err.to_string()),
@@ -677,9 +751,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 if let Ok(mut cq) = state.cpu_q4_engine.lock()
                     && let Some(ref mut ce) = *cq
                 {
-                    if !state.zdr.allow_prefix_cache {
+                    let prefix_plan = state
+                        .resident_prefix
+                        .lock()
+                        .map(|mut rp| rp.prepare(&state.zdr, session_key, token_ids))
+                        .unwrap_or_default();
+                    if prefix_plan.prefix_reuse_len == 0 {
                         ce.clear_kv();
+                    } else {
+                        ce.truncate_kv(prefix_plan.prefix_reuse_len);
                     }
+                    log_resident_prefix_telemetry(
+                        "cpu",
+                        prefix_plan.prefix_reuse_len,
+                        token_ids.len(),
+                        prefix_plan.tombstoned_blocks,
+                    );
                     ce.set_governor_hints(
                         state.live_prefill_chunk.load(Ordering::Relaxed),
                         state.live_yield_ms.load(Ordering::Relaxed),
@@ -704,6 +791,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         ) {
                             Ok(v) => v,
                             Err(e) => {
+                                state.unregister_request(&req.id);
+                                if let Ok(mut rp) = state.resident_prefix.lock() {
+                                    rp.clear_active();
+                                }
+                                ce.clear_kv();
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_error(&req.id, "vision_error", &e),
@@ -714,6 +806,11 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         let (vis_embeds, _np) = match vp.encode_image_base64(uri, zeroize) {
                             Ok(r) => r,
                             Err(e) => {
+                                state.unregister_request(&req.id);
+                                if let Ok(mut rp) = state.resident_prefix.lock() {
+                                    rp.clear_active();
+                                }
+                                ce.clear_kv();
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_error(&req.id, "vision_error", &e),
@@ -744,9 +841,12 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                         }
                         emitter.emit_token(writer, &req.id, state.tokenizer.as_ref(), tok_id)
                     };
+                    #[cfg_attr(not(feature = "vision"), allow(unused_mut))]
+                    let mut used_vision = false;
                     let (cached_tokens, _new_prefill, output_tokens) = {
                         #[cfg(feature = "vision")]
                         if let Some((mut vis_embeds, mut clean_toks)) = vis_prefix {
+                            used_vision = true;
                             let res = ce.generate_stream_with_prefix(
                                 &vis_embeds,
                                 &clean_toks,
@@ -819,11 +919,21 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     };
                     state.unregister_request(&req.id);
                     if cancelled {
-                        if !state.zdr.allow_prefix_cache {
-                            ce.clear_kv();
+                        if let Ok(mut rp) = state.resident_prefix.lock() {
+                            rp.clear_active();
                         }
+                        ce.clear_kv();
                         let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                     } else {
+                        if used_vision {
+                            if let Ok(mut rp) = state.resident_prefix.lock() {
+                                rp.clear_active();
+                            }
+                        } else if ResidentPrefixBridge::is_enabled(&state.zdr) {
+                            if let Ok(mut rp) = state.resident_prefix.lock() {
+                                rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
+                            }
+                        }
                         let _ = emitter.flush(writer, &req.id);
                         let total_s = started.elapsed().as_secs_f32();
                         let total_ms = (total_s * 1000.0) as f64;
@@ -866,7 +976,7 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                 stop_reason: "completed".to_string(),
                             },
                         );
-                        if !state.zdr.allow_prefix_cache {
+                        if !ResidentPrefixBridge::is_enabled(&state.zdr) {
                             ce.clear_kv();
                         }
                         let _ = write_ndjson_line(

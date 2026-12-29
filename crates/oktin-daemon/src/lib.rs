@@ -47,6 +47,170 @@ impl Default for CudaRuntimeState {
     }
 }
 
+/// Plan returned by [`ResidentPrefixBridge::prepare`] before resident prefill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentPrefixPlan {
+    /// Block-aligned number of leading prompt tokens safe to reuse (`0` when cold,
+    /// cross-session, tombstoned at block 0, or disabled by ZDR).
+    pub prefix_reuse_len: usize,
+    /// Number of stale trailing blocks tombstoned by this transition.
+    pub tombstoned_blocks: usize,
+    /// Monotonic invalidation epoch captured at `prepare`; checked on `commit` to ignore
+    /// completions that raced with `SessionClear`, `Trim`, model reload, or ZDR changes.
+    pub epoch: u64,
+}
+
+/// Phase 2A exact prefix-split + tombstone coordinator bridging `oktin-kv`
+/// (`RadixPrefixTree` + `KvCacheManager`) into resident CPU and CUDA engines.
+pub struct ResidentPrefixBridge {
+    kv: oktin_kv::KvCacheManager,
+    active_session: Option<u64>,
+    active_blocks: Vec<(u64, u64)>,
+    max_radix_tokens: usize,
+    epoch: u64,
+}
+
+impl Default for ResidentPrefixBridge {
+    fn default() -> Self {
+        Self::new(16, 65_536)
+    }
+}
+
+impl ResidentPrefixBridge {
+    pub fn new(block_size: usize, max_radix_tokens: usize) -> Self {
+        Self {
+            kv: oktin_kv::KvCacheManager::new(
+                block_size.max(1),
+                oktin_kv::KvQuantization::F32,
+                16 * 1024 * 1024,
+                16 * 1024 * 1024,
+                None,
+            ),
+            active_session: None,
+            active_blocks: Vec::new(),
+            max_radix_tokens: max_radix_tokens.max(block_size.max(1)),
+            epoch: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(zdr: &ZdrPolicy) -> bool {
+        zdr.mode == ZdrMode::Standard && zdr.allow_prefix_cache
+    }
+
+    /// Validates reusable prefix length for `(session_key, tokens)` and tombstones any
+    /// modified trailing blocks immediately. Strictly disabled unless
+    /// `zdr.mode == ZdrMode::Standard && zdr.allow_prefix_cache`.
+    #[inline(never)]
+    pub fn prepare(
+        &mut self,
+        zdr: &ZdrPolicy,
+        session_key: u64,
+        tokens: &[u32],
+    ) -> ResidentPrefixPlan {
+        if !Self::is_enabled(zdr) {
+            self.clear_all();
+            return ResidentPrefixPlan {
+                epoch: self.epoch,
+                ..Default::default()
+            };
+        }
+        let block_sz = self.kv.block_size();
+        let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
+        if self.active_session != Some(session_key) {
+            self.active_session = None;
+            self.active_blocks.clear();
+            return ResidentPrefixPlan {
+                epoch: self.epoch,
+                ..Default::default()
+            };
+        }
+
+        let first_diff = self
+            .active_blocks
+            .iter()
+            .zip(new_blocks.iter())
+            .take_while(|(a, (b, _))| *a == b)
+            .count();
+
+        let mut tombstoned_blocks = 0usize;
+        if first_diff < self.active_blocks.len() {
+            let stale: Vec<(u64, u64)> = self.active_blocks[first_diff..].to_vec();
+            // `invalidate_from_slot` tombstones `stale[0]` and all prefix-chained descendants.
+            let _ = self.kv.radix_invalidate_from_slot(session_key, stale[0].0);
+            tombstoned_blocks = self.kv.tombstone_blocks(&stale);
+            self.active_blocks.truncate(first_diff);
+        }
+
+        let kv_live_tokens = self.kv.lookup_prefix_session_len(session_key, tokens);
+        let max_aligned = (tokens.len().saturating_sub(1) / block_sz) * block_sz;
+        let prefix_reuse_len = (first_diff * block_sz)
+            .min(kv_live_tokens)
+            .min(max_aligned);
+
+        ResidentPrefixPlan {
+            prefix_reuse_len,
+            tombstoned_blocks,
+            epoch: self.epoch,
+        }
+    }
+
+    /// Records the committed resident prompt blocks after prefill completes cleanly,
+    /// skipping commit if an invalidation/clear raced with the in-flight request (`epoch` mismatch).
+    #[inline(never)]
+    pub fn commit(&mut self, zdr: &ZdrPolicy, session_key: u64, expected_epoch: u64, tokens: &[u32]) {
+        if !Self::is_enabled(zdr) || self.epoch != expected_epoch {
+            return;
+        }
+        let block_sz = self.kv.block_size();
+        let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
+        for (idx, &(key, tok_count)) in new_blocks.iter().enumerate() {
+            let end = (idx + 1) * block_sz;
+            if !self.kv.has_block_128(key) {
+                self.kv
+                    .insert_block_meta_128(key, tok_count, oktin_kv::KvBlockRole::History);
+            }
+            self.kv
+                .radix_insert_for_session(session_key, &tokens[..end], key.0);
+        }
+        let _ = self.kv.radix_evict_to_budget(self.max_radix_tokens);
+        self.active_session = Some(session_key);
+        self.active_blocks = new_blocks.into_iter().map(|(k, _)| k).collect();
+    }
+
+    /// Clears only the active resident slot tracking (e.g., on cancelled/errored prefill).
+    pub fn clear_active(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active_session = None;
+        self.active_blocks.clear();
+    }
+
+    /// Invalidates all cached prefix state for `session_key` (e.g., `Method::SessionClear`).
+    pub fn invalidate_session(&mut self, session_key: u64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let _ = self.kv.radix_invalidate_session(session_key);
+        if self.active_session == Some(session_key) {
+            let stale = std::mem::take(&mut self.active_blocks);
+            let _ = self.kv.tombstone_blocks(&stale);
+            self.active_session = None;
+        }
+    }
+
+    /// Clears and tombstones all resident prefix state across every session
+    /// (e.g., `Method::Trim`, model reload, governor auto-trim, or ZDR Strict).
+    #[inline(never)]
+    pub fn clear_all(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active_session = None;
+        self.active_blocks.clear();
+        let _ = self.kv.tombstone_all();
+    }
+
+    pub fn cached_radix_tokens(&self) -> usize {
+        self.kv.radix_cached_tokens()
+    }
+}
+
 pub struct DaemonState {
     pub profile: HardwareProfile,
     pub model: Option<Box<dyn ModelFormatLoader>>,
@@ -55,6 +219,7 @@ pub struct DaemonState {
     pub engine: Mutex<TransformerEngine>,
     pub backend_engine: Mutex<Option<Box<dyn oktin_backend::ComputeBackend>>>,
     pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
+    pub resident_prefix: Mutex<ResidentPrefixBridge>,
     #[cfg(feature = "cuda")]
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
@@ -130,6 +295,7 @@ impl DaemonState {
             engine: Mutex::new(engine),
             backend_engine: Mutex::new(None),
             cpu_q4_engine: Mutex::new(None),
+            resident_prefix: Mutex::new(ResidentPrefixBridge::default()),
             #[cfg(feature = "cuda")]
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
@@ -155,6 +321,11 @@ impl DaemonState {
     pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
+        }
+        if !ResidentPrefixBridge::is_enabled(&zdr)
+            && let Ok(mut rp) = self.resident_prefix.lock()
+        {
+            rp.clear_all();
         }
         self.zdr = zdr;
     }
@@ -279,6 +450,9 @@ impl DaemonState {
                             );
                         }
                     }
+                    if let Ok(mut rp) = state.resident_prefix.lock() {
+                        rp.clear_all();
+                    }
                     if let Ok(mut cq) = state.cpu_q4_engine.try_lock()
                         && let Some(ref mut ce) = *cq
                     {
@@ -293,6 +467,9 @@ impl DaemonState {
     }
 
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
+        if let Ok(mut rp) = self.resident_prefix.lock() {
+            rp.clear_all();
+        }
         if let Ok(mut g) = self.cpu_q4_engine.lock() {
             *g = Some(engine);
         }
@@ -300,6 +477,9 @@ impl DaemonState {
 
     #[cfg(feature = "cuda")]
     pub fn set_cuda_engine(&self, engine: oktin_cuda::resident::ResidentCudaEngine) {
+        if let Ok(mut rp) = self.resident_prefix.lock() {
+            rp.clear_all();
+        }
         if let Ok(mut g) = self.cuda.engine.lock() {
             *g = Some(engine);
         }
@@ -311,6 +491,9 @@ impl DaemonState {
         engine: oktin_cuda::resident::ResidentCudaEngine,
         draft_k: usize,
     ) {
+        if let Ok(mut rp) = self.resident_prefix.lock() {
+            rp.clear_all();
+        }
         self.cuda
             .speculative_k
             .store(draft_k.clamp(1, 8), Ordering::SeqCst);
@@ -705,6 +888,8 @@ pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), Ip
 }
 
 pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
+    static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
+    let session_key = NEXT_SESSION_KEY.fetch_add(1, Ordering::Relaxed);
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -725,10 +910,10 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
                             let state_cloned = Arc::clone(&state);
                             let writer_cloned = Arc::clone(&writer);
                             thread::spawn(move || {
-                                dispatch_request(req, &state_cloned, &writer_cloned);
+                                dispatch_request(req, &state_cloned, &writer_cloned, session_key);
                             });
                         } else {
-                            dispatch_request(req, &state, &writer);
+                            dispatch_request(req, &state, &writer, session_key);
                         }
                     }
                     Err(err) => {
@@ -1270,6 +1455,64 @@ mod pid_tests {
         assert!(!daemon_matches_shed_noise(&sock, false));
 
         let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn test_zdr_strict_blocks_resident_radix_tombstoning() {
+        let mut bridge = ResidentPrefixBridge::new(4, 1024);
+        let tokens_v1 = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let tokens_v2 = [1u32, 2, 3, 4, 5, 99, 7, 8, 9, 10, 11, 12];
+
+        // ZdrMode::Strict and ZdrMode::Ephemeral MUST completely disable prefix reuse & tombstoning.
+        let strict = ZdrPolicy::strict();
+        let ephemeral = ZdrPolicy::ephemeral();
+        for policy in [strict, ephemeral] {
+            let plan = bridge.prepare(&policy, 7, &tokens_v1);
+            bridge.commit(&policy, 7, plan.epoch, &tokens_v1);
+            assert_eq!(bridge.cached_radix_tokens(), 0);
+            assert_eq!(plan.prefix_reuse_len, 0);
+            assert_eq!(plan.tombstoned_blocks, 0);
+        }
+
+        // Standard + allow_prefix_cache enables exact block-aligned reuse & tombstoning.
+        let standard = ZdrPolicy::from_flags(ZdrMode::Standard, false, false, true, false, false);
+        let p0 = bridge.prepare(&standard, 7, &tokens_v1);
+        assert_eq!(p0.prefix_reuse_len, 0);
+        bridge.commit(&standard, 7, p0.epoch, &tokens_v1);
+        assert_eq!(bridge.cached_radix_tokens(), 12);
+
+        // Modifying 1 token in block 1 (index 5) tombstones blocks 1..=2 and reuses only block 0 (4 tokens).
+        let p1 = bridge.prepare(&standard, 7, &tokens_v2);
+        assert_eq!(p1.prefix_reuse_len, 4);
+        assert_eq!(p1.tombstoned_blocks, 2);
+        bridge.commit(&standard, 7, p1.epoch, &tokens_v2);
+
+        // Different session_key (8) MUST NOT reuse session 7's resident prefix.
+        let p_other = bridge.prepare(&standard, 8, &tokens_v2);
+        assert_eq!(p_other.prefix_reuse_len, 0);
+
+        // SessionClear racing with an in-flight request MUST reject stale epoch commit.
+        let p_race = bridge.prepare(&standard, 7, &tokens_v1);
+        bridge.invalidate_session(7);
+        bridge.commit(&standard, 7, p_race.epoch, &tokens_v1);
+        assert_eq!(bridge.cached_radix_tokens(), 0);
+
+        // Runtime DaemonState::set_zdr_policy transition Standard -> Strict clears resident_prefix.
+        let mut state = DaemonState::new(
+            oktin_hw::HardwareProfile::detect(),
+            None,
+            "test-model".to_string(),
+        );
+        state.set_zdr_policy(standard);
+        let long_tokens: Vec<u32> = (1..=32).collect();
+        {
+            let mut rp = state.resident_prefix.lock().unwrap();
+            let p = rp.prepare(&state.zdr, 1, &long_tokens);
+            rp.commit(&state.zdr, 1, p.epoch, &long_tokens);
+            assert!(rp.cached_radix_tokens() > 0);
+        }
+        state.set_zdr_policy(strict);
+        assert_eq!(state.resident_prefix.lock().unwrap().cached_radix_tokens(), 0);
     }
 
     #[test]
