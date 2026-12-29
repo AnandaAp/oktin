@@ -578,7 +578,7 @@ mod tests {
             let m_cases: &[usize] = if n == 192 {
                 &[16, 32, 47, 63, 64, 128, 256]
             } else {
-                &[79]
+                &[47, 79, 129]
             };
             for &m in m_cases {
                 let mut x = make_data(m * k, 0xF00D_CAFE_0000_0000 ^ (m as u64) ^ (n as u64));
@@ -844,7 +844,7 @@ mod tests {
             v
         };
 
-        let n = 128usize;
+        let n = 131usize;
         let k = 512usize;
         let groups_per_row = k / 64;
         let w_f32 = make_data(n * k, 0x51A7_9921_CAFE_BEEF);

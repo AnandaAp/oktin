@@ -1481,16 +1481,19 @@ __device__ __forceinline__ void q4_gemm_dp4a_prefill_async_body(
             int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
             float sw = oktin_bf16_to_f32(__ldg(&s_row[g]));
 
-            for (int t = 0; t < m_cnt; ++t) {
-                int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
-                int dot = oktin_dp4a(w_lo0, xv.x, 0);
-                dot = oktin_dp4a(w_hi0, xv.y, dot);
-                dot = oktin_dp4a(w_lo1, xv.z, dot);
-                dot = oktin_dp4a(w_hi1, xv.w, dot);
-                size_t xg = (size_t)(m0 + t) * groups_per_row + g;
-                float xs = __ldg(&x_scales[xg]);
-                float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
-                sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+            #pragma unroll
+            for (int t = 0; t < TM; ++t) {
+                if (t < m_cnt) {
+                    int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
+                    int dot = oktin_dp4a(w_lo0, xv.x, 0);
+                    dot = oktin_dp4a(w_hi0, xv.y, dot);
+                    dot = oktin_dp4a(w_lo1, xv.z, dot);
+                    dot = oktin_dp4a(w_hi1, xv.w, dot);
+                    size_t xg = (size_t)(m0 + t) * groups_per_row + g;
+                    float xs = __ldg(&x_scales[xg]);
+                    float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
+                    sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+                }
             }
         }
         stage = next_stage;
@@ -1506,27 +1509,34 @@ __device__ __forceinline__ void q4_gemm_dp4a_prefill_async_body(
         int w_hi1 = (int)((pw.y >> 4) & 0x0F0F0F0Fu);
         float sw = oktin_bf16_to_f32(__ldg(&s_row[g]));
 
-        for (int t = 0; t < m_cnt; ++t) {
-            int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
-            int dot = oktin_dp4a(w_lo0, xv.x, 0);
-            dot = oktin_dp4a(w_hi0, xv.y, dot);
-            dot = oktin_dp4a(w_lo1, xv.z, dot);
-            dot = oktin_dp4a(w_hi1, xv.w, dot);
-            size_t xg = (size_t)(m0 + t) * groups_per_row + g;
-            float xs = __ldg(&x_scales[xg]);
-            float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
-            sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            if (t < m_cnt) {
+                int4 xv = __ldg(&x_i4[(size_t)(m0 + t) * i4_stride + col8]);
+                int dot = oktin_dp4a(w_lo0, xv.x, 0);
+                dot = oktin_dp4a(w_hi0, xv.y, dot);
+                dot = oktin_dp4a(w_lo1, xv.z, dot);
+                dot = oktin_dp4a(w_hi1, xv.w, dot);
+                size_t xg = (size_t)(m0 + t) * groups_per_row + g;
+                float xs = __ldg(&x_scales[xg]);
+                float xb = is_group_leader ? __ldg(&x_bias[xg]) : 0.0f;
+                sums[t] = fmaf((float)dot * xs + xb, sw, sums[t]);
+            }
         }
     }
 #endif
 
-    for (int t = 0; t < m_cnt; ++t) {
-        float v = sums[t];
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_down_sync(0xffffffff, v, off);
-        }
-        if (lane == 0) {
-            out[(size_t)(m0 + t) * out_dim + row] = v;
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        if (t < m_cnt) {
+            float v = sums[t];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffff, v, off);
+            }
+            if (lane == 0) {
+                out[(size_t)(m0 + t) * out_dim + row] = v;
+            }
         }
     }
 }
