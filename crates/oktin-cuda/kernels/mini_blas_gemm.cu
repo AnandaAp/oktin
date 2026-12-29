@@ -410,31 +410,25 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
 
     auto stage_step = [&](int buf, int step) {
         int g = step >> 2;
-        if (tid < DP4A_BM) {
-            int ml = tid;
+        if (tid < 128) {
+            int ml = tid >> 1;      // 0..63
+            int half = tid & 1;     // 0: x,y (k=0..7), 1: z,w (k=8..15)
             int mg = m0 + ml;
             int4 xv = (mg < M)
                 ? __ldg(&x_i4[(size_t)mg * packed_u64 + step])
                 : make_int4(0, 0, 0, 0);
-            uint32_t ux0 = (uint32_t)xv.x, uy0 = (uint32_t)xv.y;
-            uint32_t ux1 = (uint32_t)xv.z, uy1 = (uint32_t)xv.w;
-            s_x[buf][0][ml]  = (float)(int8_t)ux0;
-            s_x[buf][1][ml]  = (float)(int8_t)(ux0 >> 8);
-            s_x[buf][2][ml]  = (float)(int8_t)(ux0 >> 16);
-            s_x[buf][3][ml]  = (float)(int8_t)(ux0 >> 24);
-            s_x[buf][4][ml]  = (float)(int8_t)uy0;
-            s_x[buf][5][ml]  = (float)(int8_t)(uy0 >> 8);
-            s_x[buf][6][ml]  = (float)(int8_t)(uy0 >> 16);
-            s_x[buf][7][ml]  = (float)(int8_t)(uy0 >> 24);
-            s_x[buf][8][ml]  = (float)(int8_t)ux1;
-            s_x[buf][9][ml]  = (float)(int8_t)(ux1 >> 8);
-            s_x[buf][10][ml] = (float)(int8_t)(ux1 >> 16);
-            s_x[buf][11][ml] = (float)(int8_t)(ux1 >> 24);
-            s_x[buf][12][ml] = (float)(int8_t)uy1;
-            s_x[buf][13][ml] = (float)(int8_t)(uy1 >> 8);
-            s_x[buf][14][ml] = (float)(int8_t)(uy1 >> 16);
-            s_x[buf][15][ml] = (float)(int8_t)(uy1 >> 24);
-            if ((step & 3) == 0) {
+            uint32_t u0 = half ? (uint32_t)xv.z : (uint32_t)xv.x;
+            uint32_t u1 = half ? (uint32_t)xv.w : (uint32_t)xv.y;
+            int kb = half << 3;
+            s_x[buf][kb + 0][ml] = (float)(int8_t)u0;
+            s_x[buf][kb + 1][ml] = (float)(int8_t)(u0 >> 8);
+            s_x[buf][kb + 2][ml] = (float)(int8_t)(u0 >> 16);
+            s_x[buf][kb + 3][ml] = (float)(int8_t)(u0 >> 24);
+            s_x[buf][kb + 4][ml] = (float)(int8_t)u1;
+            s_x[buf][kb + 5][ml] = (float)(int8_t)(u1 >> 8);
+            s_x[buf][kb + 6][ml] = (float)(int8_t)(u1 >> 16);
+            s_x[buf][kb + 7][ml] = (float)(int8_t)(u1 >> 24);
+            if (half == 0 && (step & 3) == 0) {
                 int sbuf = g & 1;
                 if (mg < M) {
                     size_t xg = (size_t)mg * groups_k + g;
@@ -445,33 +439,27 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
                     s_xb[sbuf][ml] = 0.0f;
                 }
             }
-        } else if (tid < DP4A_BM + DP4A_BN) {
-            int nl = tid - DP4A_BM;
+        } else {
+            int wt = tid - 128;
+            int nl = wt >> 1;       // 0..63
+            int half = wt & 1;      // 0: pw.x (k=0..7), 1: pw.y (k=8..15)
             int ng = n0 + nl;
             uint2 pw = (ng < N)
                 ? __ldg(&w_u64[(size_t)ng * packed_u64 + step])
                 : make_uint2(0u, 0u);
-            uint32_t lo0 = pw.x & 0x0F0F0F0Fu;
-            uint32_t hi0 = (pw.x >> 4) & 0x0F0F0F0Fu;
-            uint32_t lo1 = pw.y & 0x0F0F0F0Fu;
-            uint32_t hi1 = (pw.y >> 4) & 0x0F0F0F0Fu;
-            s_w[buf][0][nl]  = (float)(lo0 & 0xFFu);
-            s_w[buf][1][nl]  = (float)((lo0 >> 8) & 0xFFu);
-            s_w[buf][2][nl]  = (float)((lo0 >> 16) & 0xFFu);
-            s_w[buf][3][nl]  = (float)((lo0 >> 24) & 0xFFu);
-            s_w[buf][4][nl]  = (float)(hi0 & 0xFFu);
-            s_w[buf][5][nl]  = (float)((hi0 >> 8) & 0xFFu);
-            s_w[buf][6][nl]  = (float)((hi0 >> 16) & 0xFFu);
-            s_w[buf][7][nl]  = (float)((hi0 >> 24) & 0xFFu);
-            s_w[buf][8][nl]  = (float)(lo1 & 0xFFu);
-            s_w[buf][9][nl]  = (float)((lo1 >> 8) & 0xFFu);
-            s_w[buf][10][nl] = (float)((lo1 >> 16) & 0xFFu);
-            s_w[buf][11][nl] = (float)((lo1 >> 24) & 0xFFu);
-            s_w[buf][12][nl] = (float)(hi1 & 0xFFu);
-            s_w[buf][13][nl] = (float)((hi1 >> 8) & 0xFFu);
-            s_w[buf][14][nl] = (float)((hi1 >> 16) & 0xFFu);
-            s_w[buf][15][nl] = (float)((hi1 >> 24) & 0xFFu);
-            if ((step & 3) == 0) {
+            uint32_t word = half ? pw.y : pw.x;
+            uint32_t lo = word & 0x0F0F0F0Fu;
+            uint32_t hi = (word >> 4) & 0x0F0F0F0Fu;
+            int kb = half << 3;
+            s_w[buf][kb + 0][nl] = (float)(lo & 0xFFu);
+            s_w[buf][kb + 1][nl] = (float)((lo >> 8) & 0xFFu);
+            s_w[buf][kb + 2][nl] = (float)((lo >> 16) & 0xFFu);
+            s_w[buf][kb + 3][nl] = (float)((lo >> 24) & 0xFFu);
+            s_w[buf][kb + 4][nl] = (float)(hi & 0xFFu);
+            s_w[buf][kb + 5][nl] = (float)((hi >> 8) & 0xFFu);
+            s_w[buf][kb + 6][nl] = (float)((hi >> 16) & 0xFFu);
+            s_w[buf][kb + 7][nl] = (float)((hi >> 24) & 0xFFu);
+            if (half == 0 && (step & 3) == 0) {
                 int sbuf = g & 1;
                 s_ws[sbuf][nl] = (ng < N)
                     ? mini_blas_bf16_to_f32(__ldg(&w_scales[(size_t)ng * groups_k + g]))

@@ -566,6 +566,15 @@ unsafe extern "C" {
         batch_m: i32,
         n: i32,
     ) -> i32;
+    pub(super) fn oktin_swiglu_silu_mul_quantize_q8_g64_batch(
+        d_gate: *const f32,
+        d_up: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        batch_m: i32,
+        n: i32,
+    ) -> i32;
     pub(super) fn oktin_q4_gemm_dp4a_prefill(
         d_weight_q4: *const u8,
         d_scales_bf16: *const c_void,
