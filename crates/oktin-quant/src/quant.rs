@@ -1219,18 +1219,28 @@ mod tests {
             tiled.repack_4row_tiles();
             assert!(tiled.tiled_4row);
             let tiled_out = tiled.matvec(&x);
+            let full_tiled_rows = out_dim & !3;
             for r in 0..out_dim {
                 let mut d_orig = Vec::new();
                 let mut d_tiled = Vec::new();
                 orig.dequant_row_into(r, &mut d_orig);
                 tiled.dequant_row_into(r, &mut d_tiled);
                 assert_eq!(d_orig, d_tiled, "dequant_row_into mismatch row {r}");
-                let fp32_ref: f32 = d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
-                assert!(
-                    (tiled_out[r] - fp32_ref).abs() <= 1e-4,
-                    "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
-                    tiled_out[r]
-                );
+                if r < full_tiled_rows {
+                    let fp32_ref: f32 = d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
+                    assert!(
+                        (tiled_out[r] - fp32_ref).abs() <= 1e-4,
+                        "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
+                        tiled_out[r]
+                    );
+                } else {
+                    assert!(
+                        (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
+                        "repack tail mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
+                        orig_out[r],
+                        tiled_out[r]
+                    );
+                }
                 #[cfg(not(target_arch = "aarch64"))]
                 assert!(
                     (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
@@ -1254,6 +1264,7 @@ mod tests {
                 restored_rm.scales_to_bf16_bytes(),
                 restored_t4.scales_to_bf16_bytes()
             );
+            let restored_rm_out = restored_rm.matvec(&x);
             let restored_t4_out = restored_t4.matvec(&x);
             for r in 0..out_dim {
                 let mut d_rm = Vec::new();
@@ -1261,16 +1272,22 @@ mod tests {
                 restored_rm.dequant_row_into(r, &mut d_rm);
                 restored_t4.dequant_row_into(r, &mut d_t4);
                 assert_eq!(d_rm, d_t4, "restored dequant mismatch row {r}");
-                let fp32_ref: f32 = d_rm.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
-                assert!(
-                    (restored_t4_out[r] - fp32_ref).abs() <= 1e-4,
-                    "restored_t4 fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
-                    restored_t4_out[r]
-                );
+                if r < full_tiled_rows {
+                    let fp32_ref: f32 = d_rm.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
+                    assert!(
+                        (restored_t4_out[r] - fp32_ref).abs() <= 1e-4,
+                        "restored_t4 fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
+                        restored_t4_out[r]
+                    );
+                } else {
+                    assert_eq!(
+                        restored_rm_out[r], restored_t4_out[r],
+                        "restored tail mismatch at ({out_dim}x{in_dim}) row {r}"
+                    );
+                }
             }
             #[cfg(not(target_arch = "aarch64"))]
-            assert_eq!(restored_rm.matvec(&x), restored_t4_out);
-            let _ = &orig_out;
+            assert_eq!(restored_rm_out, restored_t4_out);
         }
     }
 }
