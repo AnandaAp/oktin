@@ -1,4 +1,5 @@
 pub mod calibrate;
+pub mod cold_load;
 pub mod cuda_loader;
 pub mod noise_shed;
 pub mod profiles;
