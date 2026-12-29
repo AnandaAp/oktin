@@ -7,6 +7,7 @@ license.workspace = true
 description = "Native shared, quantized (Q8/Q4), and tiered (HOT/WARM/COLD) KV Cache for Oktin"
 
 [dependencies]
+oktin-protocol = { path = "../oktin-protocol" }
 
 [lints]
 workspace = true

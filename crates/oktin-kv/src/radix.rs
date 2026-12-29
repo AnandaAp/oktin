@@ -1,27 +1,54 @@
 //! Compact radix-tree prefix cache for shared multi-turn and multi-agent token prefixes.
 //!
 //! Inspired by SGLang's RadixAttention: stores variable-length token-ID segments on edges,
-//! splits nodes on partial matches, and supports LRU eviction of unreferenced leaves.
+//! splits nodes on partial matches, partitions trees by `session_key` to prevent cross-client
+//! timing probes, supports instant tombstone invalidation with refcount-gated zeroization,
+//! and enforces bounded capacity via LRU eviction of unreferenced leaves.
 
-use std::collections::HashMap;
+#[inline]
+fn map_get<K: Ord>(entries: &[(K, usize)], key: &K) -> Option<usize> {
+    entries
+        .binary_search_by(|(k, _)| k.cmp(key))
+        .ok()
+        .map(|i| entries[i].1)
+}
+
+#[inline]
+fn map_insert<K: Ord>(entries: &mut Vec<(K, usize)>, key: K, val: usize) {
+    match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+        Ok(i) => entries[i].1 = val,
+        Err(i) => entries.insert(i, (key, val)),
+    }
+}
+
+#[inline]
+fn map_remove<K: Ord>(entries: &mut Vec<(K, usize)>, key: &K) {
+    if let Ok(i) = entries.binary_search_by(|(k, _)| k.cmp(key)) {
+        entries.remove(i);
+    }
+}
 
 #[derive(Debug)]
 struct RadixNode {
-    /// Edge label (token IDs leading into this node). Empty only for the root.
+    /// Edge label (token IDs leading into this node). Empty only for session roots or freed slots.
     tokens: Vec<u32>,
     /// Children indexed by the first token ID on the child edge.
-    children: HashMap<u32, usize>,
+    children: Vec<(u32, usize)>,
     parent: Option<usize>,
     /// Opaque KV block/slot handle associated with the end of this segment.
     slot_id: Option<u64>,
+    session_key: u64,
+    tombstoned: bool,
+    generation: u64,
     ref_count: usize,
     last_access: u64,
 }
 
-/// Prefix match returned by [`RadixPrefixTree::longest_match`].
+/// Prefix match returned by [`RadixPrefixTree::longest_match`] and
+/// [`RadixPrefixTree::longest_match_for_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixMatch {
-    /// Number of leading tokens matched against cached nodes.
+    /// Number of leading tokens matched against live (non-tombstoned) cached nodes.
     pub matched_tokens: usize,
     /// Slot IDs along the matched path (in root-to-leaf order).
     pub slot_ids: Vec<u64>,
@@ -29,11 +56,15 @@ pub struct PrefixMatch {
     pub node_id: usize,
 }
 
-/// Pure-Rust radix tree mapping token-ID prefixes to KV slot handles.
+/// Pure-Rust session-partitioned radix tree mapping token-ID prefixes to KV slot handles.
 pub struct RadixPrefixTree {
     nodes: Vec<RadixNode>,
+    session_roots: Vec<(u64, usize)>,
+    default_session_coupled: bool,
     free_list: Vec<usize>,
     clock: u64,
+    generation: u64,
+    boot_nonce: u64,
     total_tokens: usize,
 }
 
@@ -44,21 +75,68 @@ impl Default for RadixPrefixTree {
 }
 
 impl RadixPrefixTree {
-    /// Creates an empty radix prefix tree with a root node.
+    /// Creates an empty radix prefix tree with a default root node for `session_key = 0`
+    /// and the current process boot nonce.
     pub fn new() -> Self {
+        Self::with_boot_nonce(crate::process_boot_nonce())
+    }
+
+    /// Creates an empty radix prefix tree bound to an explicit `boot_nonce`.
+    pub fn with_boot_nonce(boot_nonce: u64) -> Self {
+        let session_roots = vec![(0u64, 0usize)];
         Self {
             nodes: vec![RadixNode {
                 tokens: Vec::new(),
-                children: HashMap::new(),
+                children: Vec::new(),
                 parent: None,
                 slot_id: None,
-                ref_count: 1, // root is always pinned
+                session_key: 0,
+                tombstoned: false,
+                generation: 0,
+                ref_count: 1, // session roots are always pinned
                 last_access: 0,
             }],
+            session_roots,
+            default_session_coupled: false,
             free_list: Vec::new(),
             clock: 0,
+            generation: 0,
+            boot_nonce,
             total_tokens: 0,
         }
+    }
+
+    /// Returns the process-boot nonce bound to this radix tree.
+    pub fn boot_nonce(&self) -> u64 {
+        self.boot_nonce
+    }
+
+    /// Returns the current monotonic invalidation generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns whether `session_key` currently has any live cached nodes.
+    pub fn has_session(&self, session_key: u64) -> bool {
+        map_get(&self.session_roots, &session_key)
+            .and_then(|root| self.nodes.get(root))
+            .is_some_and(|n| !n.children.is_empty())
+    }
+
+    /// Returns `true` if default session `0` has ever had radix entries inserted, so coupled
+    /// legacy lookups fail closed even after full invalidation/reclamation empties the subtree.
+    pub fn is_default_session_coupled(&self) -> bool {
+        self.default_session_coupled
+    }
+
+    /// Returns whether `node_id` is currently marked tombstoned.
+    pub fn is_tombstoned(&self, node_id: usize) -> bool {
+        self.nodes.get(node_id).is_some_and(|n| n.tombstoned)
+    }
+
+    /// Returns the active pin reference count for `node_id`.
+    pub fn node_ref_count(&self, node_id: usize) -> usize {
+        self.nodes.get(node_id).map_or(0, |n| n.ref_count)
     }
 
     fn alloc_node(&mut self, node: RadixNode) -> usize {
@@ -72,7 +150,27 @@ impl RadixPrefixTree {
         }
     }
 
-    /// Returns total cached token count across all live edges.
+    fn get_or_create_session_root(&mut self, session_key: u64) -> usize {
+        if let Some(root) = map_get(&self.session_roots, &session_key) {
+            return root;
+        }
+        let cur_gen = self.generation;
+        let root = self.alloc_node(RadixNode {
+            tokens: Vec::new(),
+            children: Vec::new(),
+            parent: None,
+            slot_id: None,
+            session_key,
+            tombstoned: false,
+            generation: cur_gen,
+            ref_count: 1,
+            last_access: 0,
+        });
+        map_insert(&mut self.session_roots, session_key, root);
+        root
+    }
+
+    /// Returns total live (non-tombstoned) cached token count across all sessions.
     pub fn cached_tokens(&self) -> usize {
         self.total_tokens
     }
@@ -86,17 +184,76 @@ impl RadixPrefixTree {
         a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
     }
 
-    /// Finds the longest cached prefix matching `tokens`, updating LRU timestamps.
+    fn recycle_leaf_node(&mut self, nid: usize) {
+        if let Some(first) = self.nodes[nid].tokens.first().copied()
+            && let Some(pid) = self.nodes[nid].parent
+            && map_get(&self.nodes[pid].children, &first) == Some(nid)
+        {
+            map_remove(&mut self.nodes[pid].children, &first);
+        }
+        let was_live = !self.nodes[nid].tombstoned;
+        let len = self.nodes[nid].tokens.len();
+        oktin_protocol::zeroize_u32(&mut self.nodes[nid].tokens);
+        self.nodes[nid].tokens.clear();
+        self.nodes[nid].children.clear();
+        self.nodes[nid].slot_id = None;
+        self.nodes[nid].parent = None;
+        self.nodes[nid].tombstoned = false;
+        self.nodes[nid].ref_count = 0;
+        self.free_list.push(nid);
+        if was_live {
+            self.total_tokens = self.total_tokens.saturating_sub(len);
+        }
+    }
+
+    fn reclaim_unpinned_tombstoned_subtree(&mut self, root_id: usize) {
+        let mut stack = vec![(root_id, false)];
+        while let Some((nid, visited)) = stack.pop() {
+            if visited {
+                if self.nodes[nid].tombstoned
+                    && self.nodes[nid].parent.is_some()
+                    && self.nodes[nid].ref_count == 0
+                    && self.nodes[nid].children.is_empty()
+                {
+                    self.recycle_leaf_node(nid);
+                }
+            } else {
+                stack.push((nid, true));
+                let children: Vec<usize> = self.nodes[nid].children.iter().map(|&(_, c)| c).collect();
+                for cid in children {
+                    stack.push((cid, false));
+                }
+            }
+        }
+    }
+
+    /// Finds the longest live cached prefix matching `tokens` in default session `0`.
     pub fn longest_match(&mut self, tokens: &[u32]) -> PrefixMatch {
+        self.longest_match_for_session(0, tokens)
+    }
+
+    /// Finds the longest live (non-tombstoned) cached prefix matching `tokens`
+    /// strictly within `session_key`, updating LRU timestamps.
+    pub fn longest_match_for_session(&mut self, session_key: u64, tokens: &[u32]) -> PrefixMatch {
         let now = self.tick();
-        let mut cur = 0usize;
+        let Some(root) = map_get(&self.session_roots, &session_key) else {
+            return PrefixMatch {
+                matched_tokens: 0,
+                slot_ids: Vec::new(),
+                node_id: 0,
+            };
+        };
+        let mut cur = root;
         let mut pos = 0usize;
         let mut slot_ids = Vec::new();
 
         while pos < tokens.len() {
-            let Some(&child_id) = self.nodes[cur].children.get(&tokens[pos]) else {
+            let Some(child_id) = map_get(&self.nodes[cur].children, &tokens[pos]) else {
                 break;
             };
+            if self.nodes[child_id].tombstoned {
+                break;
+            }
             let matched = Self::common_prefix_len(&self.nodes[child_id].tokens, &tokens[pos..]);
             let edge_len = self.nodes[child_id].tokens.len();
             if matched == 0 {
@@ -124,30 +281,54 @@ impl RadixPrefixTree {
         }
     }
 
-    /// Inserts `tokens` associated with `slot_id`, splitting an existing edge if needed.
-    /// Returns the node index at the end of `tokens`.
+    /// Inserts `tokens` associated with `slot_id` into default session `0`.
     pub fn insert(&mut self, tokens: &[u32], slot_id: u64) -> usize {
+        self.insert_for_session(0, tokens, slot_id)
+    }
+
+    /// Inserts `tokens` associated with `slot_id` into `session_key`'s isolated tree,
+    /// splitting an existing edge if needed. Returns the node index at the end of `tokens`.
+    pub fn insert_for_session(&mut self, session_key: u64, tokens: &[u32], slot_id: u64) -> usize {
         let now = self.tick();
-        if tokens.is_empty() {
-            return 0;
+        if session_key == 0 {
+            self.default_session_coupled = true;
         }
-        let mut cur = 0usize;
+        let root = self.get_or_create_session_root(session_key);
+        if tokens.is_empty() {
+            return root;
+        }
+        let cur_gen = self.generation;
+        let mut cur = root;
         let mut pos = 0usize;
 
         while pos < tokens.len() {
             let first = tokens[pos];
-            let Some(&child_id) = self.nodes[cur].children.get(&first) else {
+            if let Some(existing) = map_get(&self.nodes[cur].children, &first)
+                && self.nodes[existing].tombstoned
+            {
+                // Detach tombstoned child so a fresh live node can take its key. If `existing`
+                // is still pinned (`ref_count > 0`), it remains safely orphaned until `unpin()`
+                // drops `ref_count == 0`, where `recycle_leaf_node` guards parent removal via
+                // `children.get(&first) == Some(&nid)`.
+                map_remove(&mut self.nodes[cur].children, &first);
+                self.reclaim_unpinned_tombstoned_subtree(existing);
+            }
+
+            let Some(child_id) = map_get(&self.nodes[cur].children, &first) else {
                 let seg = tokens[pos..].to_vec();
                 self.total_tokens += seg.len();
                 let new_id = self.alloc_node(RadixNode {
                     tokens: seg,
-                    children: HashMap::new(),
+                    children: Vec::new(),
                     parent: Some(cur),
                     slot_id: Some(slot_id),
+                    session_key,
+                    tombstoned: false,
+                    generation: cur_gen,
                     ref_count: 0,
                     last_access: now,
                 });
-                self.nodes[cur].children.insert(first, new_id);
+                map_insert(&mut self.nodes[cur].children, first, new_id);
                 return new_id;
             };
 
@@ -162,19 +343,21 @@ impl RadixPrefixTree {
                 let old_tokens = std::mem::replace(&mut self.nodes[child_id].tokens, suffix);
                 let parent = self.nodes[child_id].parent;
 
-                let mut split_children = HashMap::new();
-                split_children.insert(suffix_first, child_id);
+                let split_children = vec![(suffix_first, child_id)];
                 let ends_here = pos + matched == tokens.len();
                 let split_id = self.alloc_node(RadixNode {
                     tokens: old_tokens,
                     children: split_children,
                     parent,
                     slot_id: if ends_here { Some(slot_id) } else { None },
+                    session_key,
+                    tombstoned: false,
+                    generation: cur_gen,
                     ref_count: self.nodes[child_id].ref_count,
                     last_access: now,
                 });
                 self.nodes[child_id].parent = Some(split_id);
-                self.nodes[cur].children.insert(first, split_id);
+                map_insert(&mut self.nodes[cur].children, first, split_id);
 
                 if ends_here {
                     return split_id;
@@ -188,64 +371,189 @@ impl RadixPrefixTree {
         }
 
         self.nodes[cur].slot_id = Some(slot_id);
+        self.nodes[cur].generation = cur_gen;
         cur
     }
 
-    /// Increments ref-counts from `node_id` up to the root so active requests cannot be evicted.
-    pub fn pin(&mut self, mut node_id: usize) {
-        while node_id != 0 {
-            if let Some(n) = self.nodes.get_mut(node_id) {
-                n.ref_count = n.ref_count.saturating_add(1);
-                node_id = n.parent.unwrap_or(0);
-            } else {
-                break;
+    /// Tombstones every node in `session_key` matching `slot_id` along with all of its
+    /// descendants, making them immediately un-matchable. Unpinned leaves (`ref_count == 0`)
+    /// are zeroized and reclaimed immediately; pinned nodes defer reclamation until `unpin`.
+    /// Returns the number of newly tombstoned nodes.
+    pub fn invalidate_from_slot(&mut self, session_key: u64, slot_id: u64) -> usize {
+        let Some(root) = map_get(&self.session_roots, &session_key) else {
+            return 0;
+        };
+        let mut roots_to_tombstone = Vec::new();
+        let mut dfs = vec![root];
+        while let Some(nid) = dfs.pop() {
+            if nid != root && !self.nodes[nid].tombstoned && self.nodes[nid].session_key == session_key && self.nodes[nid].slot_id == Some(slot_id)
+            {
+                roots_to_tombstone.push(nid);
+                continue;
             }
+            for &(_, cid) in &self.nodes[nid].children {
+                dfs.push(cid);
+            }
+        }
+        if roots_to_tombstone.is_empty() {
+            return 0;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let cur_gen = self.generation;
+        let mut invalidated = 0usize;
+
+        for &target in &roots_to_tombstone {
+            let mut sub = vec![target];
+            while let Some(nid) = sub.pop() {
+                if !self.nodes[nid].tombstoned {
+                    self.nodes[nid].tombstoned = true;
+                    self.nodes[nid].generation = cur_gen;
+                    self.total_tokens = self
+                        .total_tokens
+                        .saturating_sub(self.nodes[nid].tokens.len());
+                    invalidated += 1;
+                }
+                for &(_, cid) in &self.nodes[nid].children {
+                    sub.push(cid);
+                }
+            }
+            self.reclaim_unpinned_tombstoned_subtree(target);
+        }
+        invalidated
+    }
+
+    /// Tombstones all live nodes belonging to `session_key`.
+    pub fn invalidate_session(&mut self, session_key: u64) -> usize {
+        self.invalidate_session_with_slots(session_key).0
+    }
+
+    /// Tombstones all live nodes belonging to `session_key`, returning
+    /// `(invalidated_nodes, invalidated_slot_ids)` so callers can reclaim matching
+    /// unpinned KV block metadata even for non-active sessions.
+    pub fn invalidate_session_with_slots(&mut self, session_key: u64) -> (usize, Vec<u64>) {
+        let Some(root) = map_get(&self.session_roots, &session_key) else {
+            return (0, Vec::new());
+        };
+        let top_children: Vec<usize> = self.nodes[root].children.iter().map(|&(_, c)| c).collect();
+        if top_children.is_empty() {
+            return (0, Vec::new());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let cur_gen = self.generation;
+        let mut invalidated = 0usize;
+        let mut invalidated_slots = Vec::new();
+        for cid in top_children {
+            let mut sub = vec![cid];
+            while let Some(nid) = sub.pop() {
+                if let Some(slot) = self.nodes[nid].slot_id {
+                    invalidated_slots.push(slot);
+                }
+                if !self.nodes[nid].tombstoned {
+                    self.nodes[nid].tombstoned = true;
+                    self.nodes[nid].generation = cur_gen;
+                    self.total_tokens = self
+                        .total_tokens
+                        .saturating_sub(self.nodes[nid].tokens.len());
+                    invalidated += 1;
+                }
+                for &(_, grand) in &self.nodes[nid].children {
+                    sub.push(grand);
+                }
+            }
+            self.reclaim_unpinned_tombstoned_subtree(cid);
+        }
+        (invalidated, invalidated_slots)
+    }
+
+    /// Tombstones all live nodes across every session in the tree.
+    pub fn invalidate_all(&mut self) -> usize {
+        let sessions: Vec<u64> = self.session_roots.iter().map(|&(sk, _)| sk).collect();
+        let mut total = 0usize;
+        for sk in sessions {
+            total += self.invalidate_session(sk);
+        }
+        total
+    }
+
+    /// Increments ref-counts from `node_id` up to its session root so active requests cannot be evicted.
+    pub fn pin(&mut self, mut node_id: usize) {
+        while let Some(n) = self.nodes.get_mut(node_id) {
+            let Some(pid) = n.parent else {
+                break;
+            };
+            n.ref_count = n.ref_count.saturating_add(1);
+            node_id = pid;
         }
     }
 
-    /// Decrements ref-counts from `node_id` up to the root.
+    /// Decrements ref-counts from `node_id` up to its session root, reclaiming any
+    /// tombstoned leaves whose `ref_count` drops to `0`.
     pub fn unpin(&mut self, mut node_id: usize) {
-        while node_id != 0 {
-            if let Some(n) = self.nodes.get_mut(node_id) {
-                n.ref_count = n.ref_count.saturating_sub(1);
-                node_id = n.parent.unwrap_or(0);
-            } else {
+        while let Some(n) = self.nodes.get_mut(node_id) {
+            let Some(pid) = n.parent else {
                 break;
+            };
+            n.ref_count = n.ref_count.saturating_sub(1);
+            let should_reclaim = n.tombstoned && n.ref_count == 0 && n.children.is_empty();
+            if should_reclaim {
+                self.recycle_leaf_node(node_id);
             }
+            node_id = pid;
         }
     }
 
     /// Evicts least-recently-used unpinned leaves until `cached_tokens() <= max_tokens`
-    /// or no evictable leaves remain. Returns the number of evicted tokens.
+    /// or no evictable leaves remain. Returns the number of evicted live tokens.
     pub fn evict_to_budget(&mut self, max_tokens: usize) -> usize {
+        self.evict_to_budget_with_slots(max_tokens).0
+    }
+
+    /// Evicts least-recently-used unpinned leaves until `cached_tokens() <= max_tokens`
+    /// and returns `(evicted_live_tokens, evicted_slot_ids)` so coupled block stores can
+    /// reclaim orphaned entries.
+    pub fn evict_to_budget_with_slots(&mut self, max_tokens: usize) -> (usize, Vec<u64>) {
         let mut evicted_tokens = 0usize;
+        let mut evicted_slots = Vec::new();
         while self.total_tokens > max_tokens {
             let victim = self
                 .nodes
                 .iter()
                 .enumerate()
-                .skip(1)
-                .filter(|(_, n)| !n.tokens.is_empty() && n.children.is_empty() && n.ref_count == 0)
-                .min_by_key(|(_, n)| n.last_access)
+                .filter(|(_, n)| {
+                    n.parent.is_some()
+                        && !n.tokens.is_empty()
+                        && n.children.is_empty()
+                        && n.ref_count == 0
+                })
+                .min_by_key(|(_, n)| (!n.tombstoned, n.last_access))
                 .map(|(id, _)| id);
 
             let Some(vid) = victim else {
                 break;
             };
+            let was_live = !self.nodes[vid].tombstoned;
             let removed_len = self.nodes[vid].tokens.len();
-            let first = self.nodes[vid].tokens[0];
-            let parent = self.nodes[vid].parent;
-            self.nodes[vid].tokens.clear();
-            self.nodes[vid].slot_id = None;
-            self.nodes[vid].parent = None;
-            self.free_list.push(vid);
-            if let Some(pid) = parent {
-                self.nodes[pid].children.remove(&first);
+            if let Some(slot_id) = self.nodes[vid].slot_id {
+                evicted_slots.push(slot_id);
             }
-            self.total_tokens = self.total_tokens.saturating_sub(removed_len);
-            evicted_tokens += removed_len;
+            self.recycle_leaf_node(vid);
+            if was_live {
+                evicted_tokens += removed_len;
+            }
         }
-        evicted_tokens
+        // Reclaim empty non-default session roots to keep `session_roots` bounded.
+        let empty_sessions: Vec<(u64, usize)> = self
+            .session_roots
+            .iter()
+            .copied()
+            .filter(|&(sk, rid)| sk != 0 && self.nodes[rid].children.is_empty())
+            .collect();
+        for (sk, rid) in empty_sessions {
+            map_remove(&mut self.session_roots, &sk);
+            self.nodes[rid].ref_count = 0;
+            self.free_list.push(rid);
+        }
+        (evicted_tokens, evicted_slots)
     }
 }
 
@@ -304,5 +612,45 @@ mod tests {
         assert_eq!(tree.longest_match(&[1, 2, 3, 4, 5]).matched_tokens, 5);
         tree.unpin(n1);
         assert_eq!(tree.evict_to_budget(0), 5);
+    }
+
+    #[test]
+    fn test_radix_session_isolation_and_tombstone_invalidation() {
+        let mut tree = RadixPrefixTree::new();
+        let s1 = 101u64;
+        let s2 = 202u64;
+        let _b0 = tree.insert_for_session(s1, &[1, 2, 3, 4], 10);
+        let b1 = tree.insert_for_session(s1, &[1, 2, 3, 4, 5, 6, 7, 8], 20);
+        let _b2 = tree.insert_for_session(s1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 30);
+
+        // Session 2 MUST NOT match Session 1's prefix.
+        assert_eq!(
+            tree.longest_match_for_session(s2, &[1, 2, 3, 4, 5, 6, 7, 8])
+                .matched_tokens,
+            0
+        );
+        // Session 1 matches full 12 tokens.
+        assert_eq!(
+            tree.longest_match_for_session(s1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+                .matched_tokens,
+            12
+        );
+
+        // Pin b1 (simulating concurrent in-flight reader), then tombstone from slot 20 (b1..end).
+        tree.pin(b1);
+        let invalidated = tree.invalidate_from_slot(s1, 20);
+        assert_eq!(invalidated, 2); // b1 and b2 tombstoned
+        assert!(tree.is_tombstoned(b1));
+        assert_eq!(tree.node_ref_count(b1), 1);
+
+        // Immediately un-matchable beyond block 0 (4 tokens).
+        let m = tree.longest_match_for_session(s1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(m.matched_tokens, 4);
+        assert_eq!(m.slot_ids, vec![10]);
+
+        // Unpinning b1 drops ref_count to 0 and reclaims the tombstoned node cleanly.
+        tree.unpin(b1);
+        assert_eq!(tree.node_ref_count(b1), 0);
+        assert_eq!(tree.cached_tokens(), 4);
     }
 }

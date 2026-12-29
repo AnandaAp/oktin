@@ -139,8 +139,15 @@ pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or_else(|| {
-                let cores = physical_cores();
-                if cores >= 4 { cores - 1 } else { cores.max(1) }
+                let (cores, is_heterogeneous) = physical_cores_info();
+                // On hybrid P/E-core CPUs, use full P-core count (E-cores handle OS/compositor).
+                if is_heterogeneous {
+                    cores.max(1)
+                } else if cores >= 4 {
+                    cores - 1
+                } else {
+                    cores.max(1)
+                }
             });
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -154,13 +161,19 @@ pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
 #[inline]
 pub(crate) fn run_in_cpu_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if let Some(pool) = cpu_pool() {
-        pool.install(f)
+        if pool.current_thread_index().is_some() {
+            f()
+        } else {
+            pool.install(f)
+        }
     } else {
         f()
     }
 }
 
-pub(crate) fn physical_cores() -> usize {
+/// Returns `(compute_cores, is_heterogeneous)`.
+/// On Windows hybrid P/E CPUs, `compute_cores` is the P-core count (`EfficiencyClass == max`).
+pub(crate) fn physical_cores_info() -> (usize, bool) {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -180,7 +193,7 @@ pub(crate) fn physical_cores() -> usize {
                 }
             }
             if !cores.is_empty() {
-                return cores.len().min(logical);
+                return (cores.len().min(logical), false);
             }
         }
     }
@@ -193,7 +206,7 @@ pub(crate) fn physical_cores() -> usize {
             if out.status.success() {
                 if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() {
                     if n > 0 {
-                        return n.min(logical);
+                        return (n.min(logical), false);
                     }
                 }
             }
@@ -201,11 +214,95 @@ pub(crate) fn physical_cores() -> usize {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(info) = windows_physical_cores_info() {
+            return (info.0.clamp(1, logical), info.1);
+        }
         if logical > 2 {
-            return (logical / 2).max(1);
+            return ((logical / 2).max(1), false);
         }
     }
-    logical
+    (logical, false)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_physical_cores_info() -> Option<(usize, bool)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: i32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const RELATION_PROCESSOR_CORE: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let mut len: u32 = 0;
+    // SAFETY: First call with null buffer queries required byte length.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len)
+    };
+    if ok != 0 || len == 0 {
+        return None;
+    }
+    // SAFETY: `GetLastError` takes no pointers and reads the calling thread's last-error slot.
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return None;
+    }
+    // Back the buffer with `u64` words so `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX`
+    // (8-byte aligned due to `KAFFINITY`) always meets its alignment contract.
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `words` provides at least `len` writable, 8-byte aligned bytes.
+    let ok2 = unsafe {
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            words.as_mut_ptr().cast::<u8>(),
+            &mut len,
+        )
+    };
+    if ok2 == 0 {
+        return None;
+    }
+    // SAFETY: `words` is initialized `u64` storage of length `words.len() * 8` bytes.
+    let buf: &[u8] =
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) };
+    let total = (len as usize).min(buf.len());
+    let mut offset = 0usize;
+    let mut classes: Vec<u8> = Vec::new();
+    while offset + 10 <= total {
+        let rel = i32::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let size = u32::from_le_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        if size < 10 || size > total - offset {
+            break;
+        }
+        if rel == RELATION_PROCESSOR_CORE {
+            // PROCESSOR_RELATIONSHIP.EfficiencyClass sits at offset + 9.
+            classes.push(buf[offset + 9]);
+        }
+        offset += size;
+    }
+    if classes.is_empty() {
+        return None;
+    }
+    let min_eff = *classes.iter().min().unwrap_or(&0);
+    let max_eff = *classes.iter().max().unwrap_or(&0);
+    if max_eff > min_eff {
+        let p_cores = classes.iter().filter(|&&e| e == max_eff).count();
+        Some((p_cores.max(1), true))
+    } else {
+        Some((classes.len(), false))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
