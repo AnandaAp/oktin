@@ -272,3 +272,21 @@ Environment: Windows `x86_64`, VS 2022 (`17.14`) + CUDA `12.9` (`OKTIN_CUDA_ARCH
 | **CUDA (`--device gpu`, auto `k8v4`)** | **`1,093.79 ms`** | **`518.56 ms`** | `512 tok` | **`26.15 tok/s`**\* | `1,029.53 / 87.50 MiB` | **`1,164 MiB`** / `1,117 MiB` | `928 MHz` / `800 MHz` (throttled) |
 
 *\*MX130 thermally throttled to `928 MHz` core / `800 MHz` mem near the end of the 512-token generation (`~29–31 tok/s` when cool). Compared to CPU, CUDA delivered `1.74×` decode TPS, `1.28×` faster TTFT, and `4.35×` lower peak RAM.*
+
+---
+
+## 12. Local Windows Laptop MX130 (`sm_50`) — `perf/all-combined` (`10931f7`, Post Q8-Fix + PR H1 + PR H2)
+
+Environment: Windows `x86_64`, VS 2022 (`17.14`) + CUDA `12.9` (`OKTIN_CUDA_ARCH=sm_50`), `NVIDIA GeForce MX130` (`2,048 MiB`), `qwen3-1.7b` (`q4`, `ctx=2048`).
+- **Release Binary (`oktin.exe --features cuda`):** `1,604,096 B` (`1.530 MiB`), **0 Rust warnings**.
+- **Tests:** CPU workspace (`oktin-protocol`, `oktin-kv`, `oktin-core`, `oktin-quant`, `oktin-loader`, `oktin-daemon`) **`0 failed`**; live CUDA `sm_50` (`oktin-cuda --features cuda`) **`23 passed; 0 failed; 1 ignored; 1 filtered out`** (`5.11s`, including `test_q8_long_ctx_20352_outlier_prefill_and_splitk_parity`).
+
+### Standalone Back-to-Back `oktin bench` (`qwen3-1.7b`, `q4`, `ctx=2048`, `--runs 1 --json`)
+
+| Device | `load_ms` | TTFT | Output | Decode TPS | Weights / KV | Peak RSS / VRAM | Post-Run GPU Clocks |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **CPU (`--device cpu`)** | `5,426.16 ms` (cold) | `714.89 ms` | `428 tok` | **`15.25 tok/s`** | `1,089.84 / 56.00 MiB` | `5,060 MiB` / `0 MiB` | idle |
+| **CUDA (`--device gpu`, auto `k8v4`)** | `2,590.90 ms` | **`515.64 ms`** | `512 tok` | **`31.20 tok/s`** | `1,029.53 / 87.50 MiB` | **`1,164 MiB`** / `1,117 MiB` | `941 MHz` / `2505 MHz` (full mem) |
+
+- `--prefix-hit` under default `ZdrMode::Strict` confirmed fail-closed isolation (no cross-request prefix reuse without explicit `--zdr-mode standard --allow-prefix-cache`).
+- *Note:* Colab T4 (`sm_75`) verification for `10931f7` was deferred because an existing user L4 session (`gpu-l4-s-ase1b1-3fepzqwa2v9sy`) was active.
