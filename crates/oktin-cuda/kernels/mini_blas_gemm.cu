@@ -188,7 +188,7 @@ static constexpr int DP4A_C = 4; // 64 weights / 16 weights per uint2 = 4
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
 __device__ __forceinline__ void load_dp4a_x_tile(
-    int4 (&s_x)[DP4A_C][DP4A_BM],
+    int4 (&s_x)[DP4A_C][DP4A_BM + 1],
     float (&s_xs)[DP4A_BM],
     float (&s_xb)[DP4A_BM],
     const int4* __restrict__ x_i4,
@@ -223,7 +223,7 @@ __device__ __forceinline__ void load_dp4a_x_tile(
 }
 
 __device__ __forceinline__ void load_dp4a_w_tile(
-    uint2 (&s_w)[DP4A_C][DP4A_BN],
+    uint2 (&s_w)[DP4A_C][DP4A_BN + 1],
     float (&s_ws)[DP4A_BN],
     const uint2* __restrict__ w_u64,
     const mini_bf16_t* __restrict__ w_scales,
@@ -263,8 +263,8 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
     int K
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-    __shared__ int4 s_x[2][DP4A_C][DP4A_BM];
-    __shared__ uint2 s_w[2][DP4A_C][DP4A_BN];
+    __shared__ int4 s_x[2][DP4A_C][DP4A_BM + 1];
+    __shared__ uint2 s_w[2][DP4A_C][DP4A_BN + 1];
     __shared__ float s_xs[2][DP4A_BM];
     __shared__ float s_xb[2][DP4A_BM];
     __shared__ float s_ws[2][DP4A_BN];

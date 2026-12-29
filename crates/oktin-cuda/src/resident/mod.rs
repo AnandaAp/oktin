@@ -51,9 +51,14 @@ pub fn choose_split_k_raw(
     max_seq: usize,
     kv_quant_supported: bool,
 ) -> usize {
+    let effective_min_seq = if num_heads < sm_count {
+        256
+    } else {
+        SPLITK_MIN_SEQ
+    };
     if !kv_quant_supported
         || head_dim != 128
-        || max_seq < SPLITK_MIN_SEQ
+        || max_seq < effective_min_seq
         || num_heads == 0
         || sm_count == 0
     {
@@ -3332,7 +3337,9 @@ mod splitk_policy_tests {
         assert_eq!(choose_split_k_raw(16, 32, 128, 4096, true), 1);
         // Guards: head_dim != 128, max_seq < SPLITK_MIN_SEQ, zero heads/SMs
         assert_eq!(choose_split_k_raw(108, 40, 64, 4096, true), 1);
-        assert_eq!(choose_split_k_raw(108, 40, 128, 1023, true), 1);
+        assert_eq!(choose_split_k_raw(108, 40, 128, 255, true), 1);
+        assert_eq!(choose_split_k_raw(108, 40, 128, 1023, true), 8);
+        assert_eq!(choose_split_k_raw(40, 40, 128, 1023, true), 1);
         assert_eq!(choose_split_k_raw(108, 0, 128, 4096, true), 1);
         assert_eq!(choose_split_k_raw(0, 40, 128, 4096, true), 1);
     }

@@ -889,9 +889,7 @@ impl CpuResidentEngine {
         if let Some(cap) = self.cfg.final_logit_softcapping
             && cap > 0.0
         {
-            for l in &mut self.logits_scratch {
-                *l = softcap(*l, cap);
-            }
+            softcap_slice_inplace(&mut self.logits_scratch, cap);
         }
         if self.repetition_penalty > 1.0 {
             let win = self.repetition_window;

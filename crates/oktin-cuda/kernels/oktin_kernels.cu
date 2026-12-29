@@ -236,17 +236,27 @@ __global__ void kernel_bf16_rmsnorm(
         float v = row_x[i];
         sum_sq += v * v;
     }
-    sdata[tid] = sum_sq;
-    __syncthreads();
-
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] += sdata[tid + s];
-        }
-        __syncthreads();
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, off);
     }
-
-    float inv_rms = rsqrtf((sdata[0] / (float)hidden) + eps);
+    int lane = tid & 31;
+    int warp_id = tid >> 5;
+    int num_warps = blockDim.x >> 5;
+    if (lane == 0) {
+        sdata[warp_id] = sum_sq;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        float wsum = (lane < num_warps) ? sdata[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            wsum += __shfl_down_sync(0xffffffff, wsum, off);
+        }
+        if (lane == 0) {
+            sdata[0] = rsqrtf((wsum / (float)hidden) + eps);
+        }
+    }
+    __syncthreads();
+    float inv_rms = sdata[0];
     for (int i = tid; i < hidden; i += blockDim.x) {
         float w = oktin_bf16_to_f32(weight[i]);
         row_out[i] = row_x[i] * inv_rms * w;
@@ -436,11 +446,26 @@ __global__ void kernel_swiglu_silu_mul(
     float* __restrict__ out,
     int n
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float g = gate[i];
-        float silu_g = g / (1.0f + expf(-g));
-        out[i] = silu_g * up[i];
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = n >> 2;
+    if (tid < n4 && ((((uintptr_t)gate | (uintptr_t)up | (uintptr_t)out) & 15) == 0)) {
+        float4 g4 = ((const float4*)gate)[tid];
+        float4 u4 = ((const float4*)up)[tid];
+        float4 o4;
+        o4.x = (g4.x / (1.0f + __expf(-g4.x))) * u4.x;
+        o4.y = (g4.y / (1.0f + __expf(-g4.y))) * u4.y;
+        o4.z = (g4.z / (1.0f + __expf(-g4.z))) * u4.z;
+        o4.w = (g4.w / (1.0f + __expf(-g4.w))) * u4.w;
+        ((float4*)out)[tid] = o4;
+        return;
+    }
+    int base = tid << 2;
+    for (int k = 0; k < 4; ++k) {
+        int i = base + k;
+        if (i < n) {
+            float g = gate[i];
+            out[i] = (g / (1.0f + __expf(-g))) * up[i];
+        }
     }
 }
 
@@ -2179,16 +2204,38 @@ __global__ void kernel_q4_gemv_dp4a(
     float sum1 = 0.0f;
     bool is_group_leader = ((lane & 3) == 0);
 
-    for (int col8 = lane; col8 < packed_u64; col8 += 32) {
-        int g = col8 >> 2; // 4 uint2 per 64-weight group
+    int full_u64 = packed_u64 & ~31;
+    for (int col8 = lane; col8 < full_u64; col8 += 32) {
+        int g = col8 >> 2; // 4 lanes share one 64-weight group
+        int4 xv = __ldg(&x_i4[col8]);
+        int dot0 = oktin_dp4a_q4_u64(__ldg(&w0[col8]), xv);
+        dot0 += __shfl_down_sync(0xffffffff, dot0, 2);
+        dot0 += __shfl_down_sync(0xffffffff, dot0, 1);
+        int dot1 = 0;
+        if (has_row1) {
+            dot1 = oktin_dp4a_q4_u64(__ldg(&w1[col8]), xv);
+            dot1 += __shfl_down_sync(0xffffffff, dot1, 2);
+            dot1 += __shfl_down_sync(0xffffffff, dot1, 1);
+        }
+        if (is_group_leader) {
+            float xs = __ldg(&x_scales[g]);
+            float xb = __ldg(&x_bias[g]);
+            float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
+            sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
+            if (has_row1) {
+                float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
+                sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
+            }
+        }
+    }
+    for (int col8 = full_u64 + lane; col8 < packed_u64; col8 += 32) {
+        int g = col8 >> 2;
         int4 xv = __ldg(&x_i4[col8]);
         float xs = __ldg(&x_scales[g]);
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
-
         int dot0 = oktin_dp4a_q4_u64(__ldg(&w0[col8]), xv);
         float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
-
         if (has_row1) {
             int dot1 = oktin_dp4a_q4_u64(__ldg(&w1[col8]), xv);
             float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
@@ -2243,18 +2290,40 @@ __global__ void kernel_q4_gemv_dp4a_u128(
     float sum1 = 0.0f;
     bool is_group_leader = ((lane & 1) == 0);
 
-    for (int col16 = lane; col16 < packed_u128; col16 += 32) {
+    int full_u128 = packed_u128 & ~31;
+    for (int col16 = lane; col16 < full_u128; col16 += 32) {
         int col8_a = col16 * 2;
-        int g = col16 >> 1; // 2 uint4 per 64-weight group
+        int g = col16 >> 1; // 2 lanes share one 64-weight group
+        int4 xva = __ldg(&x_i4[col8_a]);
+        int4 xvb = __ldg(&x_i4[col8_a + 1]);
+        int dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
+        dot0 += __shfl_down_sync(0xffffffff, dot0, 1);
+        int dot1 = 0;
+        if (has_row1) {
+            dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
+            dot1 += __shfl_down_sync(0xffffffff, dot1, 1);
+        }
+        if (is_group_leader) {
+            float xs = __ldg(&x_scales[g]);
+            float xb = __ldg(&x_bias[g]);
+            float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
+            sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
+            if (has_row1) {
+                float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
+                sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
+            }
+        }
+    }
+    for (int col16 = full_u128 + lane; col16 < packed_u128; col16 += 32) {
+        int col8_a = col16 * 2;
+        int g = col16 >> 1;
         int4 xva = __ldg(&x_i4[col8_a]);
         int4 xvb = __ldg(&x_i4[col8_a + 1]);
         float xs = __ldg(&x_scales[g]);
         float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
-
         int dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
         float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
         sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
-
         if (has_row1) {
             int dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
             float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
@@ -3102,35 +3171,62 @@ __global__ void kernel_argmax_stage1(
     float* __restrict__ block_vals,
     uint32_t* __restrict__ block_idxs
 ) {
-    __shared__ float s_val[256];
-    __shared__ uint32_t s_idx[256];
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
 
     int tid = threadIdx.x;
     int stride = blockDim.x * gridDim.x;
     float best_v = -1e38f;
     uint32_t best_i = 0;
 
-    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+    int n4 = (((uintptr_t)logits & 15) == 0) ? (n >> 2) : 0;
+    const float4* logits4 = (const float4*)logits;
+    for (int i4 = blockIdx.x * blockDim.x + tid; i4 < n4; i4 += stride) {
+        float4 v4 = __ldg(&logits4[i4]);
+        int base = i4 << 2;
+        if (v4.x > best_v) { best_v = v4.x; best_i = (uint32_t)base; }
+        if (v4.y > best_v) { best_v = v4.y; best_i = (uint32_t)(base + 1); }
+        if (v4.z > best_v) { best_v = v4.z; best_i = (uint32_t)(base + 2); }
+        if (v4.w > best_v) { best_v = v4.w; best_i = (uint32_t)(base + 3); }
+    }
+    for (int i = (n4 << 2) + blockIdx.x * blockDim.x + tid; i < n; i += stride) {
         float v = __ldg(&logits[i]);
         if (v > best_v) {
             best_v = v;
             best_i = (uint32_t)i;
         }
     }
-    s_val[tid] = best_v;
-    s_idx[tid] = best_i;
-    __syncthreads();
-
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && s_val[tid + s] > s_val[tid]) {
-            s_val[tid] = s_val[tid + s];
-            s_idx[tid] = s_idx[tid + s];
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v) {
+            best_v = ov;
+            best_i = oi;
         }
-        __syncthreads();
     }
-    if (tid == 0) {
-        block_vals[blockIdx.x] = s_val[0];
-        block_idxs[blockIdx.x] = s_idx[0];
+    int lane = tid & 31;
+    int warp_id = tid >> 5;
+    if (lane == 0) {
+        s_val[warp_id] = best_v;
+        s_idx[warp_id] = best_i;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        int num_warps = blockDim.x >> 5;
+        float wv = (lane < num_warps) ? s_val[lane] : -1e38f;
+        uint32_t wi = (lane < num_warps) ? s_idx[lane] : 0u;
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, wv, off);
+            uint32_t oi = __shfl_down_sync(0xffffffff, wi, off);
+            if (ov > wv) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            block_vals[blockIdx.x] = wv;
+            block_idxs[blockIdx.x] = wi;
+        }
     }
 }
 
@@ -3756,31 +3852,36 @@ __global__ void kernel_gqa_attention_kv_hd128_g_impl(
         }
         // Factor ks out of the dot loop (minor FP32 reassociation vs per-element k * ks).
         float score = dot * (ks * scale);
-        float new_max = fmaxf(max_w, score);
-        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
-        float exp_cur = __expf(score - new_max);
+        float exp_cur;
+        if (score > max_w) {
+            float exp_old = (sum_w > 0.0f) ? exp2f((max_w - score) * 1.4426950408889634f) : 0.0f;
+            a0 *= exp_old; a1 *= exp_old; a2 *= exp_old; a3 *= exp_old;
+            if constexpr (IS_K8V4) sum_wv *= exp_old;
+            sum_w *= exp_old;
+            max_w = score;
+            exp_cur = 1.0f;
+        } else {
+            exp_cur = exp2f((score - max_w) * 1.4426950408889634f);
+        }
         float ev = exp_cur * vs;
         if constexpr (IS_K8V4) {
             int v_stride = num_kv_heads * 64;
             const uint8_t* v_head = ((const uint8_t*)v_cache) + (size_t)t * v_stride + (size_t)kv_h * 64;
-            // Shift all 4 packed nibbles once and hoist the -8 zero-point bias out of the loop via sum_wv
-            // (exact for finite KV scales; assumes v_scales are finite, non-Inf).
             uint32_t pk = __ldg(&((const uint32_t*)v_head)[v_lane]) >> v_shift;
-            a0 = fmaf(ev, (float)(pk & 0x0Fu), a0 * exp_old);
-            a1 = fmaf(ev, (float)((pk >> 8) & 0x0Fu), a1 * exp_old);
-            a2 = fmaf(ev, (float)((pk >> 16) & 0x0Fu), a2 * exp_old);
-            a3 = fmaf(ev, (float)((pk >> 24) & 0x0Fu), a3 * exp_old);
-            sum_wv = fmaf(sum_wv, exp_old, ev);
+            a0 = fmaf(ev, (float)(pk & 0x0Fu), a0);
+            a1 = fmaf(ev, (float)((pk >> 8) & 0x0Fu), a1);
+            a2 = fmaf(ev, (float)((pk >> 16) & 0x0Fu), a2);
+            a3 = fmaf(ev, (float)((pk >> 24) & 0x0Fu), a3);
+            sum_wv += ev;
         } else {
             const int8_t* v_head = ((const int8_t*)v_cache) + (size_t)t * kv_stride + (size_t)kv_h * 128;
             char4 v4 = __ldg(&((const char4*)v_head)[lane]);
-            a0 = fmaf(ev, (float)v4.x, a0 * exp_old);
-            a1 = fmaf(ev, (float)v4.y, a1 * exp_old);
-            a2 = fmaf(ev, (float)v4.z, a2 * exp_old);
-            a3 = fmaf(ev, (float)v4.w, a3 * exp_old);
+            a0 = fmaf(ev, (float)v4.x, a0);
+            a1 = fmaf(ev, (float)v4.y, a1);
+            a2 = fmaf(ev, (float)v4.z, a2);
+            a3 = fmaf(ev, (float)v4.w, a3);
         }
-        sum_w = fmaf(sum_w, exp_old, exp_cur);
-        max_w = new_max;
+        sum_w += exp_cur;
     }
 
     __shared__ float s_max[NUM_WARPS];
@@ -3977,29 +4078,36 @@ __global__ void kernel_gqa_attention_kv_hd128_batch_impl(
             dot += __shfl_xor_sync(0xffffffff, dot, offset);
         }
         float score = dot * (ks * scale);
-        float new_max = fmaxf(max_w, score);
-        float exp_old = (sum_w > 0.0f) ? __expf(max_w - new_max) : 0.0f;
-        float exp_cur = __expf(score - new_max);
+        float exp_cur;
+        if (score > max_w) {
+            float exp_old = (sum_w > 0.0f) ? exp2f((max_w - score) * 1.4426950408889634f) : 0.0f;
+            a0 *= exp_old; a1 *= exp_old; a2 *= exp_old; a3 *= exp_old;
+            if constexpr (IS_K8V4) sum_wv *= exp_old;
+            sum_w *= exp_old;
+            max_w = score;
+            exp_cur = 1.0f;
+        } else {
+            exp_cur = exp2f((score - max_w) * 1.4426950408889634f);
+        }
         float ev = exp_cur * vs;
         if constexpr (IS_K8V4) {
             int v_stride = num_kv_heads * 64;
             const uint8_t* v_head = ((const uint8_t*)v_cache) + (size_t)t * v_stride + (size_t)kv_h * 64;
             uint32_t pk = __ldg(&((const uint32_t*)v_head)[v_lane]) >> v_shift;
-            a0 = fmaf(ev, (float)(pk & 0x0Fu), a0 * exp_old);
-            a1 = fmaf(ev, (float)((pk >> 8) & 0x0Fu), a1 * exp_old);
-            a2 = fmaf(ev, (float)((pk >> 16) & 0x0Fu), a2 * exp_old);
-            a3 = fmaf(ev, (float)((pk >> 24) & 0x0Fu), a3 * exp_old);
-            sum_wv = fmaf(sum_wv, exp_old, ev);
+            a0 = fmaf(ev, (float)(pk & 0x0Fu), a0);
+            a1 = fmaf(ev, (float)((pk >> 8) & 0x0Fu), a1);
+            a2 = fmaf(ev, (float)((pk >> 16) & 0x0Fu), a2);
+            a3 = fmaf(ev, (float)((pk >> 24) & 0x0Fu), a3);
+            sum_wv += ev;
         } else {
             const int8_t* v_head = ((const int8_t*)v_cache) + (size_t)t * kv_stride + (size_t)kv_h * 128;
             char4 v4 = __ldg(&((const char4*)v_head)[lane]);
-            a0 = fmaf(ev, (float)v4.x, a0 * exp_old);
-            a1 = fmaf(ev, (float)v4.y, a1 * exp_old);
-            a2 = fmaf(ev, (float)v4.z, a2 * exp_old);
-            a3 = fmaf(ev, (float)v4.w, a3 * exp_old);
+            a0 = fmaf(ev, (float)v4.x, a0);
+            a1 = fmaf(ev, (float)v4.y, a1);
+            a2 = fmaf(ev, (float)v4.z, a2);
+            a3 = fmaf(ev, (float)v4.w, a3);
         }
-        sum_w = fmaf(sum_w, exp_old, exp_cur);
-        max_w = new_max;
+        sum_w += exp_cur;
     }
 
     __shared__ float s_max[NUM_WARPS];

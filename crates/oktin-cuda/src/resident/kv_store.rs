@@ -297,11 +297,29 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
             .map_err(|e| oktin_protocol::EngineError::new("cuda_kv", e.to_string()))?;
         self.clear_kv();
         let mut last_tok = tokens[0];
-        for (pos, &tok) in tokens.iter().enumerate() {
-            last_tok = self
-                .forward_token(tok, pos)
-                .map_err(|e| oktin_protocol::EngineError::new("cuda_prefill", e.to_string()))?;
-            self.cached_tokens.push(tok);
+        if tokens.len() >= 4 {
+            match self.prefill_batch_gpu(tokens, 0) {
+                Ok(tok) => {
+                    last_tok = tok;
+                    self.cached_tokens.extend_from_slice(tokens);
+                }
+                Err(_) => {
+                    self.clear_kv();
+                    for (pos, &tok) in tokens.iter().enumerate() {
+                        last_tok = self.forward_token(tok, pos).map_err(|e| {
+                            oktin_protocol::EngineError::new("cuda_prefill", e.to_string())
+                        })?;
+                        self.cached_tokens.push(tok);
+                    }
+                }
+            }
+        } else {
+            for (pos, &tok) in tokens.iter().enumerate() {
+                last_tok = self
+                    .forward_token(tok, pos)
+                    .map_err(|e| oktin_protocol::EngineError::new("cuda_prefill", e.to_string()))?;
+                self.cached_tokens.push(tok);
+            }
         }
         let mut logits = vec![0.0f32; self.cfg.vocab];
         let bytes = logits.len() * std::mem::size_of::<f32>();

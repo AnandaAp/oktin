@@ -499,9 +499,7 @@ impl LadderMatrix {
         match self.tier {
             QuantTier::Q8G64 | QuantTier::Q6G64 | QuantTier::Q5G64 => {
                 #[cfg(target_arch = "x86_64")]
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("fma")
-                {
+                if has_avx2_fma() {
                     // SAFETY: AVX2+FMA verified above; `row_bytes` and `x_row` cover `gpr` full groups.
                     return unsafe { dot_ladder_row_avx2(self.tier, row_bytes, x_row) };
                 }
@@ -529,6 +527,53 @@ impl LadderMatrix {
             }
         }
     }
+
+    /// Computes dot products for 4 consecutive rows simultaneously, reusing activation loads in
+    /// registers for `Q8_G64`, `Q6_G64`, and `Q5_G64` on AVX2+FMA CPUs.
+    pub fn dot_rows_4(&self, r0: usize, x: &[f32], out4: &mut [f32; 4]) {
+        debug_assert!(
+            r0 + 3 < self.out_dim
+                && x.len() >= self.in_dim
+                && self.in_dim.is_multiple_of(LADDER_GROUP_SIZE)
+        );
+        #[cfg(target_arch = "x86_64")]
+        if matches!(
+            self.tier,
+            QuantTier::Q8G64 | QuantTier::Q6G64 | QuantTier::Q5G64
+        ) && has_avx2_fma()
+        {
+            let gpr = self.in_dim / LADDER_GROUP_SIZE;
+            let bpb = self.tier.block_bytes();
+            let row_stride = gpr * bpb;
+            let base = r0 * row_stride;
+            if base + 4 * row_stride <= self.blocks.len() {
+                // SAFETY: AVX2+FMA verified, bounds checked above, and `x.len() >= self.in_dim`.
+                unsafe {
+                    dot_ladder_4rows_avx2(
+                        self.tier,
+                        &self.blocks[base..base + 4 * row_stride],
+                        row_stride,
+                        gpr,
+                        &x[..self.in_dim],
+                        out4,
+                    );
+                }
+                return;
+            }
+        }
+        for (k, dst) in out4.iter_mut().enumerate() {
+            *dst = self.dot_row(r0 + k, x);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
 }
 
 #[inline(always)]
@@ -711,6 +756,103 @@ unsafe fn dot_i8_ptr_x64_avx2(q: *const i8, x: *const f32) -> f32 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
         _mm_cvtss_f32(s)
+    }
+}
+
+/// Computes 4 consecutive `Q8_G64`/`Q6_G64`/`Q5_G64` rows simultaneously with AVX2+FMA,
+/// loading each 64-element activation group into 8 YMM registers once across all 4 rows.
+///
+/// # Safety
+/// Caller must guarantee AVX2+FMA support, `rows_bytes.len() >= 4 * row_stride`,
+/// `row_stride == gpr * tier.block_bytes()`, and `x.len() >= gpr * 64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_ladder_4rows_avx2(
+    tier: QuantTier,
+    rows_bytes: &[u8],
+    row_stride: usize,
+    gpr: usize,
+    x: &[f32],
+    out4: &mut [f32; 4],
+) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let bpb = tier.block_bytes();
+        let inv_div = match tier {
+            QuantTier::Q8G64 => 1.0 / 127.0,
+            QuantTier::Q6G64 => 1.0 / 31.0,
+            QuantTier::Q5G64 => 1.0 / 15.0,
+            _ => return,
+        };
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let base_ptr = rows_bytes.as_ptr();
+        let xp = x.as_ptr();
+
+        for g in 0..gpr {
+            let xgp = xp.add(g * LADDER_GROUP_SIZE);
+            let x0 = _mm256_loadu_ps(xgp);
+            let x1 = _mm256_loadu_ps(xgp.add(8));
+            let x2 = _mm256_loadu_ps(xgp.add(16));
+            let x3 = _mm256_loadu_ps(xgp.add(24));
+            let x4 = _mm256_loadu_ps(xgp.add(32));
+            let x5 = _mm256_loadu_ps(xgp.add(40));
+            let x6 = _mm256_loadu_ps(xgp.add(48));
+            let x7 = _mm256_loadu_ps(xgp.add(56));
+
+            let acc_row = |r: usize| -> f32 {
+                let blk_ptr = base_ptr.add(r * row_stride + g * bpb);
+                let scale_bits = u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]);
+                let scale = f16_bits_to_f32(scale_bits);
+                if !scale.is_finite() {
+                    return 0.0;
+                }
+                let q_arr: [i8; LADDER_GROUP_SIZE];
+                let q_ptr: *const i8 = match tier {
+                    QuantTier::Q8G64 => blk_ptr.add(2) as *const i8,
+                    QuantTier::Q6G64 => {
+                        let data = &*(blk_ptr.add(2) as *const [u8; 48]);
+                        q_arr = unpack_q6_g64(data);
+                        q_arr.as_ptr()
+                    }
+                    QuantTier::Q5G64 => {
+                        let data = &*(blk_ptr.add(2) as *const [u8; 40]);
+                        q_arr = unpack_q5_g64(data);
+                        q_arr.as_ptr()
+                    }
+                    _ => return 0.0,
+                };
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                macro_rules! fma_step {
+                    ($off:expr, $xv:ident, $acc:ident) => {{
+                        let qi = _mm256_cvtepi8_epi32(_mm_loadl_epi64(q_ptr.add($off) as *const __m128i));
+                        $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(qi), $xv, $acc);
+                    }};
+                }
+                fma_step!(0, x0, a0);
+                fma_step!(8, x1, a1);
+                fma_step!(16, x2, a0);
+                fma_step!(24, x3, a1);
+                fma_step!(32, x4, a0);
+                fma_step!(40, x5, a1);
+                fma_step!(48, x6, a0);
+                fma_step!(56, x7, a1);
+                let sum = _mm256_add_ps(a0, a1);
+                let sv = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+                let sv = _mm_add_ps(sv, _mm_movehl_ps(sv, sv));
+                let sv = _mm_add_ss(sv, _mm_shuffle_ps(sv, sv, 1));
+                _mm_cvtss_f32(sv) * (scale * inv_div)
+            };
+
+            s0 += acc_row(0);
+            s1 += acc_row(1);
+            s2 += acc_row(2);
+            s3 += acc_row(3);
+        }
+        *out4 = [s0, s1, s2, s3];
     }
 }
 
