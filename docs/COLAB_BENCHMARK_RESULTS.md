@@ -341,3 +341,45 @@ Environment: `Tesla T4` (`sm_75`, driver `580.82.07`, `15,360 MiB` total VRAM), 
 | **CUDA (`Tesla T4`, `sm_75`)** | `13,358.29 ms` (cold) | **`55.21 ms`** | `512 tok` | **`163.66 tok/s`** | `1,103 MiB` / `1,253 MiB` | `70.33 W` / `52.0 C` |
 
 - *Colab L4 (`sm_89`) note:* Allocation attempt returned `HTTP 503` (Colab backend capacity temporarily unavailable); `0` active sessions remaining.
+
+---
+
+## 16. Batch 1–3, Structural INT8 MMA (`sm_75+`), `hd128_q4` FlashAttn, Binary Trim & IPC Timeout Fix (`perf/all-combined` `b4a6ba9`)
+
+Synced cleanly with `upstream/dev` (`5d9e09a`, 0 conflicts). Includes:
+- `perf/batch-1-2-3-full` (`01c3e1b`): `sm_50` FP32 graph GEMV bypass, group-level `int32` accumulation, guarded `exp2f` online softmax, dynamic `SPLITK_MIN_SEQ`, AVX2 `fast_exp_ps`/`fast_tanh_ps`, GQA K/V sharing, `LadderMatrix` SIMD + 4-row tiling, GPU 2-stage sampling.
+- `perf/cuda-structural-wmma` (`f4307fe`): v4 dual-tile XOR-swizzled INT8 MMA (`64x64` `M>=32`, `64x128` `M>=128 && N>=128`), `ptxVersion >= 75` JIT guard, fused SwiGLU+Q8_G64 batch quant, `sm_50` 256-thread prefill unpack, `hd128_q4` BF16 FlashAttention, `sm_75+` prefill chunk floor (`>=128`) + OOM step-down fallback, unrolled `TM=16` DP4A prefill template.
+- `9651b5a`: Binary size trim (`oktin-cuda opt-level = "z"`, Linux host-stub `-Xcompiler -fPIC,-Os,-ffunction-sections,-fdata-sections,-fno-exceptions,-fno-rtti`).
+- `b4a6ba9`: `IpcClient::set_read_timeout` + automatic `600s` read timeout scaling in `oktin bench` for prompts `>= 4 KiB`.
+
+### Verification & Binary Sizes (`9651b5a` / `b4a6ba9`)
+
+| Target | Suite / Artifact | Result |
+| :--- | :--- | :--- |
+| **Windows Local (`sm_50` MX130)** | `cargo check --workspace --all-targets --locked` | **PASS** (`0 warnings`) |
+| **Windows Local (`sm_50` MX130)** | `cargo test --locked -p oktin-cuda --features cuda` | **26 passed, 0 failed, 1 ignored** (`4.81s`) |
+| **Windows Local (`sm_50` MX130)** | `cargo test --locked -p oktin-ipc -p oktin-daemon` | **53 passed, 0 failed** (`4 + 32 + 15 + 2`) |
+| **Colab Tesla T4 (`sm_75`)** | `cargo test --locked -p oktin-cuda --features cuda` | **27 passed, 0 failed, 1 ignored** (`6.46s`) |
+| **Windows Release (`sm_50`)** | `oktin.exe` | **`1,673,216 B` (`1.596 MiB`)** (`-16.5 KiB` vs `f4307fe`) |
+| **Linux Release (`sm_75`, stripped)** | `oktin` | **`1,980,672 B` (`1.889 MiB`)** (`-48.1 KiB` vs `f4307fe`) |
+| **Linux Release (CPU-only, stripped)** | `oktin` | **`1,408,616 B` (`1.343 MiB`)** (`57.7 KiB` under `1.400 MiB`) |
+
+### Local Windows Laptop Idle Benchmark (`01c3e1b`, `qwen3-1.7b`, `q4`, `ctx=2048`)
+
+| Device | TTFT | Decode TPS | Output | VRAM |
+| :--- | ---: | ---: | ---: | ---: |
+| **CPU (Dual-Channel DDR4-2400, AVX2)** | `477.20 ms` | **`18.78 tok/s`** | `434 tok` | `0 MiB` |
+| **CUDA (`GeForce MX130`, `sm_50`)** | `513.04 ms` | **`28.89 tok/s`** | `457 tok` | `1,117 MiB` |
+
+### Colab Tesla T4 (`sm_75`) Live E2E Benchmarks (`9651b5a` & `b4a6ba9`, `oktin bench --json`)
+
+| Scenario | Model | `ctx` / `kv` | Load (`ms`) | TTFT | Decode TPS | Output | Peak VRAM (`nvidia-smi`) | Power / Temp |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `1.7B_SHORT_BF16` | `qwen3-1.7b` | `2048` / `bf16` | `9,498 ms` *(cold)* | **`96.35 ms`** | **`163.43 tok/s`** | `512 tok` | `1,371 MiB` | `69.5 W / 56.0 C` |
+| `1.7B_LONG_4K_BF16` | `qwen3-1.7b` | `8192` / `bf16` | **`318 ms`** *(warm)* | `7,062.29 ms` | `38.02 tok/s` | `440 tok` | `2,057 MiB` | `61.9 W / 65.0 C` |
+| `1.7B_LONG_4K_K8V4` | `qwen3-1.7b` | `8192` / `k8v4` | **`330 ms`** *(warm)* | **`5,021.53 ms`** | **`120.51 tok/s`** (**3.17x** vs BF16) | `512 tok` | `1,509 MiB` | `50.9 W / 67.0 C` |
+| `14B_SHORT_BF16` | `qwen3-14b` | `2048` / `bf16` | `122,967 ms` *(cold)* | **`602.59 ms`** | **`29.45 tok/s`** | `512 tok` | `8,525 MiB` | `67.8 W / 60.0 C` |
+| `14B_LONG_10K_K8V4` | `qwen3-14b` | `20480` / `k8v4` | **`31,786 ms`** *(warm)* | **`115,820.24 ms`** *(~14K tok)* | **`14.61 tok/s`** | `221 tok` | `9,485 MiB` | `69.4 W / 75.0 C` |
+
+- `14B_LONG_10K_K8V4` (`77.4 KB` prompt) completed cleanly without `OKTIN_IPC_TIMEOUT_SECS` set, confirming the automatic `600s` IPC read-timeout scaling fix in `b4a6ba9`.
+- All Colab sessions terminated immediately after execution (`No active sessions found on server.`).
