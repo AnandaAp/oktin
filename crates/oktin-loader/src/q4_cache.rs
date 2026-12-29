@@ -168,10 +168,15 @@ pub fn parse_q4_cache_bytes_with_options(
             .to_string();
         cursor = name_end;
 
-        let out_dim = read_u64(buf, &mut cursor)? as usize;
-        let in_dim = read_u64(buf, &mut cursor)? as usize;
-        let q4_len = read_u64(buf, &mut cursor)? as usize;
-        let scales_len = read_u64(buf, &mut cursor)? as usize;
+        let to_usize = |v: u64| {
+            usize::try_from(v).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Q4 cache dimension exceeds usize")
+            })
+        };
+        let out_dim = to_usize(read_u64(buf, &mut cursor)?)?;
+        let in_dim = to_usize(read_u64(buf, &mut cursor)?)?;
+        let q4_len = to_usize(read_u64(buf, &mut cursor)?)?;
+        let scales_len = to_usize(read_u64(buf, &mut cursor)?)?;
 
         let q4_offset = cursor;
         cursor = cursor
@@ -187,17 +192,24 @@ pub fn parse_q4_cache_bytes_with_options(
                 io::Error::new(io::ErrorKind::InvalidData, "Truncated scales payload")
             })?;
 
-        entries.insert(
-            name,
-            EntrySpan {
-                out_dim,
-                in_dim,
-                q4_offset,
-                q4_len,
-                scales_offset,
-                scales_len,
-            },
-        );
+        match entries.entry(name) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Duplicate Q4 cache entry name",
+                ));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(EntrySpan {
+                    out_dim,
+                    in_dim,
+                    q4_offset,
+                    q4_len,
+                    scales_offset,
+                    scales_len,
+                });
+            }
+        }
     }
 
     Ok((version, metadata, entries))
@@ -368,11 +380,12 @@ impl Q4CacheWriter {
     }
 
     pub fn finish(mut self) -> io::Result<()> {
-        if let Some(mut w) = self.writer.take() {
-            w.flush()?;
-            drop(w);
-        }
-        let mut file = fs::OpenOptions::new().write(true).open(&self.tmp_path)?;
+        let mut file = self
+            .writer
+            .take()
+            .ok_or_else(|| io::Error::other("Q4CacheWriter already finished"))?
+            .into_inner()
+            .map_err(|e| e.into_error())?;
         let mut header = [0u8; Q4_CACHE_HEADER_SIZE];
         header[0..8].copy_from_slice(&Q4_CACHE_MAGIC);
         header[8..12].copy_from_slice(&Q4_CACHE_VERSION.to_le_bytes());
@@ -400,6 +413,251 @@ impl Drop for Q4CacheWriter {
         if !self.finished {
             drop(self.writer.take());
             let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+
+/// Bounded queue depth for [`AsyncQ4CacheWriter`]. Caps peak in-flight RAM while overlapping
+/// disk I/O + FNV-1a checksum hashing with CPU quantization and GPU H2D uploads.
+pub const ASYNC_Q4_CACHE_QUEUE_DEPTH: usize = 3;
+
+/// Maximum queued payload bytes in [`AsyncQ4CacheWriter`] before applying caller backpressure.
+pub const ASYNC_Q4_CACHE_MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+
+struct OwnedQ4CacheEntry {
+    name: String,
+    out_dim: usize,
+    in_dim: usize,
+    q4_data: Vec<u8>,
+    scales_bf16: Vec<u8>,
+    queued_bytes: usize,
+}
+
+enum AsyncWriterMsg {
+    Entry(OwnedQ4CacheEntry),
+    Finish,
+}
+
+/// Background-threaded `.oktin` v2 cache writer with bounded channel backpressure, explicit thread
+/// join, error propagation, and atomic `write -> flush -> sync_all -> rename` finalization.
+///
+/// If dropped without calling [`Self::finish`], the worker exits cleanly and deletes the partial
+/// temporary file so no corrupt `.oktin` cache is ever published.
+/// Common sink interface implemented by both synchronous [`Q4CacheWriter`] and background
+/// [`AsyncQ4CacheWriter`] so callers (e.g. `CpuLayer::load_with_cache`) can stream entries to either.
+pub trait Q4CacheSink {
+    fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()>;
+}
+
+impl Q4CacheSink for Q4CacheWriter {
+    fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        Q4CacheWriter::write_entry(self, e)
+    }
+}
+
+impl Q4CacheSink for AsyncQ4CacheWriter {
+    fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        AsyncQ4CacheWriter::write_entry(self, e)
+    }
+}
+
+struct QueueBudgetCloseGuard(std::sync::Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>);
+impl Drop for QueueBudgetCloseGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.1 = true;
+        cvar.notify_all();
+    }
+}
+
+pub struct AsyncQ4CacheWriter {
+    tx: Option<std::sync::mpsc::SyncSender<AsyncWriterMsg>>,
+    handle: Option<std::thread::JoinHandle<io::Result<()>>>,
+    queue_budget: std::sync::Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>,
+    max_queued_bytes: usize,
+    failed: bool,
+}
+
+impl AsyncQ4CacheWriter {
+    pub fn create(path: &Path, fingerprint: u64, metadata: Q4CacheMetadata) -> io::Result<Self> {
+        Self::create_with_depth(path, fingerprint, metadata, ASYNC_Q4_CACHE_QUEUE_DEPTH)
+    }
+
+    pub fn create_with_depth(
+        path: &Path,
+        fingerprint: u64,
+        metadata: Q4CacheMetadata,
+        queue_depth: usize,
+    ) -> io::Result<Self> {
+        let mut inner = Q4CacheWriter::create(path, fingerprint, metadata)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncWriterMsg>(queue_depth.max(1));
+        let queue_budget = std::sync::Arc::new((
+            std::sync::Mutex::new((0usize, false)),
+            std::sync::Condvar::new(),
+        ));
+        let worker_budget = std::sync::Arc::clone(&queue_budget);
+        let handle = std::thread::Builder::new()
+            .name("oktin-q4-cache-writer".to_string())
+            .spawn(move || -> io::Result<()> {
+                let _close_guard = QueueBudgetCloseGuard(std::sync::Arc::clone(&worker_budget));
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        AsyncWriterMsg::Entry(e) => {
+                            let borrowed = Q4CacheEntry {
+                                name: e.name.as_str(),
+                                out_dim: e.out_dim,
+                                in_dim: e.in_dim,
+                                q4_data: &e.q4_data,
+                                scales_bf16: &e.scales_bf16,
+                            };
+                            let res = inner.write_entry(&borrowed);
+                            let (lock, cvar) = &*worker_budget;
+                            {
+                                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                st.0 = st.0.saturating_sub(e.queued_bytes);
+                                cvar.notify_all();
+                            }
+                            res?;
+                        }
+                        AsyncWriterMsg::Finish => {
+                            return inner.finish();
+                        }
+                    }
+                }
+                // Channel closed without Finish (e.g. loader aborted): drop `inner` to delete tmp file.
+                Ok(())
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            queue_budget,
+            max_queued_bytes: ASYNC_Q4_CACHE_MAX_QUEUED_BYTES,
+            failed: false,
+        })
+    }
+
+    fn reserve_bytes(&mut self, entry_bytes: usize) -> io::Result<()> {
+        let (lock, cvar) = &*self.queue_budget;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.1 && st.0 > 0 && st.0.saturating_add(entry_bytes) > self.max_queued_bytes {
+            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.1 {
+            self.failed = true;
+            self.tx = None;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
+        st.0 = st.0.saturating_add(entry_bytes);
+        Ok(())
+    }
+
+    fn release_bytes(&self, entry_bytes: usize) {
+        let (lock, cvar) = &*self.queue_budget;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = st.0.saturating_sub(entry_bytes);
+        cvar.notify_all();
+    }
+
+    pub fn write_entry(&mut self, e: &Q4CacheEntry<'_>) -> io::Result<()> {
+        if self.failed || self.tx.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
+        let entry_bytes = e.q4_data.len().saturating_add(e.scales_bf16.len());
+        self.reserve_bytes(entry_bytes)?;
+        self.send_reserved(
+            e.name.to_string(),
+            e.out_dim,
+            e.in_dim,
+            e.q4_data.to_vec(),
+            e.scales_bf16.to_vec(),
+            entry_bytes,
+        )
+    }
+
+    pub fn write_owned(
+        &mut self,
+        name: String,
+        out_dim: usize,
+        in_dim: usize,
+        q4_data: Vec<u8>,
+        scales_bf16: Vec<u8>,
+    ) -> io::Result<()> {
+        if self.failed || self.tx.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
+        let entry_bytes = q4_data.len().saturating_add(scales_bf16.len());
+        self.reserve_bytes(entry_bytes)?;
+        self.send_reserved(name, out_dim, in_dim, q4_data, scales_bf16, entry_bytes)
+    }
+
+    fn send_reserved(
+        &mut self,
+        name: String,
+        out_dim: usize,
+        in_dim: usize,
+        q4_data: Vec<u8>,
+        scales_bf16: Vec<u8>,
+        queued_bytes: usize,
+    ) -> io::Result<()> {
+        let Some(tx) = self.tx.as_ref() else {
+            self.release_bytes(queued_bytes);
+            return Err(io::Error::other("AsyncQ4CacheWriter already finished"));
+        };
+        if tx
+            .send(AsyncWriterMsg::Entry(OwnedQ4CacheEntry {
+                name,
+                out_dim,
+                in_dim,
+                q4_data,
+                scales_bf16,
+                queued_bytes,
+            }))
+            .is_err()
+        {
+            self.release_bytes(queued_bytes);
+            self.failed = true;
+            self.tx = None;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncQ4CacheWriter worker stopped",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Signals completion, explicitly joins the background writer thread, and returns its I/O result.
+    pub fn finish(mut self) -> io::Result<()> {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AsyncWriterMsg::Finish);
+        }
+        if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(io::Error::other("AsyncQ4CacheWriter worker thread panicked")),
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for AsyncQ4CacheWriter {
+    fn drop(&mut self) {
+        // Close channel first so worker exits without finalizing, then join to guarantee tmp cleanup.
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -632,6 +890,396 @@ mod tests {
         assert!(!tmp_path.exists());
         assert!(!aborted_path.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_roundtrip_and_sync_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin-async-q4-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sync_path = dir.join("sync.oktin");
+        let async_path = dir.join("async.oktin");
+        let fp = compute_fingerprint("test-async-parity", 4096, 2);
+        let meta = Q4CacheMetadata {
+            hadamard_block: 64,
+            inverse_folded: true,
+            quant_recipe_version: 2,
+            kl_mean: 0.0125,
+            ppl_delta: 0.05,
+        };
+        let q4_a = vec![0xA5u8; 256];
+        let sc_a = vec![0x3Cu8; 16];
+        let q4_b = vec![0x5Au8; 512];
+        let sc_b = vec![0x3Du8; 32];
+        let entries = [
+            Q4CacheEntry {
+                name: "model.layers.0.self_attn.q_proj.weight",
+                out_dim: 16,
+                in_dim: 32,
+                q4_data: &q4_a,
+                scales_bf16: &sc_a,
+            },
+            Q4CacheEntry {
+                name: "model.layers.0.mlp.gate_proj.weight",
+                out_dim: 32,
+                in_dim: 32,
+                q4_data: &q4_b,
+                scales_bf16: &sc_b,
+            },
+        ];
+
+        save_q4_cache_with_metadata(&sync_path, fp, &entries, meta).unwrap();
+
+        let mut aw = AsyncQ4CacheWriter::create(&async_path, fp, meta).unwrap();
+        for e in &entries {
+            aw.write_entry(e).unwrap();
+        }
+        aw.finish().unwrap();
+
+        let sync_bytes = fs::read(&sync_path).unwrap();
+        let async_bytes = fs::read(&async_path).unwrap();
+        assert_eq!(sync_bytes, async_bytes, "async .oktin must match sync byte-for-byte");
+
+        let mmap = Q4CacheMmap::open_verified(&async_path, fp).unwrap();
+        assert_eq!(mmap.len(), 2);
+        assert_eq!(mmap.metadata(), meta);
+        let (od, id, q, s) = mmap.get("model.layers.0.mlp.gate_proj.weight").unwrap();
+        assert_eq!((od, id), (32, 32));
+        assert_eq!(q, &q4_b[..]);
+        assert_eq!(s, &sc_b[..]);
+
+        // Verify no stray .tmp files left behind
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "no .tmp files should remain after finish()");
+
+        drop(mmap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_drop_aborts_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin-async-q4-abort-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let final_path = dir.join("aborted.oktin");
+        let fp = compute_fingerprint("test-async-abort", 1024, 1);
+
+        {
+            let mut aw =
+                AsyncQ4CacheWriter::create(&final_path, fp, Q4CacheMetadata::default()).unwrap();
+            aw.write_entry(&Q4CacheEntry {
+                name: "partial.weight",
+                out_dim: 8,
+                in_dim: 64,
+                q4_data: &[0x11u8; 256],
+                scales_bf16: &[0x3Cu8; 16],
+            })
+            .unwrap();
+            // Drop without calling finish()
+        }
+
+        assert!(!final_path.exists(), "aborted cache must not be renamed to final path");
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "aborted cache must remove temporary file on drop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_backpressure_and_error_propagation() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_async_q4_bp_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Backpressure: write 12 entries through a bounded queue of depth 2.
+        let path = dir.join("bp.oktin");
+        let fp = compute_fingerprint("bp-test", 1234, 12);
+        let mut writer = AsyncQ4CacheWriter::create_with_depth(
+            &path,
+            fp,
+            Q4CacheMetadata::default(),
+            2,
+        )
+        .unwrap();
+        let sink: &mut dyn Q4CacheSink = &mut writer;
+        for i in 0..12usize {
+            let name = format!("model.layers.{i}.self_attn.q_proj.weight");
+            let q4 = vec![(i as u8).wrapping_mul(17); 64];
+            let sc = vec![0x80u8, 0x3Fu8, 0x00u8, 0x3Fu8];
+            sink.write_entry(&Q4CacheEntry {
+                name: &name,
+                out_dim: 2,
+                in_dim: 64,
+                q4_data: &q4,
+                scales_bf16: &sc,
+            })
+            .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mmap = Q4CacheMmap::open(&path, fp).expect("cache open");
+        for i in 0..12usize {
+            let name = format!("model.layers.{i}.self_attn.q_proj.weight");
+            let (od, id, q4, _) = mmap.get(&name).expect("entry present");
+            assert_eq!((od, id), (2, 64));
+            assert_eq!(q4[0], (i as u8).wrapping_mul(17));
+        }
+        drop(mmap);
+
+        // 2. Worker I/O error propagation: target path is an existing directory so atomic rename fails.
+        let bad_target = dir.join("is_a_dir.oktin");
+        fs::create_dir_all(&bad_target).unwrap();
+        let mut bad_writer = AsyncQ4CacheWriter::create_with_depth(
+            &bad_target,
+            fp,
+            Q4CacheMetadata::default(),
+            2,
+        )
+        .unwrap();
+        bad_writer
+            .write_entry(&Q4CacheEntry {
+                name: "w",
+                out_dim: 1,
+                in_dim: 64,
+                q4_data: &[0u8; 32],
+                scales_bf16: &[0u8; 2],
+            })
+            .unwrap();
+        assert!(
+            bad_writer.finish().is_err(),
+            "finish() must propagate worker rename error"
+        );
+
+        // 3. Mid-stream worker exit: first write_entry latches `failed = true` and clears `tx`,
+        //    and subsequent write_entry calls immediately return BrokenPipe without cloning.
+        let (tx_dead, rx_dead) = std::sync::mpsc::sync_channel::<AsyncWriterMsg>(1);
+        drop(rx_dead);
+        let mut dead_writer = AsyncQ4CacheWriter {
+            tx: Some(tx_dead),
+            handle: Some(std::thread::spawn(|| {
+                Err(io::Error::new(io::ErrorKind::WriteZero, "simulated mid-stream write error"))
+            })),
+            queue_budget: std::sync::Arc::new((
+                std::sync::Mutex::new((0usize, false)),
+                std::sync::Condvar::new(),
+            )),
+            max_queued_bytes: ASYNC_Q4_CACHE_MAX_QUEUED_BYTES,
+            failed: false,
+        };
+        let sample_entry = Q4CacheEntry {
+            name: "w_dead",
+            out_dim: 1,
+            in_dim: 64,
+            q4_data: &[0u8; 32],
+            scales_bf16: &[0u8; 2],
+        };
+        let err1 = dead_writer
+            .write_entry(&sample_entry)
+            .expect_err("first write after worker exit must fail");
+        assert_eq!(err1.kind(), io::ErrorKind::BrokenPipe);
+        assert!(dead_writer.failed, "failed flag must latch true on SendError");
+        assert!(dead_writer.tx.is_none(), "tx must be cleared after SendError");
+        let err2 = dead_writer
+            .write_entry(&sample_entry)
+            .expect_err("second write must short-circuit with BrokenPipe");
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            dead_writer.queue_budget.0.lock().unwrap().0,
+            0,
+            "failed send must release reserved queue bytes"
+        );
+        let err_owned = dead_writer
+            .write_owned("w_dead2".to_string(), 1, 64, vec![0u8; 32], vec![0u8; 2])
+            .expect_err("write_owned must fast-fail when tx is None");
+        assert_eq!(err_owned.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            dead_writer.queue_budget.0.lock().unwrap().0,
+            0,
+            "fast-fail write_owned must not leak queue budget"
+        );
+        let fin_err = dead_writer
+            .finish()
+            .expect_err("finish() must still surface original worker I/O error");
+        assert_eq!(fin_err.kind(), io::ErrorKind::WriteZero);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_q4_cache_writer_byte_budget_backpressure_and_wakeup() {
+        // 1. Caller blocks when queued_bytes + entry_bytes > max_queued_bytes and wakes once
+        //    the worker drains and releases budget.
+        let budget = std::sync::Arc::new((
+            std::sync::Mutex::new((0usize, false)),
+            std::sync::Condvar::new(),
+        ));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncWriterMsg>(4);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_budget = std::sync::Arc::clone(&budget);
+        let worker = std::thread::spawn(move || -> io::Result<()> {
+            let _guard = QueueBudgetCloseGuard(std::sync::Arc::clone(&worker_budget));
+            // Hold before draining first entry so caller hits byte budget on second entry.
+            let _ = release_rx.recv();
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    AsyncWriterMsg::Entry(e) => {
+                        let (lock, cvar) = &*worker_budget;
+                        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        st.0 = st.0.saturating_sub(e.queued_bytes);
+                        cvar.notify_all();
+                    }
+                    AsyncWriterMsg::Finish => return Ok(()),
+                }
+            }
+            Ok(())
+        });
+
+        let mut writer = AsyncQ4CacheWriter {
+            tx: Some(tx),
+            handle: Some(worker),
+            queue_budget: std::sync::Arc::clone(&budget),
+            max_queued_bytes: 34,
+            failed: false,
+        };
+        let entry = Q4CacheEntry {
+            name: "w0",
+            out_dim: 1,
+            in_dim: 64,
+            q4_data: &[0u8; 32],
+            scales_bf16: &[0u8; 2],
+        };
+        // First entry (34 bytes) fits within max_queued_bytes == 34.
+        writer.write_entry(&entry).unwrap();
+        assert_eq!(budget.0.lock().unwrap().0, 34);
+
+        // Second entry must block until worker drains first entry.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<()>>();
+        let caller = std::thread::spawn(move || {
+            let r = writer.write_entry(&Q4CacheEntry {
+                name: "w1",
+                out_dim: 1,
+                in_dim: 64,
+                q4_data: &[1u8; 32],
+                scales_bf16: &[2u8; 2],
+            });
+            let _ = done_tx.send(r);
+            writer
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "second write_entry should block while byte budget is full"
+        );
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("second write_entry should unblock once worker drains")
+            .unwrap();
+        let writer = caller.join().unwrap();
+        writer.finish().unwrap();
+        assert_eq!(budget.0.lock().unwrap().0, 0);
+
+        // 2. QueueBudgetCloseGuard wakes a blocked caller with BrokenPipe when worker exits.
+        let budget2 = std::sync::Arc::new((
+            std::sync::Mutex::new((34usize, false)),
+            std::sync::Condvar::new(),
+        ));
+        let (tx2, _rx2) = std::sync::mpsc::sync_channel::<AsyncWriterMsg>(4);
+        let (fail_tx, fail_rx) = std::sync::mpsc::channel::<()>();
+        let worker_budget2 = std::sync::Arc::clone(&budget2);
+        let worker2 = std::thread::spawn(move || -> io::Result<()> {
+            let _guard = QueueBudgetCloseGuard(worker_budget2);
+            let _ = fail_rx.recv();
+            Err(io::Error::new(io::ErrorKind::WriteZero, "disk full"))
+        });
+        let mut writer2 = AsyncQ4CacheWriter {
+            tx: Some(tx2),
+            handle: Some(worker2),
+            queue_budget: std::sync::Arc::clone(&budget2),
+            max_queued_bytes: 34,
+            failed: false,
+        };
+        let (err_tx, err_rx) = std::sync::mpsc::channel::<io::ErrorKind>();
+        let caller2 = std::thread::spawn(move || {
+            let err = writer2
+                .write_entry(&Q4CacheEntry {
+                    name: "w_blocked",
+                    out_dim: 1,
+                    in_dim: 64,
+                    q4_data: &[0u8; 32],
+                    scales_bf16: &[0u8; 2],
+                })
+                .expect_err("blocked caller must wake with BrokenPipe on worker exit");
+            let _ = err_tx.send(err.kind());
+            assert!(writer2.failed);
+            assert!(writer2.tx.is_none());
+            writer2
+        });
+        assert!(
+            err_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "caller should be blocked waiting for byte budget"
+        );
+        fail_tx.send(()).unwrap();
+        let kind = err_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("QueueBudgetCloseGuard must wake blocked caller");
+        assert_eq!(kind, io::ErrorKind::BrokenPipe);
+        let writer2 = caller2.join().unwrap();
+        assert_eq!(writer2.finish().unwrap_err().kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn test_q4_cache_rejects_duplicate_entry_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_q4_dup_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dup.oktin");
+        let meta = Q4CacheMetadata::default();
+        let mut writer = Q4CacheWriter::create(&path, 0x1234_5678, meta).unwrap();
+        let e = Q4CacheEntry {
+            name: "model.layers.0.self_attn.q_proj.weight",
+            out_dim: 1,
+            in_dim: 64,
+            q4_data: &[0u8; 32],
+            scales_bf16: &[0u8; 2],
+        };
+        writer.write_entry(&e).unwrap();
+        writer.write_entry(&e).unwrap();
+        writer.finish().unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        let err = parse_q4_cache_bytes_with_options(&bytes, 0x1234_5678, true)
+            .expect_err("duplicate entry names must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("Duplicate"),
+            "unexpected error: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
