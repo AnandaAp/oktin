@@ -6206,7 +6206,6 @@ __global__ void kernel_gqa_attention_kv_bf16_splitk_hd128(
     const int t_start = s * chunk;
     const int t_end = min(seq_len, t_start + chunk);
 
-    __shared__ float s_scores[8];
     __shared__ float s_q[128];
 
     if (tid < 128) {
@@ -6296,7 +6295,6 @@ __global__ void kernel_gqa_attention_kv_bf16_splitk_hd128(
             split_l[part_idx] = l_tot;
         }
     }
-    (void)s_scores;
 }
 
 extern "C" int oktin_gqa_attention_kv_bf16_splitk_g(
