@@ -15,6 +15,7 @@ pub(crate) fn cmd_doctor() {
     let daemon_online = IpcClient::connect_at(&sock).is_ok();
     let cuda_compiled = cfg!(feature = "cuda");
 
+    let vk = oktin_hw::backend::VulkanPreflight::detect();
     if as_json {
         let cuda_arg = if gpu.available {
             Some((gpu.name.clone(), gpu.compute_cap.clone()))
@@ -31,6 +32,7 @@ pub(crate) fn cmd_doctor() {
             format_doctor_json(&DoctorJsonContext {
                 profile: &profile,
                 gpu: &gpu,
+                vk: &vk,
                 vram: &vram,
                 dev_profile: &dev_profile,
                 exec_plan: &exec_plan,
@@ -75,7 +77,6 @@ pub(crate) fn cmd_doctor() {
             profile.memory.total_mb, profile.memory.available_mb, profile.budget.hot_ram_budget_mb
         );
     }
-    let vk = oktin_hw::backend::VulkanPreflight::detect();
     if gpu.available {
         println!(
             "[✓] GPU Detected       : {} ({}, driver {}, {} MB total / {} MB free, usable {} MB)",
@@ -101,6 +102,8 @@ pub(crate) fn cmd_doctor() {
         gpu_backend_status(
             cuda_compiled,
             oktin_rocm::is_compiled(),
+            oktin_vulkan::is_compiled(),
+            vk.available,
             gpu.available,
             &gpu.compute_cap
         )
@@ -240,6 +243,8 @@ fn is_amd_gpu(gpu_available: bool, compute_cap: &str) -> bool {
 fn gpu_backend_status(
     cuda_compiled: bool,
     rocm_compiled: bool,
+    vulkan_compiled: bool,
+    vulkan_available: bool,
     gpu_available: bool,
     compute_cap: &str,
 ) -> &'static str {
@@ -253,8 +258,12 @@ fn gpu_backend_status(
         }
     } else if gpu_available {
         "[WARN] GPU Backend     : CPU-only build, but NVIDIA GPU was detected\n       Fix: cargo build --release -p oktin-daemon --features cuda"
+    } else if vulkan_compiled && vulkan_available {
+        "[✓] GPU Backend        : Compiled with --features vulkan (shader/compute ready; daemon dispatch WIP)"
+    } else if vulkan_available {
+        "[i] GPU Backend        : CPU build (Vulkan GPU detected; pass --features vulkan, or --features cuda/--features rocm)"
     } else {
-        "[i] GPU Backend        : CPU build (pass --features cuda on NVIDIA or --features rocm on AMD systems)"
+        "[i] GPU Backend        : CPU build (pass --features cuda on NVIDIA, --features rocm on AMD, or --features vulkan for Vulkan 1.3)"
     }
 }
 
@@ -271,6 +280,7 @@ pub(crate) fn recommended_run_tip(gpu_available: bool, usable_vram_mb: u64) -> &
 struct DoctorJsonContext<'a> {
     profile: &'a HardwareProfile,
     gpu: &'a CudaDeviceInfo,
+    vk: &'a oktin_hw::backend::VulkanPreflight,
     vram: &'a VramBudget,
     dev_profile: &'a oktin_hw::profile::OktinDeviceProfile,
     exec_plan: &'a oktin_hw::profile::ExecutionPlan,
@@ -283,6 +293,7 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
     let DoctorJsonContext {
         profile,
         gpu,
+        vk,
         vram,
         dev_profile,
         exec_plan,
@@ -296,22 +307,42 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         .map(|s| format!("\"{}\"", oktin_ipc::escape_json(s)))
         .collect();
     let all_gpus = CudaDeviceInfo::detect_all();
-    let gpus_json: Vec<String> = all_gpus
-        .iter()
-        .map(|g| {
-            format!(
-                "{{\"id\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}}",
-                g.device_id,
-                oktin_ipc::escape_json(&g.name),
-                oktin_ipc::escape_json(&g.compute_cap),
-                oktin_ipc::escape_json(&g.driver_version),
-                g.total_vram_mb,
-                g.free_vram_mb,
-                g.has_tensor_cores,
-                g.has_dp4a,
-            )
-        })
-        .collect();
+    let fallback_vk_gpu = (!gpu.available && vk.available).then(|| CudaDeviceInfo {
+        device_id: 0,
+        available: true,
+        name: vk.device_name.clone(),
+        total_vram_mb: 0,
+        free_vram_mb: 0,
+        driver_version: String::new(),
+        compute_cap: format!("vulkan-{}", vk.api_version),
+        has_tensor_cores: false,
+        has_dp4a: false,
+    });
+    let gpu = fallback_vk_gpu.as_ref().unwrap_or(gpu);
+    let gpus_json: Vec<String> = if all_gpus.is_empty() && fallback_vk_gpu.is_some() {
+        vec![format!(
+            "{{\"id\":0,\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"\",\"vram_total_mb\":0,\"vram_free_mb\":0,\"has_tensor_cores\":false,\"has_dp4a\":false}}",
+            oktin_ipc::escape_json(&gpu.name),
+            oktin_ipc::escape_json(&gpu.compute_cap),
+        )]
+    } else {
+        all_gpus
+            .iter()
+            .map(|g| {
+                format!(
+                    "{{\"id\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}}",
+                    g.device_id,
+                    oktin_ipc::escape_json(&g.name),
+                    oktin_ipc::escape_json(&g.compute_cap),
+                    oktin_ipc::escape_json(&g.driver_version),
+                    g.total_vram_mb,
+                    g.free_vram_mb,
+                    g.has_tensor_cores,
+                    g.has_dp4a,
+                )
+            })
+            .collect()
+    };
     let cpu_pool_threads = oktin_core::cpu_engine::cpu_threads();
     format!(
         "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"cpu_pool_threads\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}},\"gpus\":[{}],\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
@@ -392,9 +423,11 @@ mod tests {
             None,
         );
         let exec_plan = dev_profile.build_execution_plan(None);
+        let vk = oktin_hw::backend::VulkanPreflight::detect();
         let json = format_doctor_json(&DoctorJsonContext {
             profile: &profile,
             gpu: &gpu,
+            vk: &vk,
             vram: &vram,
             dev_profile: &dev_profile,
             exec_plan: &exec_plan,
@@ -453,20 +486,28 @@ mod tests {
 
     #[test]
     fn gpu_backend_status_distinguishes_amd_from_nvidia() {
-        let amd_rocm = gpu_backend_status(false, true, true, "gfx1201");
+        let amd_rocm = gpu_backend_status(false, true, false, false, true, "gfx1201");
         assert!(amd_rocm.contains("--features rocm") && amd_rocm.starts_with("[✓]"));
 
-        let amd_cpu_build = gpu_backend_status(false, false, true, "gfx1100");
+        let amd_cpu_build = gpu_backend_status(false, false, false, false, true, "gfx1100");
         assert!(amd_cpu_build.contains("AMD GPU") && amd_cpu_build.contains("--features rocm"));
         assert!(!amd_cpu_build.contains("NVIDIA"));
 
-        let nvidia_cpu_build = gpu_backend_status(false, false, true, "8.6");
+        let nvidia_cpu_build = gpu_backend_status(false, false, false, false, true, "8.6");
         assert!(
             nvidia_cpu_build.contains("NVIDIA GPU") && nvidia_cpu_build.contains("--features cuda")
         );
 
-        assert!(gpu_backend_status(true, false, true, "8.6").contains("--features cuda"));
-        assert!(gpu_backend_status(false, false, false, "").starts_with("[i]"));
+        let vulkan_ready = gpu_backend_status(false, false, true, true, false, "");
+        assert!(vulkan_ready.contains("--features vulkan") && vulkan_ready.starts_with("[✓]"));
+
+        let vulkan_cpu_build = gpu_backend_status(false, false, false, true, false, "");
+        assert!(vulkan_cpu_build.contains("Vulkan GPU detected"));
+
+        assert!(
+            gpu_backend_status(true, false, false, false, true, "8.6").contains("--features cuda")
+        );
+        assert!(gpu_backend_status(false, false, false, false, false, "").starts_with("[i]"));
     }
 
     #[test]

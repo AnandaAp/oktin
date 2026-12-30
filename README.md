@@ -1,5 +1,5 @@
 <p>
-  <img src="assets/oktin-banner.svg?v=0.1.4.3-clean" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
+  <img src="assets/oktin-banner.svg?v=0.1.4.4" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
 </p>
 
 # Oktin
@@ -10,7 +10,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Rust" height="20" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4.3-0969DA?style=flat-square" alt="Release v0.1.4.3" height="20" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4.4-0969DA?style=flat-square" alt="Release v0.1.4.4" height="20" /></a>
   <a href="https://github.com/oktin-labs/oktin/releases"><img src="https://img.shields.io/github/downloads/oktin-labs/oktin/total?style=flat-square&color=2DA44E&label=Downloads" alt="GitHub Downloads" height="20" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-BF8700?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-2DA44E?style=flat-square" alt="Security Audit" height="20" /></a>
@@ -22,7 +22,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 
 ## Highlights
 
-- **Tiny binaries (`30` crates):** **`1.31 MiB`** CPU-only (`1,368,416 B`) · **`1.80 MiB`** CUDA+NVRTC (`1,887,336 B`) · **`0.48 MiB`** `oktin-edge` (`505,888 B`).
+- **Tiny binaries (`30` crates):** **`1.31 MiB`** CPU-only (`1,376,448 B`) · **`1.80 MiB`** CUDA+NVRTC (`1,887,992 B`) · **`0.48 MiB`** `oktin-edge` (`505,888 B`).
 - **Direct `SafeTensors`:** Memory-maps standard Hugging Face checkpoints straight from disk with no GGUF conversion (optional `.oktin` cache with `--verify-cache`). Excludes pre-quantized `AWQ`/`GPTQ`, `PEFT`/LoRA, and `auto_map` Python code.
 - **Multimodal & modern architectures:** CUDA `embed`/`rerank`/`classify` (`BERT`, `RoBERTa`, `XLM-R`, `BGE-M3`), `Qwen3.5` Gated DeltaNet (`O(1)` linear attention), Sparse MoE (`Mixtral`, `Qwen2/3-MoE`), `Gemma 2/3`, `Phi-3/4`, pure-Rust `BitNet b1.58`, and feature-gated `vision` (RFC 1951 PNG) / `audio` (Whisper).
 - **Gentle & private by default:** Fast-TurboQuant FWHT `i8` KV, `--memory-guard`, Elastic Governor (`cudaDeviceScheduleBlockingSync` lowers laptop CPU temps), and `--zdr-mode strict` (RAM-only, `0700`/`0600` local socket, no logs or `.kv` spill).
@@ -33,7 +33,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 ## Quick Start
 
 ```bash
-# Linux / macOS — installs latest release (v0.1.4.3)
+# Linux / macOS — installs latest release (v0.1.4.4)
 curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash
 
 # Check hardware & run a model directly from Hugging Face
@@ -41,7 +41,7 @@ oktin doctor
 oktin run Qwen/Qwen3-1.7B "Explain Rust ownership in two sentences."
 ```
 
-**Windows (PowerShell) — installs latest release (`v0.1.4.3`):**
+**Windows (PowerShell) — installs latest release (`v0.1.4.4`):**
 ```powershell
 irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
 ```
@@ -73,7 +73,7 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 
 ---
 
-## Measured Benchmarks (`v0.1.4.3`, Q4)
+## Measured Benchmarks (`v0.1.4.4`, Q4)
 
 | Model | Hardware / Backend | Load | TTFT | Decode | Peak RSS / VRAM |
 | :--- | :--- | ---: | ---: | ---: | :---: |
@@ -111,7 +111,7 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 | **CPU (SIMD)** | `oktin-core` | **Hardware-validated** (`x86_64` AVX2/AVX-512 + `ARM64` NEON/dotprod #95/#97) |
 | **NVIDIA CUDA** | `oktin-cuda` | **Hardware-validated** (`A100 sm_80`, `L4 sm_89`, `T4 sm_75`, `RTX 2080 Ti sm_75`, `RTX 3050 sm_86`, `MX130 sm_50`; #39/#100) |
 | **AMD ROCm / HIP** | `oktin-rocm` | **Hardware-validated** (`RX 9070 XT gfx1201`, WSL2 ROCm 7.2.3: `117.22 tok/s`, 8/8 live HIP parity, #54) |
-| **Vulkan 1.3** | `oktin-vulkan` | 18/18 FP64-free SPIR-V validated (`glslangValidator`), live parity tested; awaiting receipts |
+| **Vulkan 1.3** | `oktin-vulkan` | **Shader/compute-validated** (`Intel Arc A750`, 18/18 SPIR-V + `VK_LAYER_KHRONOS_validation` 0 errors, `DEVICE_LOCAL` staging, live parity) |
 | **Apple Metal** | `oktin-metal` | CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon receipt |
 
 Help verify your hardware: `./scripts/verify_hardware.sh` → [Benchmark Receipt](.github/ISSUE_TEMPLATE/benchmark_receipt.yml).

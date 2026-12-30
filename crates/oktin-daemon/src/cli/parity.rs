@@ -144,6 +144,25 @@ pub fn cmd_parity(args: &[String]) {
         } else {
             "not-compiled".to_string()
         };
+        let mut vulkan_failed = false;
+        let vulkan_status = if cfg!(feature = "vulkan") {
+            match oktin_vulkan::run_live_vulkan_parity() {
+                Ok(ops) => {
+                    for (name, err) in &ops {
+                        println!("[VULKAN-PASS] {name:<22} max_abs={err:.2e}");
+                    }
+                    format!("PASS (live Vulkan: {}/{} ops)", ops.len(), ops.len())
+                }
+                Err(oktin_vulkan::VulkanError::NoDeviceFound)
+                | Err(oktin_vulkan::VulkanError::LoaderError(_)) => "no-device".to_string(),
+                Err(e) => {
+                    vulkan_failed = true;
+                    format!("FAIL ({e})")
+                }
+            }
+        } else {
+            "not-compiled".to_string()
+        };
         println!(
             "Backends probed: cpu={} cuda={} rocm={} metal={} vulkan={}",
             if cpu_simd_failed == 0 {
@@ -158,14 +177,11 @@ pub fn cmd_parity(args: &[String]) {
             } else {
                 "not-compiled"
             },
-            if cfg!(feature = "vulkan") {
-                "compiled"
-            } else {
-                "not-compiled"
-            }
+            vulkan_status
         );
-        if cuda_failed || rocm_failed {
-            let gpu_fail_count = usize::from(cuda_failed) + usize::from(rocm_failed);
+        if cuda_failed || rocm_failed || vulkan_failed {
+            let gpu_fail_count =
+                usize::from(cuda_failed) + usize::from(rocm_failed) + usize::from(vulkan_failed);
             let total_failed = failed + gpu_fail_count;
             println!(
                 "SUMMARY: passed={passed}/{} failed={total_failed} (GPU live parity failed)",
