@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Hard wall-clock budget for the CPU triad bandwidth probe.
-pub const CPU_PROBE_BUDGET: Duration = Duration::from_millis(40);
+pub const CPU_PROBE_BUDGET: Duration = Duration::from_millis(80);
 
 /// Returns the default cached hardware profile path (`~/.cache/oktin/hw_profile.json`).
 pub fn default_hw_profile_cache_path() -> PathBuf {
@@ -28,21 +28,54 @@ pub fn default_hw_profile_cache_path() -> PathBuf {
     std::env::temp_dir().join("oktin-hw-profile.json")
 }
 
-/// Runs a bounded STREAM-triad-like CPU memory bandwidth probe (`a[i] = b[i] + s * c[i]`).
+/// Runs a bounded multi-threaded STREAM-triad-like CPU memory bandwidth probe
+/// (`a[i] = b[i] + s * c[i]`).
 /// Returns GB/s, or `None` if buffer size is 0 or elapsed time is invalid.
 pub fn probe_cpu_stream_bw_gbs(buffer_bytes: usize, deadline: Duration) -> Option<f32> {
-    let elem_count = (buffer_bytes / std::mem::size_of::<f32>()).clamp(1024, 4 * 1024 * 1024);
+    let elem_count = (buffer_bytes / std::mem::size_of::<f32>()).clamp(1024, 8 * 1024 * 1024);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+    let chunk_size = elem_count.div_ceil(workers);
     let mut a = vec![0.0f32; elem_count];
     let b = vec![1.25f32; elem_count];
     let c = vec![0.75f32; elem_count];
     let s = 3.0f32;
 
+    let run_triad_pass = |a: &mut [f32], b: &[f32], c: &[f32]| {
+        if workers == 1 || elem_count < 16_384 {
+            for ((dst, &bv), &cv) in a.iter_mut().zip(b.iter()).zip(c.iter()) {
+                *dst = bv + s * cv;
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for ((a_chunk, b_chunk), c_chunk) in a
+                    .chunks_mut(chunk_size)
+                    .zip(b.chunks(chunk_size))
+                    .zip(c.chunks(chunk_size))
+                {
+                    scope.spawn(move || {
+                        for ((dst, &bv), &cv) in
+                            a_chunk.iter_mut().zip(b_chunk.iter()).zip(c_chunk.iter())
+                        {
+                            *dst = bv + s * cv;
+                        }
+                    });
+                }
+            });
+        }
+    };
+
+    // Fault pages in before starting the timer on larger working sets.
+    if elem_count >= 16_384 {
+        run_triad_pass(&mut a, &b, &c);
+    }
+
     let started = Instant::now();
     let mut iters: usize = 0;
     loop {
-        for i in 0..elem_count {
-            a[i] = b[i] + s * c[i];
-        }
+        run_triad_pass(&mut a, &b, &c);
         std::hint::black_box(a[iters % elem_count]);
         iters += 1;
         if iters >= 2 || started.elapsed() >= deadline {
@@ -66,8 +99,8 @@ pub fn probe_cpu_stream_bw_gbs(buffer_bytes: usize, deadline: Duration) -> Optio
 /// Runs the bounded micro-probe suite and fills available fields in [`MicroArchCaps`].
 pub fn run_bounded_microprobe(mut caps: MicroArchCaps) -> MicroArchCaps {
     if caps.measured_bw_cpu_gbs.is_none() {
-        // 4 MiB triad fits cleanly within the 40 ms deadline on all hosts.
-        caps.measured_bw_cpu_gbs = probe_cpu_stream_bw_gbs(4 * 1024 * 1024, CPU_PROBE_BUDGET);
+        // 16 MiB per array (48 MiB working set) exceeds SBC/laptop caches to measure DRAM bandwidth.
+        caps.measured_bw_cpu_gbs = probe_cpu_stream_bw_gbs(16 * 1024 * 1024, CPU_PROBE_BUDGET);
     }
     caps
 }
@@ -162,5 +195,12 @@ mod tests {
         let loaded = load_microprobe_cache(&path, "abc123").expect("load cache");
         assert!(loaded.measured_bw_cpu_gbs.is_some());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_probe_cpu_stream_bw_gbs_finite_positive() {
+        let bw = probe_cpu_stream_bw_gbs(256 * 1024, CPU_PROBE_BUDGET)
+            .expect("expected finite positive bandwidth");
+        assert!(bw.is_finite() && bw > 0.0);
     }
 }

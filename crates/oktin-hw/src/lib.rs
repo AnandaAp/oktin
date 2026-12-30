@@ -542,9 +542,9 @@ pub fn check_load_headroom_with_mem(
     if mem.total_mb == 0 && mem.available_mb == 0 {
         return Ok(());
     }
-    let floor_mb = if mem.total_mb >= 4096 {
+    let floor_mb = if mem.total_mb >= 3500 {
         512
-    } else if mem.total_mb >= 2048 {
+    } else if mem.total_mb >= 1800 {
         256
     } else {
         128
@@ -1259,6 +1259,28 @@ Pages purgeable:                           2048.
             swap_free_mb: 0,
         };
         assert!(check_load_headroom_with_mem(&unknown_probe, 0, 16).is_ok());
+
+        // 4 GB SBCs (e.g. Radxa Cubie A5E) report ~3909 MiB due to firmware/GPU carveouts.
+        let sbc_4gb_low = MemoryInfo {
+            total_mb: 3909,
+            available_mb: 400,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        let err = check_load_headroom_with_mem(&sbc_4gb_low, 8, 28)
+            .expect_err("expected 4GB SBC to enforce 512 MiB floor");
+        assert!(
+            err.contains("safe floor 512 MiB"),
+            "unexpected error message: {err}"
+        );
+
+        let sbc_4gb_ok = MemoryInfo {
+            total_mb: 3909,
+            available_mb: 600,
+            swap_total_mb: 0,
+            swap_free_mb: 0,
+        };
+        assert!(check_load_headroom_with_mem(&sbc_4gb_ok, 8, 28).is_ok());
     }
 
     #[cfg(windows)]

@@ -1057,10 +1057,7 @@ fn ensure_daemon_running(
         });
     }
 
-    let timeout_secs: u64 = env::var("OKTIN_DAEMON_START_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(120);
+    let timeout_secs = ensure_daemon_running_timeout_secs();
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
         if let Ok(client) = IpcClient::connect_at(socket_path) {
@@ -1087,9 +1084,32 @@ fn ensure_daemon_running(
     }
 
     Err(format!(
-        "timed out waiting for oktin daemon socket at {}",
+        "timed out after {timeout_secs}s waiting for oktin daemon socket at {} (set OKTIN_DAEMON_START_TIMEOUT_SECS to override)",
         socket_path.display()
     ))
+}
+
+fn daemon_start_timeout_secs(
+    storage: oktin_hw::profile::StorageClass,
+    env_override: Option<&str>,
+) -> u64 {
+    if let Some(secs) = env_override.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return secs;
+    }
+    match storage {
+        oktin_hw::profile::StorageClass::EmmcSd => 300,
+        oktin_hw::profile::StorageClass::Ufs | oktin_hw::profile::StorageClass::Unknown => 180,
+        oktin_hw::profile::StorageClass::Nvme | oktin_hw::profile::StorageClass::SataSsd => 120,
+    }
+}
+
+fn ensure_daemon_running_timeout_secs() -> u64 {
+    #[cfg(target_os = "linux")]
+    let storage = oktin_hw::profile::detect_storage_class_linux().0;
+    #[cfg(not(target_os = "linux"))]
+    let storage = oktin_hw::profile::StorageClass::Nvme;
+    let override_val = env::var("OKTIN_DAEMON_START_TIMEOUT_SECS").ok();
+    daemon_start_timeout_secs(storage, override_val.as_deref())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2006,5 +2026,28 @@ fn main() {
             print_usage();
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_timeout_tests {
+    use super::daemon_start_timeout_secs;
+    use oktin_hw::profile::StorageClass;
+
+    #[test]
+    fn test_daemon_start_timeout_secs() {
+        assert_eq!(daemon_start_timeout_secs(StorageClass::Nvme, None), 120);
+        assert_eq!(daemon_start_timeout_secs(StorageClass::SataSsd, None), 120);
+        assert_eq!(daemon_start_timeout_secs(StorageClass::Ufs, None), 180);
+        assert_eq!(daemon_start_timeout_secs(StorageClass::Unknown, None), 180);
+        assert_eq!(daemon_start_timeout_secs(StorageClass::EmmcSd, None), 300);
+        assert_eq!(
+            daemon_start_timeout_secs(StorageClass::Nvme, Some("450")),
+            450
+        );
+        assert_eq!(
+            daemon_start_timeout_secs(StorageClass::EmmcSd, Some("bad")),
+            300
+        );
     }
 }
