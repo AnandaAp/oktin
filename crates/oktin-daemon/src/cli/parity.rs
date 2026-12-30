@@ -38,7 +38,10 @@ pub(crate) fn run_live_cpu_simd_parity() -> Vec<(&'static str, f32, bool)> {
         ref_q4 += gsum * scale;
     }
     let q4_err = (got_q4 - ref_q4).abs();
-    let q4_ok = q4_err.is_finite() && q4_err <= 1e-3;
+    // On ARM64 dotprod, `dot_q4_g64_row` quantizes activations `x` to per-group INT8 (`[-127, 127]`),
+    // introducing ~0.01 quantization drift vs pure FP32 scalar accumulation.
+    let q4_tol = (ref_q4.abs() * 0.02).max(0.02);
+    let q4_ok = got_q4.is_finite() && q4_err.is_finite() && q4_err <= q4_tol;
 
     // 2. dot_product (runtime AVX2/AVX-512/NEON vs scalar).
     let got_dot = oktin_core::dot_product(&a, &b);
