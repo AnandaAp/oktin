@@ -34,9 +34,22 @@ impl ResidentCudaEngine {
                 Err(CudaError::KernelError(rc))
             }
         };
+        struct StreamSyncGuard(*mut c_void);
+        impl Drop for StreamSyncGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: drain in-flight stream work on error unwind so pageable host
+                    // scratch buffers are never left with pending DMA/kernels.
+                    unsafe {
+                        let _ = oktin_cuda_stream_sync(self.0);
+                    }
+                }
+            }
+        }
         unsafe {
             oktin_cuda_set_active_stream(self.decode_stream);
         }
+        let mut unwind_sync_guard = StreamSyncGuard(self.decode_stream);
         let cfg = &self.cfg;
         let tid = (token_id as usize) % cfg.vocab;
         let seq_len = (pos + 1).min(cfg.max_seq);
@@ -113,26 +126,14 @@ impl ResidentCudaEngine {
                     ))?;
                 }
 
-                if let Some(ref qn) = layer.q_norm {
-                    chk(oktin_bf16_rmsnorm(
-                        self.d_q.as_f32_ptr(),
-                        qn.as_ptr(),
-                        self.d_q.as_f32_ptr(),
-                        cfg.num_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rms_eps,
-                    ))?;
-                }
-                if let Some(ref kn) = layer.k_norm {
-                    chk(oktin_bf16_rmsnorm(
-                        self.d_k.as_f32_ptr(),
-                        kn.as_ptr(),
-                        self.d_k.as_f32_ptr(),
-                        cfg.num_kv_heads as i32,
-                        cfg.head_dim as i32,
-                        cfg.rms_eps,
-                    ))?;
-                }
+                let q_norm_ptr = layer
+                    .q_norm
+                    .as_ref()
+                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                let k_norm_ptr = layer
+                    .k_norm
+                    .as_ref()
+                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
 
                 match self.kv_quant {
                     oktin_protocol::KvMode::K8V4
@@ -153,6 +154,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         chk(oktin_gqa_attention_kv_k8v4_batch(
                             self.d_q.as_f32_ptr(),
@@ -185,6 +189,9 @@ impl ResidentCudaEngine {
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
                             cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
                         ))?;
                         chk(oktin_gqa_attention_kv_q8_batch(
                             self.d_q.as_f32_ptr(),
@@ -202,6 +209,26 @@ impl ResidentCudaEngine {
                         ))?;
                     }
                     oktin_protocol::KvMode::Bf16 => {
+                        if let Some(ref qn) = layer.q_norm {
+                            chk(oktin_bf16_rmsnorm(
+                                self.d_q.as_f32_ptr(),
+                                qn.as_ptr(),
+                                self.d_q.as_f32_ptr(),
+                                cfg.num_heads as i32,
+                                cfg.head_dim as i32,
+                                cfg.rms_eps,
+                            ))?;
+                        }
+                        if let Some(ref kn) = layer.k_norm {
+                            chk(oktin_bf16_rmsnorm(
+                                self.d_k.as_f32_ptr(),
+                                kn.as_ptr(),
+                                self.d_k.as_f32_ptr(),
+                                cfg.num_kv_heads as i32,
+                                cfg.head_dim as i32,
+                                cfg.rms_eps,
+                            ))?;
+                        }
                         chk(oktin_rope_apply(
                             self.d_q.as_f32_ptr(),
                             cfg.num_heads as i32,
@@ -327,24 +354,30 @@ impl ResidentCudaEngine {
 
             // Hybrid CPU overflow layers (via `oktin_backend::HybridCpuOverflow`).
             if let Some(overflow) = &mut self.cpu_overflow {
-                chk(oktin_cuda_synchronize())?;
                 if self.host_hidden_scratch.len() != cfg.hidden {
                     self.host_hidden_scratch.resize(cfg.hidden, 0.0);
                 }
-                chk(oktin_cuda_memcpy_d2h(
+                chk(oktin_cuda_memcpy_d2h_async(
                     self.host_hidden_scratch.as_mut_ptr() as *mut c_void,
                     self.d_hidden.as_ptr(),
                     cfg.hidden * 4,
+                    self.decode_stream,
                 ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
                 overflow.forward_layers(&mut self.host_hidden_scratch, pos);
-                chk(oktin_cuda_memcpy_h2d(
+                // Stream-ordered H2D + sync ensures pageable `host_hidden_scratch` is never
+                // live across a subsequent `compute_logits == false` early return.
+                chk(oktin_cuda_memcpy_h2d_async(
                     self.d_hidden.as_ptr(),
                     self.host_hidden_scratch.as_ptr() as *const c_void,
                     cfg.hidden * 4,
+                    self.decode_stream,
                 ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
             }
 
             if !compute_logits {
+                unwind_sync_guard.0 = std::ptr::null_mut();
                 return Ok(0);
             }
 
@@ -385,10 +418,13 @@ impl ResidentCudaEngine {
                 }
                 if !self.recent_unique_scratch.is_empty() {
                     let bytes = self.recent_unique_scratch.len() * 4;
-                    chk(oktin_cuda_memcpy_h2d(
+                    // Stream-ordered H2D on `decode_stream` (`cudaStreamNonBlocking`) prevents
+                    // cross-stream races with legacy stream-0 `cudaMemcpy`.
+                    chk(oktin_cuda_memcpy_h2d_async(
                         self.d_recent_tokens.as_ptr(),
                         self.recent_unique_scratch.as_ptr() as *const c_void,
                         bytes,
+                        self.decode_stream,
                     ))?;
                     chk(oktin_apply_repetition_penalty(
                         self.d_logits.as_f32_ptr(),
@@ -401,15 +437,17 @@ impl ResidentCudaEngine {
             }
 
             if self.sampling.temperature > 0.0 {
-                chk(oktin_cuda_synchronize())?;
                 if self.host_logits_scratch.len() != cfg.vocab {
                     self.host_logits_scratch.resize(cfg.vocab, 0.0);
                 }
-                chk(oktin_cuda_memcpy_d2h(
+                chk(oktin_cuda_memcpy_d2h_async(
                     self.host_logits_scratch.as_mut_ptr() as *mut c_void,
                     self.d_logits.as_ptr(),
                     cfg.vocab * 4,
+                    self.decode_stream,
                 ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                unwind_sync_guard.0 = std::ptr::null_mut();
                 Ok(sample_logits(
                     &self.host_logits_scratch,
                     &self.sampling,
@@ -425,11 +463,14 @@ impl ResidentCudaEngine {
                 ))?;
 
                 let mut next_tok: u32 = 0;
-                chk(oktin_cuda_memcpy_d2h(
+                chk(oktin_cuda_memcpy_d2h_async(
                     &mut next_tok as *mut u32 as *mut c_void,
                     self.d_tok_out.as_ptr(),
                     4,
+                    self.decode_stream,
                 ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                unwind_sync_guard.0 = std::ptr::null_mut();
                 Ok(next_tok)
             }
         }
@@ -527,10 +568,23 @@ impl ResidentCudaEngine {
 
         let mut generated = 0usize;
         let start_gen_pos = effective_prompt.len();
+        // Short-circuit before allocating pinned_logits when pipelining is unavailable.
         let can_pipeline = self.use_cuda_graph
             && self.cpu_layer_count() == 0
-            && self.sampling.temperature <= 0.0
-            && !self.pinned_tok_out.is_null();
+            && !self.pinned_tok_out.is_null()
+            && (self.sampling.temperature <= 0.0 || self.ensure_pinned_logits());
+
+        struct InflightSyncGuard(*mut c_void);
+        impl Drop for InflightSyncGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: drain in-flight async DMA/graph launch before unwinding.
+                    unsafe {
+                        let _ = oktin_cuda_stream_sync(self.0);
+                    }
+                }
+            }
+        }
 
         for step in 0..max_new_tokens {
             let cur_pos = start_gen_pos + step;
@@ -545,7 +599,9 @@ impl ResidentCudaEngine {
                 // Launch next token's CUDA Graph asynchronously BEFORE emitting `next_tok`,
                 // overlapping 100% of detokenizer + IPC + HTTP SSE work with GPU compute.
                 self.launch_token_graph_async(next_tok, cur_pos)?;
+                let mut sync_guard = InflightSyncGuard(self.decode_stream);
                 let keep_going = on_token(next_tok);
+                sync_guard.0 = std::ptr::null_mut();
                 let produced = self.finish_token_graph_async()?;
                 if !keep_going {
                     break;

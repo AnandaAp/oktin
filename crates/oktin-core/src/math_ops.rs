@@ -4,11 +4,10 @@ use super::*;
 pub(crate) fn dot_bf16_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if crate::cpu_engine::has_avx512f() {
             return unsafe { dot_bf16_f32_avx512(row_bytes, vec) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::cpu_engine::has_avx2_fma() {
             return unsafe { dot_bf16_f32_avx2(row_bytes, vec) };
         }
     }
@@ -29,11 +28,10 @@ pub(crate) fn dot_bf16_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
 pub(crate) fn dot_f32_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if crate::cpu_engine::has_avx512f() {
             return unsafe { dot_f32_f32_avx512(row_bytes, vec) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::cpu_engine::has_avx2_fma() {
             return unsafe { dot_f32_f32_avx2(row_bytes, vec) };
         }
     }

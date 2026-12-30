@@ -122,21 +122,236 @@ impl Drop for DeviceBuf {
     }
 }
 
-/// IEEE-754 round-to-nearest-even conversion from `f32` to `bfloat16` bits.
+pub use oktin_quant::quant::f32_to_bf16_bits;
+
+/// Chunk size per pinned host staging slot for double-buffered async H2D uploads (16 MiB x 2 = 32 MiB).
 #[cfg(feature = "cuda")]
-#[inline]
-pub fn f32_to_bf16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let exp = (bits >> 23) & 0xFF;
-    if exp == 0xFF {
-        return if (bits & 0x007F_FFFF) != 0 {
-            ((bits >> 16) as u16) | 0x0040
-        } else {
-            (bits >> 16) as u16
-        };
+pub const PINNED_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Double-buffered pinned host uploader (`2 x 16 MiB`) with per-slot `cudaEvent_t` synchronization.
+///
+/// Overlaps CPU memcpy/quantization into slot `(i ^ 1)` with PCIe DMA from slot `i` on a dedicated
+/// upload stream, while bounding pinned host memory to 32 MiB and keeping source slices (`mmap` or
+/// staging buffers) safe to advise `MADV_DONTNEED` immediately after `upload_bytes` returns.
+#[cfg(feature = "cuda")]
+pub struct PinnedH2DUploader {
+    device_id: i32,
+    stream: *mut c_void,
+    slots: [*mut c_void; 2],
+    events: [*mut c_void; 2],
+    in_flight: [bool; 2],
+    next_slot: usize,
+    chunk_bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl PinnedH2DUploader {
+    pub fn new() -> Result<Self, CudaError> {
+        Self::with_chunk_bytes(PINNED_UPLOAD_CHUNK_BYTES)
     }
-    let lsb = (bits >> 16) & 1;
-    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+
+    pub fn with_chunk_bytes(chunk_bytes: usize) -> Result<Self, CudaError> {
+        let chunk_bytes = chunk_bytes.max(64 * 1024);
+        let mut device_id: i32 = 0;
+        let rc_dev = unsafe { oktin_cuda_get_device(&mut device_id) };
+        if rc_dev != 0 {
+            return Err(CudaError::KernelError(rc_dev));
+        }
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { oktin_cuda_stream_create_detached(&mut stream) };
+        if rc != 0 || stream.is_null() {
+            return Err(CudaError::KernelError(rc));
+        }
+
+        let mut slots = [std::ptr::null_mut(); 2];
+        let mut events = [std::ptr::null_mut(); 2];
+        for i in 0..2 {
+            let rc_h = unsafe { oktin_cuda_malloc_host(&mut slots[i], chunk_bytes) };
+            let rc_e = if rc_h == 0 {
+                unsafe { oktin_cuda_event_create(&mut events[i]) }
+            } else {
+                rc_h
+            };
+            if rc_h != 0 || rc_e != 0 || slots[i].is_null() || events[i].is_null() {
+                for j in 0..=i {
+                    if !events[j].is_null() {
+                        unsafe {
+                            let _ = oktin_cuda_event_destroy(events[j]);
+                        }
+                    }
+                    if !slots[j].is_null() {
+                        unsafe {
+                            let _ = oktin_cuda_free_host(slots[j]);
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = oktin_cuda_stream_destroy(stream);
+                }
+                return Err(CudaError::KernelError(if rc_h != 0 { rc_h } else { rc_e }));
+            }
+        }
+
+        Ok(Self {
+            device_id,
+            stream,
+            slots,
+            events,
+            in_flight: [false, false],
+            next_slot: 0,
+            chunk_bytes,
+        })
+    }
+
+    /// Switches to `self.device_id` if needed and returns an RAII guard that restores the caller's
+    /// previous CUDA device on drop (including during unwinding).
+    #[inline]
+    fn push_device(&self) -> Result<DeviceGuard, CudaError> {
+        let mut cur: i32 = 0;
+        let rc_get = unsafe { oktin_cuda_get_device(&mut cur) };
+        if rc_get != 0 {
+            return Err(CudaError::KernelError(rc_get));
+        }
+        if cur != self.device_id {
+            let rc_set = unsafe { oktin_cuda_set_device(self.device_id) };
+            if rc_set != 0 {
+                return Err(CudaError::KernelError(rc_set));
+            }
+            Ok(DeviceGuard(Some(cur)))
+        } else {
+            Ok(DeviceGuard(None))
+        }
+    }
+
+    /// Allocates a `DeviceBuf` and streams `data` into VRAM via double-buffered pinned host slots.
+    /// Once this method returns, all bytes of `data` have been copied into pinned staging slots
+    /// (so the caller may immediately call `advise_dont_need` or reuse `data`). Call [`Self::sync`]
+    /// before launching compute kernels that read the returned buffer on another stream.
+    ///
+    /// On any error mid-transfer, synchronizes `self.stream` before dropping `buf` so no in-flight
+    /// async DMA can write into freed device memory.
+    pub fn upload_bytes(&mut self, data: &[u8]) -> Result<DeviceBuf, CudaError> {
+        let _dev = self.push_device()?;
+        let buf = DeviceBuf::alloc(data.len())?;
+        if data.is_empty() {
+            return Ok(buf);
+        }
+        let dst_base = buf.as_ptr() as *mut u8;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let len = (data.len() - offset).min(self.chunk_bytes);
+            let slot = self.next_slot;
+            self.next_slot ^= 1;
+
+            if self.in_flight[slot] {
+                let rc = unsafe { oktin_cuda_event_sync(self.events[slot]) };
+                self.in_flight[slot] = false;
+                if rc != 0 {
+                    let _ = self.sync();
+                    return Err(CudaError::KernelError(rc));
+                }
+            }
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(offset),
+                    self.slots[slot] as *mut u8,
+                    len,
+                );
+                let rc_cp = oktin_cuda_memcpy_h2d_async(
+                    dst_base.add(offset) as *mut c_void,
+                    self.slots[slot] as *const c_void,
+                    len,
+                    self.stream,
+                );
+                if rc_cp != 0 {
+                    let _ = self.sync();
+                    return Err(CudaError::KernelError(rc_cp));
+                }
+                let rc_ev = oktin_cuda_event_record(self.events[slot], self.stream);
+                if rc_ev != 0 {
+                    // Sync stream so the just-queued async DMA completes before slot reuse or drop.
+                    let _ = self.sync();
+                    return Err(CudaError::KernelError(rc_ev));
+                }
+            }
+            self.in_flight[slot] = true;
+            offset += len;
+        }
+        Ok(buf)
+    }
+
+    pub fn upload_bf16(&mut self, raw: &[u8]) -> Result<DeviceWeight, CudaError> {
+        Ok(DeviceWeight::Bf16(self.upload_bytes(raw)?))
+    }
+
+    pub fn upload_q4_raw(
+        &mut self,
+        packed: &[u8],
+        scales_bf16: &[u8],
+    ) -> Result<DeviceWeight, CudaError> {
+        let data = self.upload_bytes(packed)?;
+        let scales = match self.upload_bytes(scales_bf16) {
+            Ok(s) => s,
+            Err(e) => {
+                // Ensure `data`'s in-flight async DMA finishes before `data` drops (`cudaFree`).
+                let _ = self.sync();
+                return Err(e);
+            }
+        };
+        Ok(DeviceWeight::Q4 { data, scales })
+    }
+
+    /// Waits for all queued pinned H2D transfers to finish on the upload stream.
+    pub fn sync(&mut self) -> Result<(), CudaError> {
+        let _dev = self.push_device()?;
+        let rc = unsafe { oktin_cuda_stream_sync(self.stream) };
+        self.in_flight = [false, false];
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct DeviceGuard(Option<i32>);
+
+#[cfg(feature = "cuda")]
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if let Some(d) = self.0 {
+            unsafe {
+                let _ = oktin_cuda_set_device(d);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for PinnedH2DUploader {
+    fn drop(&mut self) {
+        let _dev = self.push_device().ok();
+        unsafe {
+            if !self.stream.is_null() {
+                let _ = oktin_cuda_stream_sync(self.stream);
+            }
+            for i in 0..2 {
+                if !self.events[i].is_null() {
+                    let _ = oktin_cuda_event_destroy(self.events[i]);
+                    self.events[i] = std::ptr::null_mut();
+                }
+                if !self.slots[i].is_null() {
+                    let _ = oktin_cuda_free_host(self.slots[i]);
+                    self.slots[i] = std::ptr::null_mut();
+                }
+            }
+            if !self.stream.is_null() {
+                let _ = oktin_cuda_stream_destroy(self.stream);
+                self.stream = std::ptr::null_mut();
+            }
+        }
+    }
 }
 
 /// Symmetric group-wise Q4 (group_size = 64) quantizer for BF16 weight bytes `[out_dim, in_dim]`.
@@ -148,18 +363,25 @@ pub fn quantize_bf16_to_q4_g64(
     out_dim: usize,
     in_dim: usize,
 ) -> (Vec<u8>, Vec<f32>) {
+    if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(64) {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(required) = out_dim.checked_mul(in_dim).and_then(|v| v.checked_mul(2)) else {
+        return (Vec::new(), Vec::new());
+    };
+    if raw_bf16.len() < required {
+        return (Vec::new(), Vec::new());
+    }
     let groups_per_row = in_dim / 64;
     let packed_per_row = in_dim / 2;
     let mut packed = vec![0u8; out_dim * packed_per_row];
     let mut scales = vec![0.0f32; out_dim * groups_per_row];
 
-    let bf16_to_f32 = |lo: u8, hi: u8| -> f32 {
-        let bits = (u16::from_le_bytes([lo, hi]) as u32) << 16;
-        f32::from_bits(bits)
-    };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
 
-    // Parallelize row quantization across physical CPU cores to slash cold-start latency
-    // on larger models (3B/7B+).
     use rayon::prelude::*;
     packed
         .par_chunks_mut(packed_per_row)
@@ -168,33 +390,11 @@ pub fn quantize_bf16_to_q4_g64(
         .for_each(|(row, (row_packed, row_scales))| {
             let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
             for g in 0..groups_per_row {
-                let base = g * 64;
-                let mut max_abs = 0.0f32;
-                for k in 0..64 {
-                    let b = (base + k) * 2;
-                    let vf = bf16_to_f32(row_bytes[b], row_bytes[b + 1]);
-                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
-                    if v > max_abs {
-                        max_abs = v;
-                    }
-                }
-                let raw_scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let scale_bf16 = f32_to_bf16_bits(raw_scale);
-                let eff_scale = f32::from_bits((scale_bf16 as u32) << 16).max(1e-30);
-                let inv_scale = 1.0 / eff_scale;
+                let group_in = &row_bytes[g * 128..(g + 1) * 128];
+                let group_out = &mut row_packed[g * 32..(g + 1) * 32];
+                let (_, eff_scale) =
+                    oktin_quant::quant::quantize_group64_bf16scale(group_in, group_out, use_avx2);
                 row_scales[g] = eff_scale;
-
-                for pair in 0..32 {
-                    let b0 = (base + pair * 2) * 2;
-                    let b1 = (base + pair * 2 + 1) * 2;
-                    let v0_raw = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1_raw = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
-                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
-                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
-                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
-                }
             }
         });
     (packed, scales)
@@ -219,8 +419,19 @@ pub fn quantize_bf16_to_q4_g64_into(
     in_dim: usize,
     staging: &mut Q4UploadStaging,
 ) -> bool {
-    if !in_dim.is_multiple_of(64) || raw_bf16.len() != out_dim * in_dim * 2 {
+    if !in_dim.is_multiple_of(64) {
         return false;
+    }
+    let Some(expected_bytes) = out_dim.checked_mul(in_dim).and_then(|v| v.checked_mul(2)) else {
+        return false;
+    };
+    if raw_bf16.len() != expected_bytes {
+        return false;
+    }
+    if out_dim == 0 || in_dim == 0 {
+        staging.packed.clear();
+        staging.scales_bf16.clear();
+        return true;
     }
     let groups_per_row = in_dim / 64;
     let packed_per_row = in_dim / 2;
@@ -230,8 +441,10 @@ pub fn quantize_bf16_to_q4_g64_into(
         .scales_bf16
         .resize(out_dim * scales_bytes_per_row, 0);
 
-    let bf16_to_f32 =
-        |lo: u8, hi: u8| -> f32 { f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16) };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
 
     use rayon::prelude::*;
     staging
@@ -242,33 +455,11 @@ pub fn quantize_bf16_to_q4_g64_into(
         .for_each(|(row, (row_packed, row_scales))| {
             let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
             for g in 0..groups_per_row {
-                let base = g * 64;
-                let mut max_abs = 0.0f32;
-                for k in 0..64 {
-                    let b = (base + k) * 2;
-                    let vf = bf16_to_f32(row_bytes[b], row_bytes[b + 1]);
-                    let v = if vf.is_finite() { vf.abs() } else { 0.0 };
-                    if v > max_abs {
-                        max_abs = v;
-                    }
-                }
-                let raw_scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
-                let scale_bf16 = f32_to_bf16_bits(raw_scale);
+                let group_in = &row_bytes[g * 128..(g + 1) * 128];
+                let group_out = &mut row_packed[g * 32..(g + 1) * 32];
+                let (scale_bf16, _) =
+                    oktin_quant::quant::quantize_group64_bf16scale(group_in, group_out, use_avx2);
                 row_scales[g * 2..g * 2 + 2].copy_from_slice(&scale_bf16.to_le_bytes());
-                let eff_scale = f32::from_bits((scale_bf16 as u32) << 16).max(1e-30);
-                let inv_scale = 1.0 / eff_scale;
-
-                for pair in 0..32 {
-                    let b0 = (base + pair * 2) * 2;
-                    let b1 = (base + pair * 2 + 1) * 2;
-                    let v0_raw = bf16_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
-                    let v1_raw = bf16_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
-                    let v0 = if v0_raw.is_finite() { v0_raw } else { 0.0 };
-                    let v1 = if v1_raw.is_finite() { v1_raw } else { 0.0 };
-                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
-                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
-                }
             }
         });
     true
@@ -347,8 +538,9 @@ impl DeviceWeight {
     /// Launches the BF16 or Q4_G64 GEMV kernel into `d_out`.
     ///
     /// # Safety
-    /// `d_x` must point to at least `in_dim` valid device `f32` elements and `d_out`
-    /// must point to at least `out_dim` writable device `f32` elements.
+    /// `d_x` must be 16-byte aligned (for `float4` vector loads) and point to at least `in_dim`
+    /// valid device `f32` elements; `d_out` must point to at least `out_dim` writable device
+    /// `f32` elements. For `Q4` weights, `in_dim` must be a multiple of 64.
     #[inline]
     pub unsafe fn gemv(&self, d_x: *const f32, d_out: *mut f32, out_dim: i32, in_dim: i32) -> i32 {
         unsafe {
@@ -582,5 +774,53 @@ impl PrefillScratch {
             b_x_scales: DeviceBuf::alloc(max_groups * 4)?,
             b_x_bias: DeviceBuf::alloc(max_groups * 4)?,
         })
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod pr3a_pinned_upload_tests {
+    use super::*;
+
+    #[test]
+    fn test_pinned_h2d_uploader_multi_chunk_wraparound() {
+        let stream_before = unsafe { oktin_cuda_get_active_stream() };
+        let mut uploader =
+            PinnedH2DUploader::with_chunk_bytes(64 * 1024).expect("PinnedH2DUploader init");
+        assert_eq!(
+            unsafe { oktin_cuda_get_active_stream() },
+            stream_before,
+            "PinnedH2DUploader must not clobber active decode stream"
+        );
+        // Empty upload
+        let empty = uploader.upload_bytes(&[]).expect("empty upload");
+        assert_eq!(empty.bytes(), 0);
+
+        // Multi-chunk upload exceeding 2x chunk_bytes (forces >= 4 slot wraps)
+        let n_f32 = (64 * 1024 * 5) / 4 + 17;
+        let expected: Vec<f32> = (0..n_f32)
+            .map(|i| ((i % 251) as f32) * 0.125 - 10.0)
+            .collect();
+        let raw = unsafe {
+            std::slice::from_raw_parts(expected.as_ptr() as *const u8, expected.len() * 4)
+        };
+        let d_buf = uploader.upload_bytes(raw).expect("multi-chunk upload");
+        uploader.sync().expect("sync after upload");
+
+        let mut got = vec![0.0f32; n_f32];
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                got.as_mut_ptr() as *mut c_void,
+                d_buf.as_ptr(),
+                got.len() * 4,
+            )
+        };
+        assert_eq!(rc, 0, "oktin_cuda_memcpy_d2h failed with {rc}");
+        assert_eq!(got, expected);
+        drop(uploader);
+        assert_eq!(
+            unsafe { oktin_cuda_get_active_stream() },
+            stream_before,
+            "PinnedH2DUploader::drop must not clobber active decode stream"
+        );
     }
 }

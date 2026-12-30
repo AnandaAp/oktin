@@ -1,8 +1,46 @@
 pub mod radix;
 
+use oktin_protocol::{fnv1a_64, fnv1a_64_update, zeroize_bytes, zeroize_f32};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// Returns a non-zero process-boot nonce derived once at process startup so stale
+/// KV/radix entries can never be resurrected across daemon restarts.
+pub fn process_boot_nonce() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    static BOOT_NONCE: OnceLock<u64> = OnceLock::new();
+    *BOOT_NONCE.get_or_init(|| {
+        // Seed from OS CSPRNG via `std::collections::hash_map::RandomState` (getrandom on
+        // Linux, BCryptGenRandom on Windows, arc4random on macOS) plus `/dev/urandom` if readable.
+        let mut h1 = RandomState::new().build_hasher();
+        let mut h2 = RandomState::new().build_hasher();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let addr = (&BOOT_NONCE as *const OnceLock<u64> as usize) as u64;
+        h1.write(&nanos.to_le_bytes());
+        h1.write(&pid.to_le_bytes());
+        h2.write(&addr.to_le_bytes());
+        let mut os_bytes = [0u8; 8];
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut os_bytes);
+        }
+        let mut h = fnv1a_64(b"oktin:kv:boot_nonce:v2");
+        h = fnv1a_64_update(h, &h1.finish().to_le_bytes());
+        h = fnv1a_64_update(h, &h2.finish().to_le_bytes());
+        h = fnv1a_64_update(h, &os_bytes);
+        h = fnv1a_64_update(h, &nanos.to_le_bytes());
+        h = fnv1a_64_update(h, &pid.to_le_bytes());
+        if h == 0 { 1 } else { h }
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheTier {
@@ -221,6 +259,46 @@ impl QuantizedPayload {
         }
     }
 
+    /// Securely wipes the in-memory KV payload buffers (used on refcount-gated eviction/tombstone).
+    pub fn zeroize(&mut self) {
+        match self {
+            QuantizedPayload::F32(v) => zeroize_f32(v),
+            QuantizedPayload::Q8 { scale, data } => {
+                *scale = 0.0;
+                for x in data.iter_mut() {
+                    // SAFETY: `x` is a valid, aligned mutable reference to `i8`.
+                    unsafe { std::ptr::write_volatile(x, 0) };
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            QuantizedPayload::Q4 { scale, len, packed } => {
+                *scale = 0.0;
+                *len = 0;
+                zeroize_bytes(packed);
+            }
+            QuantizedPayload::Affine8 {
+                scale,
+                zero_point,
+                data,
+            } => {
+                *scale = 0.0;
+                *zero_point = 0.0;
+                zeroize_bytes(data);
+            }
+            QuantizedPayload::Affine4 {
+                scale,
+                zero_point,
+                len,
+                packed,
+            } => {
+                *scale = 0.0;
+                *zero_point = 0.0;
+                *len = 0;
+                zeroize_bytes(packed);
+            }
+        }
+    }
+
     pub fn byte_size(&self) -> usize {
         match self {
             QuantizedPayload::F32(v) => v.len() * std::mem::size_of::<f32>(),
@@ -395,12 +473,17 @@ pub enum KvBlockRole {
 #[derive(Debug, Clone)]
 pub struct KvBlock {
     pub hash: u64,
+    pub key_128: (u64, u64),
     pub token_count: usize,
     pub tier: CacheTier,
     pub role: KvBlockRole,
     pub last_access_seq: u64,
     pub access_count: u64,
     pub byte_size: usize,
+    pub tombstoned: bool,
+    pub generation: u64,
+    pub ref_count: usize,
+    pub boot_nonce: u64,
     payload: Option<QuantizedPayload>,
 }
 
@@ -423,8 +506,10 @@ pub struct KvCacheManager {
     hot_budget_bytes: usize,
     warm_budget_bytes: usize,
     cold_dir: Option<PathBuf>,
-    blocks: HashMap<u64, KvBlock>,
+    blocks: HashMap<(u64, u64), KvBlock>,
     radix: radix::RadixPrefixTree,
+    boot_nonce: u64,
+    generation: u64,
     seq: u64,
     stats: KvStats,
 }
@@ -455,6 +540,27 @@ impl KvCacheManager {
         warm_budget_bytes: usize,
         cold_dir: Option<PathBuf>,
     ) -> Self {
+        Self::with_hash_mode_and_nonce(
+            block_size,
+            quantization,
+            hash_mode,
+            hot_budget_bytes,
+            warm_budget_bytes,
+            cold_dir,
+            process_boot_nonce(),
+        )
+    }
+
+    /// Creates a `KvCacheManager` bound to an explicit `boot_nonce`.
+    pub fn with_hash_mode_and_nonce(
+        block_size: usize,
+        quantization: KvQuantization,
+        hash_mode: KvHashMode,
+        hot_budget_bytes: usize,
+        warm_budget_bytes: usize,
+        cold_dir: Option<PathBuf>,
+        boot_nonce: u64,
+    ) -> Self {
         if let Some(dir) = &cold_dir {
             let _ = fs::create_dir_all(dir);
         }
@@ -466,7 +572,9 @@ impl KvCacheManager {
             warm_budget_bytes,
             cold_dir,
             blocks: HashMap::new(),
-            radix: radix::RadixPrefixTree::new(),
+            radix: radix::RadixPrefixTree::with_boot_nonce(boot_nonce),
+            boot_nonce,
+            generation: 0,
             seq: 0,
             stats: KvStats::default(),
         }
@@ -476,9 +584,27 @@ impl KvCacheManager {
         self.block_size
     }
 
+    pub fn boot_nonce(&self) -> u64 {
+        self.boot_nonce
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Indexes a token sequence in the internal radix prefix tree for fine-grained reuse.
     pub fn radix_insert(&mut self, tokens: &[u32], slot_id: u64) -> usize {
         self.radix.insert(tokens, slot_id)
+    }
+
+    /// Indexes a token sequence in `session_key`'s isolated radix subtree.
+    pub fn radix_insert_for_session(
+        &mut self,
+        session_key: u64,
+        tokens: &[u32],
+        slot_id: u64,
+    ) -> usize {
+        self.radix.insert_for_session(session_key, tokens, slot_id)
     }
 
     /// Returns the longest cached token prefix length in the radix prefix tree.
@@ -486,9 +612,356 @@ impl KvCacheManager {
         self.radix.longest_match(tokens).matched_tokens
     }
 
-    /// Evicts unpinned cold radix leaves down to `max_tokens`.
+    /// Returns the longest live cached token prefix length for `session_key`.
+    pub fn radix_match_len_for_session(&mut self, session_key: u64, tokens: &[u32]) -> usize {
+        self.radix
+            .longest_match_for_session(session_key, tokens)
+            .matched_tokens
+    }
+
+    /// Tombstones radix nodes matching `slot_id` (and their descendants) within `session_key`.
+    pub fn radix_invalidate_from_slot(&mut self, session_key: u64, slot_id: u64) -> usize {
+        self.radix.invalidate_from_slot(session_key, slot_id)
+    }
+
+    /// Tombstones all live radix nodes belonging to `session_key` and reclaims matching
+    /// unpinned KV blocks in `self.blocks` so non-active `SessionClear` calls cannot leak metadata.
+    pub fn radix_invalidate_session(&mut self, session_key: u64) -> usize {
+        let (invalidated, mut slots) = self.radix.invalidate_session_with_slots(session_key);
+        if !slots.is_empty() {
+            slots.sort_unstable();
+            slots.dedup();
+            let orphan_keys: Vec<(u64, u64)> = self
+                .blocks
+                .iter()
+                .filter(|(k, b)| slots.binary_search(&k.0).is_ok() && b.ref_count == 0)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in orphan_keys {
+                self.reclaim_block_now(key);
+            }
+            // Mark any still-pinned blocks as tombstoned so `unpin_block` reclaims them immediately.
+            for (k, b) in self.blocks.iter_mut() {
+                if slots.binary_search(&k.0).is_ok() && b.ref_count > 0 {
+                    b.tombstoned = true;
+                }
+            }
+        }
+        invalidated
+    }
+
+    /// Evicts unpinned cold radix leaves down to `max_tokens` and reclaims orphaned
+    /// unpinned blocks in `self.blocks` whose `key.0` matches an evicted radix slot.
     pub fn radix_evict_to_budget(&mut self, max_tokens: usize) -> usize {
-        self.radix.evict_to_budget(max_tokens)
+        let (evicted_tokens, mut evicted_slots) = self.radix.evict_to_budget_with_slots(max_tokens);
+        if !evicted_slots.is_empty() {
+            evicted_slots.sort_unstable();
+            let orphan_keys: Vec<(u64, u64)> = self
+                .blocks
+                .iter()
+                .filter(|(k, b)| evicted_slots.binary_search(&k.0).is_ok() && b.ref_count == 0)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in orphan_keys {
+                self.reclaim_block_now(key);
+            }
+        }
+        evicted_tokens
+    }
+
+    /// Returns total live tokens tracked in the internal radix tree.
+    pub fn radix_cached_tokens(&self) -> usize {
+        self.radix.cached_tokens()
+    }
+
+    /// Computes prefix-chained 128-bit keyed block hashes `(h_lo, h_hi)` chained from
+    /// previous block hash + `session_key` + `boot_nonce` so identical token blocks under
+    /// different causal prefixes, sessions, or daemon boots never collide.
+    ///
+    /// Note: Always uses keyed 128-bit FNV-1a (`boot_nonce` + `session_key`) for local UDS
+    /// daemon isolation regardless of `self.hash_mode`.
+    pub fn prefix_block_hashes_128(
+        &self,
+        session_key: u64,
+        tokens: &[u32],
+    ) -> Vec<((u64, u64), usize)> {
+        let mut h_lo = fnv1a_64_update(fnv1a_64(b"oktin:kv:lo:v1"), &self.boot_nonce.to_le_bytes());
+        h_lo = fnv1a_64_update(h_lo, &session_key.to_le_bytes());
+        let mut h_hi = fnv1a_64_update(fnv1a_64(b"oktin:kv:hi:v1"), &self.boot_nonce.to_le_bytes());
+        h_hi = fnv1a_64_update(h_hi, &session_key.to_le_bytes());
+
+        let mut out = Vec::with_capacity(tokens.len() / self.block_size);
+        for chunk in tokens.chunks(self.block_size) {
+            if chunk.len() < self.block_size {
+                break;
+            }
+            h_lo = fnv1a_64_update(h_lo, &(chunk.len() as u64).to_le_bytes());
+            h_hi = fnv1a_64_update(h_hi, &h_lo.to_le_bytes());
+            for &tok in chunk {
+                h_lo = fnv1a_64_update(h_lo, &tok.to_le_bytes());
+                h_hi = fnv1a_64_update(h_hi, &tok.rotate_left(17).to_le_bytes());
+            }
+            h_lo = fnv1a_64_update(h_lo, &h_hi.to_le_bytes());
+            out.push(((h_lo, h_hi), chunk.len()));
+        }
+        out
+    }
+
+    /// Pins a 128-bit keyed block so concurrent in-flight readers cannot suffer UAF/zeroization
+    /// while tombstoning or eviction runs.
+    pub fn pin_block(&mut self, key: (u64, u64)) -> bool {
+        if let Some(block) = self.blocks.get_mut(&key) {
+            if block.tombstoned {
+                return false;
+            }
+            block.ref_count = block.ref_count.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unpins a 128-bit keyed block. If it was tombstoned while pinned and `ref_count`
+    /// reaches `0`, immediately zeroizes its RAM payload and unlinks it.
+    pub fn unpin_block(&mut self, key: (u64, u64)) -> bool {
+        let should_reclaim = if let Some(block) = self.blocks.get_mut(&key) {
+            block.ref_count = block.ref_count.saturating_sub(1);
+            block.tombstoned && block.ref_count == 0
+        } else {
+            return false;
+        };
+        if should_reclaim {
+            self.reclaim_block_now(key);
+        }
+        true
+    }
+
+    /// Tombstones all specified 128-bit keyed blocks, making them immediately un-matchable
+    /// in both `lookup_prefix_session` and `lookup_prefix`. Blocks with `ref_count == 0` are
+    /// zeroized and unlinked immediately; pinned blocks (`ref_count > 0`) defer zeroization
+    /// until `unpin_block` brings `ref_count == 0`. Returns the count of newly tombstoned blocks.
+    pub fn tombstone_blocks(&mut self, block_hashes: &[(u64, u64)]) -> usize {
+        if block_hashes.is_empty() {
+            return 0;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let cur_gen = self.generation;
+        let mut tombstoned = 0usize;
+        let mut reclaim_now = Vec::new();
+        for &key in block_hashes {
+            if let Some(block) = self.blocks.get_mut(&key)
+                && !block.tombstoned
+            {
+                block.tombstoned = true;
+                block.generation = cur_gen;
+                tombstoned += 1;
+                if block.ref_count == 0 {
+                    reclaim_now.push(key);
+                }
+            }
+        }
+        for key in reclaim_now {
+            self.reclaim_block_now(key);
+        }
+        tombstoned
+    }
+
+    /// Invalidates all radix sessions and tombstones every block across all sessions,
+    /// immediately zeroizing unpinned blocks and deferring pinned ones until unpin.
+    pub fn tombstone_all(&mut self) -> usize {
+        let _ = self.radix.invalidate_all();
+        let all_keys: Vec<(u64, u64)> = self.blocks.keys().copied().collect();
+        let count = self.tombstone_blocks(&all_keys);
+        let _ = self.radix_evict_to_budget(0);
+        count
+    }
+
+    fn reclaim_block_now(&mut self, key: (u64, u64)) {
+        if let Some(mut block) = self.blocks.remove(&key) {
+            if let Some(ref mut payload) = block.payload {
+                payload.zeroize();
+            }
+            if let Some(path) = self.cold_path(block.hash) {
+                let _ = fs::remove_file(path);
+            }
+            self.stats.evictions += 1;
+        }
+    }
+
+    pub fn has_block_128(&self, key: (u64, u64)) -> bool {
+        self.blocks.contains_key(&key)
+    }
+
+    pub fn block_is_tombstoned(&self, key: (u64, u64)) -> bool {
+        self.blocks.get(&key).is_some_and(|b| b.tombstoned)
+    }
+
+    pub fn block_ref_count(&self, key: (u64, u64)) -> usize {
+        self.blocks.get(&key).map_or(0, |b| b.ref_count)
+    }
+
+    /// Inserts a metadata-only 128-bit keyed KV block (no RAM tensor payload) for resident
+    /// engines whose KV buffers live in VRAM/CPU-resident slabs.
+    pub fn insert_block_meta_128(
+        &mut self,
+        key: (u64, u64),
+        token_count: usize,
+        role: KvBlockRole,
+    ) {
+        self.seq += 1;
+        let block = KvBlock {
+            hash: key.0,
+            key_128: key,
+            token_count,
+            tier: CacheTier::HotVram,
+            role,
+            last_access_seq: self.seq,
+            access_count: 1,
+            byte_size: 0,
+            tombstoned: false,
+            generation: self.generation,
+            ref_count: 0,
+            boot_nonce: self.boot_nonce,
+            payload: None,
+        };
+        self.blocks.insert(key, block);
+    }
+
+    /// Lightweight session-scoped prefix length check coupled with `RadixPrefixTree`:
+    /// halts strictly at the first missing, tombstoned, or boot-nonce-mismatched block
+    /// without dequantizing payloads or touching cold NVMe I/O.
+    pub fn lookup_prefix_session_len(&mut self, session_key: u64, tokens: &[u32]) -> usize {
+        let radix_cap = (self
+            .radix
+            .longest_match_for_session(session_key, tokens)
+            .matched_tokens
+            / self.block_size)
+            * self.block_size;
+        let hashes =
+            self.prefix_block_hashes_128(session_key, &tokens[..radix_cap.min(tokens.len())]);
+        let mut cached_tokens = 0usize;
+        for (key, tok_count) in hashes {
+            self.seq += 1;
+            let seq = self.seq;
+            if let Some(block) = self.blocks.get_mut(&key)
+                && !block.tombstoned
+                && block.boot_nonce == self.boot_nonce
+            {
+                block.last_access_seq = seq;
+                block.access_count += 1;
+                self.stats.hits += 1;
+                self.stats.cached_tokens_served += tok_count as u64;
+                cached_tokens += tok_count;
+            } else {
+                self.stats.misses += 1;
+                break;
+            }
+        }
+        cached_tokens
+    }
+
+    /// Inserts a 128-bit keyed KV block into `HotVram`.
+    pub fn insert_block_128(
+        &mut self,
+        key: (u64, u64),
+        token_count: usize,
+        kv_values: &[f32],
+        role: KvBlockRole,
+    ) {
+        self.seq += 1;
+        let payload = QuantizedPayload::from_f32(kv_values, self.quantization);
+        let byte_size = payload.byte_size();
+        let block = KvBlock {
+            hash: key.0,
+            key_128: key,
+            token_count,
+            tier: CacheTier::HotVram,
+            role,
+            last_access_seq: self.seq,
+            access_count: 1,
+            byte_size,
+            tombstoned: false,
+            generation: self.generation,
+            ref_count: 0,
+            boot_nonce: self.boot_nonce,
+            payload: Some(payload),
+        };
+        self.blocks.insert(key, block);
+        self.enforce_budgets();
+    }
+
+    /// Session-scoped prefix lookup coupled with `RadixPrefixTree`: halts strictly at the
+    /// first missing, tombstoned, or boot-nonce-mismatched block.
+    pub fn lookup_prefix_session(
+        &mut self,
+        session_key: u64,
+        tokens: &[u32],
+    ) -> (usize, Vec<Vec<f32>>) {
+        // Fail closed: session-scoped lookups MUST match live entries in the session's
+        // radix subtree (returns 0 if session is absent, empty, or invalidated).
+        let radix_cap = (self
+            .radix
+            .longest_match_for_session(session_key, tokens)
+            .matched_tokens
+            / self.block_size)
+            * self.block_size;
+        let hashes =
+            self.prefix_block_hashes_128(session_key, &tokens[..radix_cap.min(tokens.len())]);
+        let mut cached_tokens = 0usize;
+        let mut payloads = Vec::new();
+
+        for (key, tok_count) in hashes {
+            self.seq += 1;
+            let seq = self.seq;
+            let maybe_tier = self.blocks.get(&key).and_then(|b| {
+                if b.tombstoned || b.boot_nonce != self.boot_nonce {
+                    None
+                } else {
+                    Some(b.tier)
+                }
+            });
+            match maybe_tier {
+                Some(CacheTier::HotVram | CacheTier::WarmRam) => {
+                    if let Some(block) = self.blocks.get_mut(&key) {
+                        block.last_access_seq = seq;
+                        block.access_count += 1;
+                        block.tier = CacheTier::HotVram;
+                        if let Some(p) = &block.payload {
+                            payloads.push(p.to_f32());
+                        }
+                    }
+                    self.stats.hits += 1;
+                    self.stats.cached_tokens_served += tok_count as u64;
+                    cached_tokens += tok_count;
+                }
+                Some(CacheTier::ColdNvme) => {
+                    if let Some(loaded) = self.read_cold_block(key.0) {
+                        let f32_vals = loaded.to_f32();
+                        if let Some(block) = self.blocks.get_mut(&key) {
+                            block.last_access_seq = seq;
+                            block.access_count += 1;
+                            block.tier = CacheTier::HotVram;
+                            block.payload = Some(loaded);
+                        }
+                        payloads.push(f32_vals);
+                        self.stats.hits += 1;
+                        self.stats.cached_tokens_served += tok_count as u64;
+                        cached_tokens += tok_count;
+                    } else {
+                        self.blocks.remove(&key);
+                        self.stats.misses += 1;
+                        break;
+                    }
+                }
+                None => {
+                    self.stats.misses += 1;
+                    break;
+                }
+            }
+        }
+
+        self.enforce_budgets();
+        (cached_tokens, payloads)
     }
 
     pub fn stats(&self) -> KvStats {
@@ -574,18 +1047,33 @@ impl KvCacheManager {
         model_id: &str,
         tokens: &[u32],
     ) -> (usize, Vec<Vec<f32>>) {
-        let hashes = self.prefix_block_hashes(tenant_id, model_id, tokens);
+        // Once default session 0 has been coupled with the radix tree, fail closed even
+        // if invalidation/reclamation leaves the subtree empty.
+        let radix_cap = if self.radix.is_default_session_coupled() {
+            (self.radix.longest_match(tokens).matched_tokens / self.block_size) * self.block_size
+        } else {
+            tokens.len()
+        };
+        let hashes =
+            self.prefix_block_hashes(tenant_id, model_id, &tokens[..radix_cap.min(tokens.len())]);
         let mut cached_tokens = 0usize;
         let mut payloads = Vec::new();
 
         for (hash, tok_count) in hashes {
             self.seq += 1;
             let seq = self.seq;
+            let key = (hash, 0u64);
 
-            let maybe_tier = self.blocks.get(&hash).map(|b| b.tier);
+            let maybe_tier = self.blocks.get(&key).and_then(|b| {
+                if b.tombstoned || b.boot_nonce != self.boot_nonce {
+                    None
+                } else {
+                    Some(b.tier)
+                }
+            });
             match maybe_tier {
                 Some(CacheTier::HotVram | CacheTier::WarmRam) => {
-                    if let Some(block) = self.blocks.get_mut(&hash) {
+                    if let Some(block) = self.blocks.get_mut(&key) {
                         block.last_access_seq = seq;
                         block.access_count += 1;
                         block.tier = CacheTier::HotVram;
@@ -600,7 +1088,7 @@ impl KvCacheManager {
                 Some(CacheTier::ColdNvme) => {
                     if let Some(loaded) = self.read_cold_block(hash) {
                         let f32_vals = loaded.to_f32();
-                        if let Some(block) = self.blocks.get_mut(&hash) {
+                        if let Some(block) = self.blocks.get_mut(&key) {
                             block.last_access_seq = seq;
                             block.access_count += 1;
                             block.tier = CacheTier::HotVram;
@@ -611,7 +1099,7 @@ impl KvCacheManager {
                         self.stats.cached_tokens_served += tok_count as u64;
                         cached_tokens += tok_count;
                     } else {
-                        self.blocks.remove(&hash);
+                        self.blocks.remove(&key);
                         self.stats.misses += 1;
                         break;
                     }
@@ -638,25 +1126,7 @@ impl KvCacheManager {
         kv_values: &[f32],
         role: KvBlockRole,
     ) {
-        self.seq += 1;
-        let target_quant = match role {
-            KvBlockRole::Anchor => self.quantization,
-            KvBlockRole::History => self.quantization,
-        };
-        let payload = QuantizedPayload::from_f32(kv_values, target_quant);
-        let byte_size = payload.byte_size();
-        let block = KvBlock {
-            hash,
-            token_count,
-            tier: CacheTier::HotVram,
-            role,
-            last_access_seq: self.seq,
-            access_count: 1,
-            byte_size,
-            payload: Some(payload),
-        };
-        self.blocks.insert(hash, block);
-        self.enforce_budgets();
+        self.insert_block_128((hash, 0u64), token_count, kv_values, role);
     }
 
     /// MiKV precision downgrade: compresses non-anchor History blocks from F32/Q8 to Q4
@@ -683,12 +1153,12 @@ impl KvCacheManager {
     }
 
     pub fn block_role(&self, hash: u64) -> Option<KvBlockRole> {
-        self.blocks.get(&hash).map(|b| b.role)
+        self.blocks.get(&(hash, 0)).map(|b| b.role)
     }
 
     pub fn is_block_q4(&self, hash: u64) -> bool {
         self.blocks
-            .get(&hash)
+            .get(&(hash, 0))
             .and_then(|b| b.payload.as_ref())
             .is_some_and(|p| matches!(p, QuantizedPayload::Q4 { .. }))
     }
@@ -705,6 +1175,10 @@ impl KvCacheManager {
         let mut manifest = String::new();
         let mut saved = 0usize;
         for b in self.blocks.values() {
+            // Never persist tombstoned or session-keyed 128-bit resident blocks to disk.
+            if b.tombstoned || b.key_128.1 != 0 {
+                continue;
+            }
             let role_code = match b.role {
                 KvBlockRole::Anchor => 'A',
                 KvBlockRole::History => 'H',
@@ -725,8 +1199,8 @@ impl KvCacheManager {
             };
             if wrote {
                 manifest.push_str(&format!(
-                    "{:016x},{},{},{}\n",
-                    b.hash, b.token_count, role_code, b.byte_size
+                    "{:016x},{},{},{},{:016x}\n",
+                    b.hash, b.token_count, role_code, b.byte_size, b.boot_nonce
                 ));
                 saved += 1;
             }
@@ -775,11 +1249,20 @@ impl KvCacheManager {
         let mut restored = 0usize;
         for line in contents.lines() {
             let mut parts = line.split(',');
-            let (Some(h_str), Some(tok_str), Some(role_str), Some(sz_str)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
+            let (Some(h_str), Some(tok_str), Some(role_str), Some(sz_str), Some(nonce_str)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
                 continue;
             };
+            // Require a matching boot_nonce so legacy/truncated or cross-boot entries can never resurrect.
+            match u64::from_str_radix(nonce_str, 16) {
+                Ok(disk_nonce) if disk_nonce == self.boot_nonce => {}
+                _ => continue,
+            }
             let (Ok(hash), Ok(token_count), Ok(byte_size)) = (
                 u64::from_str_radix(h_str, 16),
                 tok_str.parse::<usize>(),
@@ -787,7 +1270,8 @@ impl KvCacheManager {
             ) else {
                 continue;
             };
-            if self.blocks.contains_key(&hash) || !dir.join(format!("{hash:016x}.kv")).exists() {
+            let key = (hash, 0u64);
+            if self.blocks.contains_key(&key) || !dir.join(format!("{hash:016x}.kv")).exists() {
                 continue;
             }
             let role = if role_str == "A" {
@@ -797,15 +1281,20 @@ impl KvCacheManager {
             };
             self.seq = self.seq.wrapping_add(1);
             self.blocks.insert(
-                hash,
+                key,
                 KvBlock {
                     hash,
+                    key_128: key,
                     token_count,
                     byte_size,
                     tier: CacheTier::ColdNvme,
                     role,
                     access_count: 1,
                     last_access_seq: self.seq,
+                    tombstoned: false,
+                    generation: self.generation,
+                    ref_count: 0,
+                    boot_nonce: self.boot_nonce,
                     payload: None,
                 },
             );
@@ -833,20 +1322,24 @@ impl KvCacheManager {
 
         // Demote WARM -> COLD (or evict) if over warm_budget_bytes
         while self.tier_bytes(CacheTier::WarmRam) > self.warm_budget_bytes {
-            let Some(victim_hash) = self.select_victim(CacheTier::WarmRam) else {
+            let Some(victim_key) = self.select_victim(CacheTier::WarmRam) else {
                 break;
             };
             if self.cold_dir.is_some() {
                 let payload_bytes = self
                     .blocks
-                    .get(&victim_hash)
+                    .get(&victim_key)
+                    .filter(|b| !b.tombstoned)
                     .and_then(|b| b.payload.as_ref())
                     .map(QuantizedPayload::to_bytes);
 
                 if let Some(bytes) = payload_bytes
-                    && self.write_cold_block(victim_hash, &bytes)
+                    && self.write_cold_block(victim_key.0, &bytes)
                 {
-                    if let Some(b) = self.blocks.get_mut(&victim_hash) {
+                    if let Some(b) = self.blocks.get_mut(&victim_key) {
+                        if let Some(ref mut p) = b.payload {
+                            p.zeroize();
+                        }
                         b.tier = CacheTier::ColdNvme;
                         b.payload = None;
                         self.stats.demotions += 1;
@@ -855,8 +1348,7 @@ impl KvCacheManager {
                 }
             }
 
-            self.blocks.remove(&victim_hash);
-            self.stats.evictions += 1;
+            self.reclaim_block_now(victim_key);
         }
     }
 
@@ -868,11 +1360,12 @@ impl KvCacheManager {
             .sum()
     }
 
-    /// Weighted LRU victim selection: protects Anchor blocks over History blocks.
-    fn select_victim(&self, tier: CacheTier) -> Option<u64> {
+    /// Weighted LRU victim selection: never evicts pinned (`ref_count > 0`) blocks and
+    /// protects Anchor blocks over History blocks.
+    fn select_victim(&self, tier: CacheTier) -> Option<(u64, u64)> {
         self.blocks
             .values()
-            .filter(|b| b.tier == tier)
+            .filter(|b| b.tier == tier && b.ref_count == 0)
             .min_by_key(|b| {
                 let anchor_bonus = if b.role == KvBlockRole::Anchor {
                     1_000_000u64
@@ -884,7 +1377,7 @@ impl KvCacheManager {
                     .saturating_add(reuse_weight)
                     .saturating_add(anchor_bonus)
             })
-            .map(|b| b.hash)
+            .map(|b| b.key_128)
     }
 
     fn cold_path(&self, hash: u64) -> Option<PathBuf> {
@@ -920,28 +1413,16 @@ impl KvCacheManager {
 }
 
 fn fnv1a_seed(tenant_id: Option<&str>, model_id: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     if let Some(t) = tenant_id {
-        for &b in t.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x100000001b3);
+        h = fnv1a_64_update(h, t.as_bytes());
+        h = fnv1a_64_update(h, &[0xff]);
     }
-    for &b in model_id.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    fnv1a_64_update(h, model_id.as_bytes())
 }
 
-fn fnv1a_mix_u32(mut state: u64, val: u32) -> u64 {
-    for b in val.to_le_bytes() {
-        state ^= b as u64;
-        state = state.wrapping_mul(0x100000001b3);
-    }
-    state
+fn fnv1a_mix_u32(state: u64, val: u32) -> u64 {
+    fnv1a_64_update(state, &val.to_le_bytes())
 }
 
 fn sha256_seed(tenant_id: Option<&str>, model_id: &str) -> [u8; 32] {
@@ -1263,5 +1744,117 @@ mod tests {
         let mut bad = bytes.clone();
         bad[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(QuantizedPayload::from_bytes(&bad).is_none());
+    }
+
+    #[test]
+    fn test_prefix_chained_128bit_no_collision_across_prefixes_sessions_and_boots() {
+        let kv_a = KvCacheManager::with_hash_mode_and_nonce(
+            4,
+            KvQuantization::F32,
+            KvHashMode::Fnv1a,
+            10_000,
+            10_000,
+            None,
+            0x1111_2222_3333_4444,
+        );
+        let kv_b = KvCacheManager::with_hash_mode_and_nonce(
+            4,
+            KvQuantization::F32,
+            KvHashMode::Fnv1a,
+            10_000,
+            10_000,
+            None,
+            0x9999_8888_7777_6666,
+        );
+
+        // Identical block 1 ([10, 20, 30, 40]) preceded by different block 0 prefixes.
+        let p1 = [1u32, 2, 3, 4, 10, 20, 30, 40];
+        let p2 = [9u32, 2, 3, 4, 10, 20, 30, 40];
+        let h1 = kv_a.prefix_block_hashes_128(1, &p1);
+        let h2 = kv_a.prefix_block_hashes_128(1, &p2);
+        assert_eq!(h1.len(), 2);
+        assert_ne!(h1[0].0, h2[0].0);
+        assert_ne!(
+            h1[1].0, h2[1].0,
+            "identical block under different causal prefixes must never collide"
+        );
+
+        // Identical tokens under different session_key MUST NOT collide.
+        let h_sess2 = kv_a.prefix_block_hashes_128(2, &p1);
+        assert_ne!(h1[0].0, h_sess2[0].0);
+        assert_ne!(h1[1].0, h_sess2[1].0);
+
+        // Identical tokens & session under different boot_nonce MUST NOT collide.
+        let h_boot2 = kv_b.prefix_block_hashes_128(1, &p1);
+        assert_ne!(h1[0].0, h_boot2[0].0);
+        assert_ne!(h1[1].0, h_boot2[1].0);
+    }
+
+    #[test]
+    fn test_tombstone_invalidation_and_pinned_reader_deferred_zeroization() {
+        let mut kv = KvCacheManager::new(4, KvQuantization::F32, 100_000, 100_000, None);
+        let session_a = 42u64;
+        let session_b = 99u64;
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let payload = vec![1.25f32, -2.5, 3.75, 4.0];
+
+        let hashes = kv.prefix_block_hashes_128(session_a, &tokens);
+        assert_eq!(hashes.len(), 3);
+        for (idx, &(key, cnt)) in hashes.iter().enumerate() {
+            kv.insert_block_128(key, cnt, &payload, KvBlockRole::History);
+            kv.radix_insert_for_session(session_a, &tokens[..(idx + 1) * 4], key.0);
+        }
+
+        // Full hit for session A, 0 hit for session B.
+        let (hit_a, vals_a) = kv.lookup_prefix_session(session_a, &tokens);
+        assert_eq!(hit_a, 12);
+        assert_eq!(vals_a.len(), 3);
+        let (hit_b, _) = kv.lookup_prefix_session(session_b, &tokens);
+        assert_eq!(hit_b, 0);
+
+        // Pin block 1 (simulating concurrent in-flight reader), then tombstone blocks 1..=2.
+        assert!(kv.pin_block(hashes[1].0));
+        assert_eq!(kv.block_ref_count(hashes[1].0), 1);
+
+        let tombstoned_radix = kv.radix_invalidate_from_slot(session_a, hashes[1].0.0);
+        assert!(tombstoned_radix >= 1);
+        let tombstoned_kv = kv.tombstone_blocks(&[hashes[1].0, hashes[2].0]);
+        assert_eq!(tombstoned_kv, 2);
+
+        // Unpinned block 2 is zeroized & unlinked immediately; pinned block 1 stays resident
+        // (marked tombstoned) until unpinned so concurrent reader never hits UAF/corruption.
+        assert!(!kv.has_block_128(hashes[2].0));
+        assert!(kv.has_block_128(hashes[1].0));
+        assert!(kv.block_is_tombstoned(hashes[1].0));
+        assert_eq!(kv.block_ref_count(hashes[1].0), 1);
+
+        // Immediately un-matchable beyond block 0 (4 tokens).
+        let (hit_after, vals_after) = kv.lookup_prefix_session(session_a, &tokens);
+        assert_eq!(hit_after, 4);
+        assert_eq!(vals_after.len(), 1);
+        assert_eq!(kv.radix_match_len_for_session(session_a, &tokens), 4);
+
+        // Unpinning block 1 drops ref_count to 0 -> immediately zeroizes and unlinks block 1.
+        assert!(kv.unpin_block(hashes[1].0));
+        assert!(!kv.has_block_128(hashes[1].0));
+
+        // Full session invalidation must fail closed and reclaim unpinned block metadata.
+        assert!(kv.radix_invalidate_session(session_a) > 0);
+        assert!(!kv.has_block_128(hashes[0].0));
+        let (after_sess_inv, _) = kv.lookup_prefix_session(session_a, &tokens);
+        assert_eq!(after_sess_inv, 0);
+
+        // Verify QuantizedPayload::zeroize actively scrubs backing RAM across all variants.
+        for q in [
+            KvQuantization::F32,
+            KvQuantization::Q8,
+            KvQuantization::Q4,
+            KvQuantization::Affine8,
+            KvQuantization::Affine4,
+        ] {
+            let mut payload = QuantizedPayload::from_f32(&[1.25, -2.5, 3.75, -4.0], q);
+            payload.zeroize();
+            assert!(payload.to_f32().iter().all(|&v| v == 0.0));
+        }
     }
 }

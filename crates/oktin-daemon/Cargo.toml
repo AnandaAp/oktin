@@ -27,6 +27,7 @@ oktin-core = { path = "../oktin-core" }
 oktin-cuda = { path = "../oktin-cuda" }
 oktin-hw = { path = "../oktin-hw" }
 oktin-ipc = { path = "../oktin-ipc" }
+oktin-kv = { path = "../oktin-kv" }
 oktin-loader = { path = "../oktin-loader" }
 oktin-metal = { path = "../oktin-metal" }
 oktin-protocol = { path = "../oktin-protocol" }
