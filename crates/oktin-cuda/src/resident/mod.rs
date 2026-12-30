@@ -1,5 +1,7 @@
 //! Resident CUDA inference engine split into focused submodules.
 
+pub mod graph_buckets;
+
 #[cfg(feature = "cuda")]
 mod buffers;
 #[cfg(feature = "cuda")]
