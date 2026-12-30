@@ -317,7 +317,7 @@ pub fn evaluate_trim_level(
         // Dedicated mode ignores soft coexistence pressure and only backs off on severe hazards.
         return if avail_ram_mb < 512
             || psi_mem.full_avg10 >= 15.0
-            || thermal_c.is_some_and(|t| t >= 85.0)
+            || thermal_c.is_some_and(|t| t >= DEDICATED_CRITICAL_THERMAL_C)
         {
             TrimLevel::L3DowngradeOrUnload
         } else {
@@ -440,17 +440,17 @@ pub fn compute_governor_plan_with_cpu(
         },
         GovernorMode::Auto => {
             let critical = matches!(
-                trim_level,
+                memory_trim_level,
                 TrimLevel::L3DowngradeOrUnload | TrimLevel::L4RejectNew
             ) || psi_cpu.some_avg10 >= 40.0
                 || psi_mem.some_avg10 >= 15.0
                 || thermal_c.is_some_and(|t| t >= 88.0);
-            let high = matches!(trim_level, TrimLevel::L2EvictColdKv)
+            let high = matches!(memory_trim_level, TrimLevel::L2EvictColdKv)
                 || psi_cpu.some_avg10 >= 25.0
                 || psi_mem.some_avg10 >= 10.0
-                || thermal_c.is_some_and(|t| t >= 84.0);
+                || thermal_c.is_some_and(|t| t >= 80.0);
             let moderate = is_desktop_pressured(psi_mem, psi_cpu, thermal_c)
-                || matches!(trim_level, TrimLevel::L1ShrinkScratch);
+                || matches!(memory_trim_level, TrimLevel::L1ShrinkScratch);
 
             if critical {
                 // Keep chunk >= 32 to avoid the 4x slower/hotter DRAM-bound fallback below SMEM DP4A crossover.
@@ -888,5 +888,56 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
         );
         // Unknown-but-huge headroom must not trigger the low-RAM downgrade.
         assert_eq!(plan.recommended_kv_quant, "bf16");
+    }
+
+    #[test]
+    fn test_auto_mode_thermal_tiers_do_not_cliff_at_82c() {
+        let calm = PsiSample::default();
+        let cool = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16_384,
+            12_288,
+            calm,
+            calm,
+            Some(74.0),
+        );
+        assert_eq!((cool.prefill_chunk, cool.yield_ms), (0, 0));
+
+        for warm_c in [80.0f32, 84.0, 87.5] {
+            let warm = compute_governor_plan_with_cpu(
+                GovernorMode::Auto,
+                16_384,
+                12_288,
+                calm,
+                calm,
+                Some(warm_c),
+            );
+            assert_eq!(
+                (warm.prefill_chunk, warm.yield_ms),
+                (64, 2),
+                "Auto mode at {warm_c} C must stay at (64, 2) without cliffing to (32, 4)"
+            );
+        }
+
+        let hot = compute_governor_plan_with_cpu(
+            GovernorMode::Auto,
+            16_384,
+            12_288,
+            calm,
+            calm,
+            Some(88.0),
+        );
+        assert_eq!((hot.prefill_chunk, hot.yield_ms), (32, 4));
+
+        let ded = compute_governor_plan_with_cpu(
+            GovernorMode::Dedicated,
+            16_384,
+            12_288,
+            calm,
+            calm,
+            Some(88.0),
+        );
+        assert_eq!(ded.trim_level, TrimLevel::L0Normal);
+        assert_eq!((ded.prefill_chunk, ded.yield_ms), (0, 0));
     }
 }
