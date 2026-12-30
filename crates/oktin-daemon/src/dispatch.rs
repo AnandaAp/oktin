@@ -261,10 +261,15 @@ pub(crate) fn dispatch_request(
                 .lock()
                 .ok()
                 .and_then(|mut m| m.remove(&req.id));
-            let profile_base_cfg = apply_profile_overrides(
-                oktin_core::cpu_engine::SamplingConfig::default(),
-                &profile_overrides,
-            );
+            let mut default_cfg = oktin_core::cpu_engine::SamplingConfig::default();
+            if let Some(n) = std::env::var("OKTIN_MAX_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+            {
+                default_cfg.max_tokens = n.clamp(1, 2048);
+            }
+            let profile_base_cfg = apply_profile_overrides(default_cfg, &profile_overrides);
             let (effective_cfg, req_json_mode) = if let Some(spec) = per_req_spec {
                 parse_sampling_spec_with_base(&spec, profile_base_cfg)
             } else {

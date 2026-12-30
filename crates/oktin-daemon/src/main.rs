@@ -1018,6 +1018,11 @@ fn ensure_daemon_running(
     if let Some(ctx_len) = ctx_opt {
         cmd.arg("--ctx").arg(ctx_len.to_string());
     }
+    if let Ok(kvq) = env::var("OKTIN_KV_QUANT")
+        && !kvq.trim().is_empty()
+    {
+        cmd.arg("--kv-quant").arg(kvq.trim());
+    }
 
     if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
         cmd.arg("--verify-cache");

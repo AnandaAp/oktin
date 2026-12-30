@@ -121,6 +121,7 @@ pub fn load_resident_cuda_with_options_and_label(
         default_q4_cache_dir,
     };
 
+    let quant_policy = crate::cold_load::QuantDevicePolicy::from_env()?;
     let t_load_start = std::time::Instant::now();
     let timings = std::cell::RefCell::new(oktin_core::cpu_engine::LoadPhaseTimings::default());
     let entries = loader.tensor_entries();
@@ -128,8 +129,8 @@ pub fn load_resident_cuda_with_options_and_label(
     let n_layers = meta.layer_count as usize;
     let gpu_layers = gpu_layer_limit.unwrap_or(n_layers).min(n_layers);
     let total_tensor_bytes: u64 = entries.iter().map(|e| e.byte_len as u64).sum();
-    // Device-agnostic cache key: independent of `gpu_layers` so GPU, CPU, and Hybrid splits
-    // share the exact same `.oktin` cache file even when free VRAM shifts between runs.
+    // Device-agnostic cache key: GPU IEEE-754 Q4_G64 is bit-exact with CPU oktin-quant,
+    // so existing `.oktin` caches, CPU, Hybrid, and CUDA loads share one file seamlessly.
     let cache_fp = cache_tag
         .filter(|_| use_q4)
         .map(|tag| compute_fingerprint(tag, total_tensor_bytes, entries.len() as u32));
@@ -150,6 +151,78 @@ pub fn load_resident_cuda_with_options_and_label(
             }
             _ => None,
         });
+
+    let max_tensor_bf16_bytes: u64 = entries
+        .iter()
+        .filter(|e| e.shape.len() == 2)
+        .map(|e| {
+            (e.shape[0] as u64)
+                .saturating_mul(e.shape[1] as u64)
+                .saturating_mul(2)
+        })
+        .max()
+        .unwrap_or(0);
+    let sm_version = oktin_cuda::resident::cuda_sm_version()
+        .ok()
+        .filter(|&(maj, min)| maj >= 0 && min >= 0)
+        .map(|(maj, min)| (maj as u32) * 10 + (min as u32))
+        .unwrap_or(0);
+    let free_vram_bytes = oktin_cuda::resident::cuda_current_device_free_vram_bytes().unwrap_or(0);
+    let est_head_dim = meta.head_dim.unwrap_or_else(|| {
+        (meta.hidden_size as usize)
+            .checked_div((meta.num_attention_heads as usize).max(1))
+            .unwrap_or(128)
+            .max(1)
+    }) as u64;
+    let kv_elems = (max_seq as u64)
+        .saturating_mul(meta.num_key_value_heads.max(1) as u64)
+        .saturating_mul(est_head_dim)
+        .saturating_mul(gpu_layers as u64);
+    let est_kv_bytes: u64 = match kv_quant {
+        oktin_protocol::KvMode::Bf16 => kv_elems.saturating_mul(4),
+        oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => kv_elems.saturating_mul(2),
+        oktin_protocol::KvMode::K8V4
+        | oktin_protocol::KvMode::Turbo
+        | oktin_protocol::KvMode::Affine4 => kv_elems.saturating_mul(3) / 2,
+    };
+    // Estimate GPU-resident Q4_G64 + BF16 scale footprint (17/64 of BF16-equivalent 2D bytes
+    // scaled by GPU layer fraction, plus resident embed/lm_head headroom).
+    let total_bf16_equiv_2d: u64 = entries
+        .iter()
+        .filter(|e| e.shape.len() == 2)
+        .map(|e| {
+            (e.shape[0] as u64)
+                .saturating_mul(e.shape[1] as u64)
+                .saturating_mul(2)
+        })
+        .sum();
+    let gpu_frac_num = (gpu_layers as u64).min(n_layers.max(1) as u64);
+    let gpu_frac_den = n_layers.max(1) as u64;
+    let est_model_q4_bytes =
+        total_bf16_equiv_2d.saturating_mul(17) / 64 * gpu_frac_num / gpu_frac_den;
+    let est_prefill_scratch_bytes = (meta.hidden_size as u64)
+        .saturating_mul(256)
+        .saturating_mul(16)
+        .max(64 * 1024 * 1024);
+    // Warm `.oktin` cache hits require no quantization staging buffers; only admit on cold loads.
+    let quant_backend = std::cell::Cell::new(if use_q4 && q4_cache.is_none() {
+        crate::cold_load::admit_gpu_quantization(
+            crate::cold_load::QuantAdmissionInput {
+                cuda_available: sm_version > 0,
+                sm_version,
+                free_vram_bytes,
+                model_q4_bytes: est_model_q4_bytes,
+                kv_cache_bytes: est_kv_bytes,
+                prefill_scratch_bytes: est_prefill_scratch_bytes,
+                max_tensor_bf16_bytes,
+                max_tensor_q4_bytes: max_tensor_bf16_bytes / 4,
+                max_scales_bytes: max_tensor_bf16_bytes / 64,
+            },
+            quant_policy,
+        )?
+    } else {
+        crate::cold_load::QuantBackend::Cpu
+    });
 
     let find = |candidates: &[&str]| -> Result<&oktin_loader::TensorEntry, String> {
         for c in candidates {
@@ -226,7 +299,127 @@ pub fn load_resident_cuda_with_options_and_label(
             res
         };
 
+        let progress_writer = crate::progress::ProgressWriter::stderr(false);
         let staging = std::cell::RefCell::new(oktin_cuda::resident::Q4UploadStaging::default());
+        let gpu_quantizer = std::cell::RefCell::new(oktin_cuda::resident::GpuQ4Quantizer::new());
+        let quantize_and_upload_2d = |logical_name: &str,
+                                      bf16: &[u8],
+                                      out_dim: usize,
+                                      in_dim: usize,
+                                      advise_name: Option<&str>|
+         -> Result<DeviceWeight, String> {
+            let mut st = staging.borrow_mut();
+            let need_cache = cache_writer.borrow().is_some();
+            if quant_backend.get() == crate::cold_load::QuantBackend::Gpu
+                && in_dim.is_multiple_of(64)
+            {
+                let t_q = std::time::Instant::now();
+                let gpu_res = gpu_quantizer.borrow_mut().quantize_bf16_to_device_weight(
+                    bf16,
+                    out_dim,
+                    in_dim,
+                    need_cache.then_some(&mut *st),
+                );
+                timings.borrow_mut().quantize += t_q.elapsed();
+                match gpu_res {
+                    Ok(weight) => {
+                        if let Some(name) = advise_name {
+                            let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
+                        }
+                        if need_cache {
+                            let mut cw = cache_writer.borrow_mut();
+                            if let Some(writer) = cw.as_mut() {
+                                let t_cw = std::time::Instant::now();
+                                let res = writer.write_entry(&Q4CacheEntry {
+                                    name: logical_name,
+                                    out_dim,
+                                    in_dim,
+                                    q4_data: &st.packed,
+                                    scales_bf16: &st.scales_bf16,
+                                });
+                                timings.borrow_mut().cache_write += t_cw.elapsed();
+                                if let Err(err) = res {
+                                    progress_writer.clear_for_signal();
+                                    oktin_protocol::oktin_log!(
+                                        oktin_protocol::LogLevel::Warn,
+                                        "oktin-daemon",
+                                        "q4_cache_write_failed",
+                                        "Disabling Q4 cache writer after write error on {logical_name}: {err}"
+                                    );
+                                    *cw = None;
+                                }
+                            }
+                        }
+                        return Ok(weight);
+                    }
+                    Err(err) => {
+                        gpu_quantizer.borrow_mut().clear_staging();
+                        if quant_policy == crate::cold_load::QuantDevicePolicy::Gpu {
+                            return Err(format!(
+                                "OKTIN_QUANT_DEVICE=gpu quantization failed on {logical_name}: {err}"
+                            ));
+                        }
+                        // Auto policy: free staging VRAM immediately, latch CPU fallback, and warn once.
+                        quant_backend.set(crate::cold_load::QuantBackend::Cpu);
+                        progress_writer.clear_for_signal();
+                        oktin_protocol::oktin_log!(
+                            oktin_protocol::LogLevel::Warn,
+                            "oktin-daemon",
+                            "gpu_quant_fallback_cpu",
+                            "GPU quantization failed on {logical_name} ({err}); releasing staging VRAM and falling back to CPU quantization"
+                        );
+                    }
+                }
+            }
+            let t_q = std::time::Instant::now();
+            let quantized =
+                oktin_cuda::resident::quantize_bf16_to_q4_g64_into(bf16, out_dim, in_dim, &mut st);
+            timings.borrow_mut().quantize += t_q.elapsed();
+            if quantized {
+                if let Some(name) = advise_name {
+                    let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
+                }
+                let t_up = std::time::Instant::now();
+                let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
+                    .map_err(|err| format!("upload q4 {logical_name}: {err}"));
+                timings.borrow_mut().h2d_upload += t_up.elapsed();
+                if uploaded.is_ok() {
+                    let mut cw = cache_writer.borrow_mut();
+                    if let Some(writer) = cw.as_mut() {
+                        let t_cw = std::time::Instant::now();
+                        let res = writer.write_entry(&Q4CacheEntry {
+                            name: logical_name,
+                            out_dim,
+                            in_dim,
+                            q4_data: &st.packed,
+                            scales_bf16: &st.scales_bf16,
+                        });
+                        timings.borrow_mut().cache_write += t_cw.elapsed();
+                        if let Err(err) = res {
+                            progress_writer.clear_for_signal();
+                            oktin_protocol::oktin_log!(
+                                oktin_protocol::LogLevel::Warn,
+                                "oktin-daemon",
+                                "q4_cache_write_failed",
+                                "Disabling Q4 cache writer after write error on {logical_name}: {err}"
+                            );
+                            *cw = None;
+                        }
+                    }
+                }
+                uploaded
+            } else {
+                let t_up = std::time::Instant::now();
+                let uploaded = do_upload_bf16(bf16)
+                    .map_err(|err| format!("upload bf16 {logical_name}: {err}"));
+                timings.borrow_mut().h2d_upload += t_up.elapsed();
+                if let Some(name) = advise_name {
+                    let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
+                }
+                uploaded
+            }
+        };
+
         let upload_weight = |name_candidates: &[&str]| -> Result<DeviceWeight, String> {
             let e = find(name_candidates)?;
             if use_q4
@@ -259,52 +452,7 @@ pub fn load_resident_cuda_with_options_and_label(
             let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
             timings.borrow_mut().mmap_read += t_read.elapsed();
             if use_q4 && e.shape.len() == 2 {
-                let mut st = staging.borrow_mut();
-                let t_q = std::time::Instant::now();
-                let quantized = oktin_cuda::resident::quantize_bf16_to_q4_g64_into(
-                    &bf16, e.shape[0], e.shape[1], &mut st,
-                );
-                timings.borrow_mut().quantize += t_q.elapsed();
-                if quantized {
-                    // Source mmap slice has been consumed by quantization; drop pages immediately.
-                    let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
-                    let t_up = std::time::Instant::now();
-                    let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
-                        .map_err(|err| format!("upload q4 {}: {err}", e.name));
-                    timings.borrow_mut().h2d_upload += t_up.elapsed();
-                    if uploaded.is_ok() {
-                        let mut cw = cache_writer.borrow_mut();
-                        if let Some(writer) = cw.as_mut() {
-                            let t_cw = std::time::Instant::now();
-                            let res = writer.write_entry(&Q4CacheEntry {
-                                name: e.name.as_str(),
-                                out_dim: e.shape[0],
-                                in_dim: e.shape[1],
-                                q4_data: &st.packed,
-                                scales_bf16: &st.scales_bf16,
-                            });
-                            timings.borrow_mut().cache_write += t_cw.elapsed();
-                            if let Err(err) = res {
-                                oktin_protocol::oktin_log!(
-                                    oktin_protocol::LogLevel::Warn,
-                                    "oktin-daemon",
-                                    "q4_cache_write_failed",
-                                    "Disabling Q4 cache writer after write error on {}: {err}",
-                                    e.name
-                                );
-                                *cw = None;
-                            }
-                        }
-                    }
-                    uploaded
-                } else {
-                    let t_up = std::time::Instant::now();
-                    let uploaded = do_upload_bf16(&bf16)
-                        .map_err(|err| format!("upload bf16 {}: {err}", e.name));
-                    timings.borrow_mut().h2d_upload += t_up.elapsed();
-                    let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
-                    uploaded
-                }
+                quantize_and_upload_2d(&e.name, &bf16, e.shape[0], e.shape[1], Some(&e.name))
             } else {
                 let t_up = std::time::Instant::now();
                 let uploaded =
@@ -368,42 +516,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 timings.borrow_mut().cache_misses += 1;
             }
             if use_q4 {
-                let mut st = staging.borrow_mut();
-                let t_q = std::time::Instant::now();
-                let quantized = oktin_cuda::resident::quantize_bf16_to_q4_g64_into(
-                    bf16, out_dim, in_dim, &mut st,
-                );
-                timings.borrow_mut().quantize += t_q.elapsed();
-                if quantized {
-                    let t_up = std::time::Instant::now();
-                    let uploaded = do_upload_q4(&st.packed, &st.scales_bf16)
-                        .map_err(|err| format!("upload q4 {logical_name}: {err}"));
-                    timings.borrow_mut().h2d_upload += t_up.elapsed();
-                    if uploaded.is_ok() {
-                        let mut cw = cache_writer.borrow_mut();
-                        if let Some(writer) = cw.as_mut() {
-                            let t_cw = std::time::Instant::now();
-                            let res = writer.write_entry(&Q4CacheEntry {
-                                name: logical_name,
-                                out_dim,
-                                in_dim,
-                                q4_data: &st.packed,
-                                scales_bf16: &st.scales_bf16,
-                            });
-                            timings.borrow_mut().cache_write += t_cw.elapsed();
-                            if let Err(err) = res {
-                                oktin_protocol::oktin_log!(
-                                    oktin_protocol::LogLevel::Warn,
-                                    "oktin-daemon",
-                                    "q4_cache_write_failed",
-                                    "Disabling Q4 cache writer after write error on {logical_name}: {err}"
-                                );
-                                *cw = None;
-                            }
-                        }
-                    }
-                    return uploaded;
-                }
+                return quantize_and_upload_2d(logical_name, bf16, out_dim, in_dim, None);
             }
             let t_up = std::time::Instant::now();
             let uploaded =
@@ -508,10 +621,20 @@ pub fn load_resident_cuda_with_options_and_label(
             upload_weight(&[e.name.as_str()]).ok().map(|w| (w, out_dim))
         });
 
+        // Release large embed_tokens/lm_head BF16 staging buffer before uploading transformer
+        // layers so peak VRAM stays bounded to a single layer's largest projection.
+        gpu_quantizer.borrow_mut().clear_staging();
+
         if advise_safetensors && n_layers > 0 {
             oktin_core::cpu_engine::advise_layer_slice_willneed(loader, &layer_tensors[0]);
         }
-        let mut gpu_progress = crate::LoadProgress::new(gpu_progress_label, gpu_layers);
+        let mut gpu_progress = (gpu_layers > 0).then(|| {
+            progress_writer.bar(
+                format!("Loading {gpu_progress_label}"),
+                Some(gpu_layers as u64),
+                "layer",
+            )
+        });
         for l in 0..gpu_layers {
             // Overlap OS page-cache readahead for layer l+1 with quantization / H2D upload of layer l.
             if advise_safetensors && l + 1 < n_layers {
@@ -619,8 +742,14 @@ pub fn load_resident_cuda_with_options_and_label(
                 up_w,
                 down_w: upload_weight(&[&format!("{lp}mlp.down_proj.weight")])?,
             });
-            gpu_progress.update(l + 1);
+            if let Some(bar) = gpu_progress.as_mut() {
+                bar.set((l + 1) as u64);
+            }
         }
+        if let Some(bar) = gpu_progress.as_mut() {
+            bar.finish();
+        }
+        gpu_quantizer.borrow_mut().clear_staging();
         // Synchronize all queued pinned H2D transfers and release the 32 MiB pinned staging pool
         // immediately after GPU weights finish uploading (and before CPU layers or engine init).
         if let Some(mut u) = uploader.into_inner() {
@@ -649,7 +778,9 @@ pub fn load_resident_cuda_with_options_and_label(
     {
         let mut writer_guard = cache_writer.borrow_mut();
         let cpu_total = n_layers.saturating_sub(gpu_layers);
-        let mut cpu_progress = crate::LoadProgress::new("CPU", cpu_total);
+        let cpu_progress_writer = crate::progress::ProgressWriter::stderr(false);
+        let mut cpu_progress = (cpu_total > 0)
+            .then(|| cpu_progress_writer.bar("Loading CPU", Some(cpu_total as u64), "layer"));
         for l in gpu_layers..n_layers {
             oktin_hw::check_load_headroom(l, n_layers)?;
             if advise_safetensors && l + 1 < n_layers {
@@ -665,7 +796,12 @@ pub fn load_resident_cuda_with_options_and_label(
                     .map(|w| w as &mut dyn oktin_loader::q4_cache::Q4CacheSink),
                 Some(&mut *timings.borrow_mut()),
             )?);
-            cpu_progress.update(l - gpu_layers + 1);
+            if let Some(bar) = cpu_progress.as_mut() {
+                bar.set((l - gpu_layers + 1) as u64);
+            }
+        }
+        if let Some(bar) = cpu_progress.as_mut() {
+            bar.finish();
         }
     }
 

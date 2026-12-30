@@ -269,6 +269,8 @@ pub fn print_command_help(cmd: &str) -> bool {
                --model <name>      Model name or path (required)\n\
                --device <mode>     auto | gpu | cpu | hybrid (default: auto)\n\
                --quant <tier>      q4 | bf16 (default: q4)\n\
+               --kv-quant <mode>   bf16 | q8 | k8v4 | turbo\n\
+               --max-tokens <n>    Max generated tokens per run (1..=2048)\n\
                --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\
                --prompt <text>     Custom benchmark prompt\n\
