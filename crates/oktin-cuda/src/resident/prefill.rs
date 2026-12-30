@@ -251,14 +251,25 @@ impl ResidentCudaEngine {
             // so BF16 models on 16-24 GiB GPUs (e.g. L4 Qwen3-8B BF16) keep chunk=256
             // instead of spiking peak VRAM, while Q4 keeps chunk=512.
             const MIN_FREE_HEADROOM_FOR_512: usize = 4 * 1024 * 1024 * 1024;
-            if sm_count >= MIN_SM_FOR_CHUNK_512
+            let queried = sm_count >= MIN_SM_FOR_CHUNK_512
                 && unsafe {
                     oktin_cuda_get_device(&mut cur_dev) == 0
                         && oktin_cuda_mem_info_device(cur_dev, &mut free_b, &mut total_b) == 0
                 }
-                && total_b >= MIN_VRAM_FOR_CHUNK_512
-                && free_b >= need_512.saturating_add(MIN_FREE_HEADROOM_FOR_512)
+                && total_b >= MIN_VRAM_FOR_CHUNK_512;
+            // Keep at least 2 GiB available for other GPU clients. A cached
+            // suffix needs no additional work buffers.
+            let visual_rows = total.min(1152).next_multiple_of(64);
+            if queried
+                && image.is_some()
+                && start_pos == 0
+                && total >= 512
+                && free_b
+                    >= super::buffers::prefill_scratch_bytes(cfg, visual_rows)
+                        .saturating_add(2 << 30)
             {
+                visual_rows
+            } else if queried && free_b >= need_512.saturating_add(MIN_FREE_HEADROOM_FOR_512) {
                 512usize
             } else {
                 PREFILL_CHUNK
@@ -342,7 +353,11 @@ impl ResidentCudaEngine {
                     std::thread::sleep(std::time::Duration::from_millis(yield_ms));
                 }
             }
-            let m = (total - offset).min(chunk_size);
+            let m = if image.is_some() {
+                super::visual_batch_len(total - offset, chunk_size)
+            } else {
+                (total - offset).min(chunk_size)
+            };
             let cur_pos = start_pos + offset;
             let chunk = &tokens[offset..offset + m];
 

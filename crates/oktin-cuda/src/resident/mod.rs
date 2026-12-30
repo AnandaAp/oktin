@@ -3523,3 +3523,35 @@ mod splitk_policy_tests {
         assert!(kv_mode_supports_splitk(KvMode::Bf16));
     }
 }
+
+/// Keep the final uncached image chunk on the large tensor-core path.
+/// A short cached suffix still uses the normal small-batch dispatch.
+#[cfg(any(feature = "cuda", test))]
+fn visual_batch_len(left: usize, cap: usize) -> usize {
+    if left <= cap || cap < 256 {
+        return left.min(cap);
+    }
+    (left - 128).min(cap) / 64 * 64
+}
+
+#[cfg(test)]
+mod visual_batch_tests {
+    #[test]
+    fn large_image_batches_avoid_a_tiny_final_gemm() {
+        for cap in [256, 512, 768, 1024, 1152] {
+            for length in 1024..=2420 {
+                let mut left = length;
+                while left > 0 {
+                    let n = super::visual_batch_len(left, cap);
+                    assert!((128..=cap).contains(&n));
+                    if n != left {
+                        assert_eq!(n % 64, 0)
+                    }
+                    left -= n;
+                }
+            }
+        }
+        assert_eq!(super::visual_batch_len(23, 512), 23);
+        assert_eq!(super::visual_batch_len(4, 8), 4);
+    }
+}

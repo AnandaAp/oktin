@@ -775,11 +775,9 @@ static __device__ __forceinline__ void load_mma_swz_x_tile(
     int4 xv = (mg < M)
         ? __ldg(&x_i4[(size_t)mg * packed_u64 + g * 4 + c])
         : make_int4(0, 0, 0, 0);
-    uint32_t p0 = __byte_perm((uint32_t)xv.x, (uint32_t)xv.y, 0x5140u);
-    uint32_t p1 = __byte_perm((uint32_t)xv.x, (uint32_t)xv.y, 0x7362u);
-    uint32_t p2 = __byte_perm((uint32_t)xv.z, (uint32_t)xv.w, 0x5140u);
-    uint32_t p3 = __byte_perm((uint32_t)xv.z, (uint32_t)xv.w, 0x7362u);
-    *reinterpret_cast<uint4*>(&s_a[ml][mma_swz_c4(ml, c) << 4]) = make_uint4(p0, p1, p2, p3);
+    // Q8 is packed as even/odd lanes per octet. Apply that same K
+    // permutation to Q4 below. Integer dot products are unchanged.
+    *reinterpret_cast<int4*>(&s_a[ml][mma_swz_c4(ml, c) << 4]) = xv;
     if (c == 0) {
         if (mg < M) {
             size_t xg = (size_t)mg * groups_k + g;
@@ -818,11 +816,8 @@ static __device__ __forceinline__ void load_mma_swz_w_tile(
         uint32_t w0_hi = (pw.x >> 4) & 0x0F0F0F0Fu;
         uint32_t w1_lo = pw.y & 0x0F0F0F0Fu;
         uint32_t w1_hi = (pw.y >> 4) & 0x0F0F0F0Fu;
-        uint32_t p0 = __byte_perm(w0_lo, w0_hi, 0x5140u);
-        uint32_t p1 = __byte_perm(w0_lo, w0_hi, 0x7362u);
-        uint32_t p2 = __byte_perm(w1_lo, w1_hi, 0x5140u);
-        uint32_t p3 = __byte_perm(w1_lo, w1_hi, 0x7362u);
-        *reinterpret_cast<uint4*>(&s_b[nl][mma_swz_c4(nl, c) << 4]) = make_uint4(p0, p1, p2, p3);
+        *reinterpret_cast<uint4*>(&s_b[nl][mma_swz_c4(nl, c) << 4]) =
+            make_uint4(w0_lo, w0_hi, w1_lo, w1_hi);
         if (c == 0) {
             s_ws[nl] = (ng < N)
                 ? mini_blas_bf16_to_f32(__ldg(&w_scales[(size_t)ng * groups_k + g]))
@@ -1059,8 +1054,9 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
     const int wm = warp_id >> 2;    // 0..1 (32 rows/warp = 2 x m16)
     const int wn = warp_id & 3;     // 0..3 (32 cols/warp = 4 x n8)
 
-    const int m0 = blockIdx.y * WM;
-    const int n0 = blockIdx.x * WN;
+    // Adjacent CTAs share the same 128 weight rows across M tiles.
+    const int m0 = blockIdx.x * WM;
+    const int n0 = blockIdx.y * WN;
     const int packed_u64 = K >> 4;
     const int groups_k = K >> 6;
     if (groups_k <= 0) return;
@@ -1299,8 +1295,9 @@ int oktin_mini_blas_q4_dp4a_prefill(
                 }
                 use_k32 = (st32 == 2);
             }
-            if (use_k32) {
-                kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<<<grid128, 256, 0, (cudaStream_t)stream>>>(
+            if (use_k32 && grid128.x <= 65535) {
+                dim3 grid_m_first(grid128.y,grid128.x);
+                kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<<<grid_m_first, 256, 0, (cudaStream_t)stream>>>(
                     w_q4,
                     (const mini_bf16_t*)w_scales_bf16,
                     (const int2*)x_pairs,
