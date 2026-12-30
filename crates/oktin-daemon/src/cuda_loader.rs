@@ -258,7 +258,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 .map_err(|err| format!("read {}: {err}", e.name))?;
             let bf16 = to_bf16_bytes(&e.name, e.dtype, bytes)?;
             timings.borrow_mut().mmap_read += t_read.elapsed();
-            let res = if use_q4 && e.shape.len() == 2 {
+            if use_q4 && e.shape.len() == 2 {
                 let mut st = staging.borrow_mut();
                 let t_q = std::time::Instant::now();
                 let quantized = oktin_cuda::resident::quantize_bf16_to_q4_g64_into(
@@ -312,8 +312,7 @@ pub fn load_resident_cuda_with_options_and_label(
                 timings.borrow_mut().h2d_upload += t_up.elapsed();
                 let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
                 uploaded
-            };
-            res
+            }
         };
 
         let upload_opt_buf = |name: &str| -> Result<Option<DeviceBuf>, String> {

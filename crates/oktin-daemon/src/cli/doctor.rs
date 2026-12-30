@@ -44,7 +44,7 @@ pub(crate) fn cmd_doctor() {
 
     println!(
         "=== Oktin Doctor Diagnostic Report (v{}) ===",
-        env!("CARGO_PKG_VERSION")
+        oktin_daemon::DISPLAY_VERSION
     );
     println!(
         "[✓] OS / Arch          : {} / {}",
@@ -315,7 +315,7 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
     let cpu_pool_threads = oktin_core::cpu_engine::cpu_threads();
     format!(
         "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"cpu_pool_threads\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}},\"gpus\":[{}],\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
-        oktin_ipc::escape_json(env!("CARGO_PKG_VERSION")),
+        oktin_ipc::escape_json(oktin_daemon::DISPLAY_VERSION),
         oktin_ipc::escape_json(std::env::consts::OS),
         oktin_ipc::escape_json(std::env::consts::ARCH),
         profile.logical_cores,
