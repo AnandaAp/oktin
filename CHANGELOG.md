@@ -4,6 +4,25 @@ All notable changes to Oktin are documented here, separated into **Added** (new 
 
 ## [Unreleased]
 
+## [0.1.4.3] - 2026-12-31
+
+### Added
+
+- **`sm_80+` CUDA prefill & attention optimizations (#115, thanks `@AnandaAp`):** Added `sm_80+` BF16 HMMA FlashAttention-2, INT8 `m16n8k32` prefill, dynamic `chunk=512` gated to `>= 40 SMs && >= 12 GiB VRAM`, GQA Split-K, and zero-overhead runtime toggles (`OKTIN_PREFILL_CHUNK`, `OKTIN_CUDA_DISABLE_MMA_K32`, `OKTIN_CUDA_DISABLE_HMMA_FA2`).
+- **Bit-exact GPU `Q4_G64` cold-load quantizer & zero-dep `ProgressWriter` (#118, thanks `@AnandaAp`):** Added `GpuQ4Quantizer` (`OKTIN_QUANT_DEVICE=auto|cpu|gpu`) with automatic CPU fallback and env-aware `ProgressWriter::from_env_stderr()`.
+- **Single-arch SASS-only fatbin, fused `SwiGLU -> Q8_G64` & `u128` decode (#130, thanks `@AnandaAp`):** Single-arch builds emit SASS-only by default (`OKTIN_CUDA_EMBED_PTX=1` opt-in), unlocked 128-bit `uint4` coalesced DP4A loads on `1536/2560/3584` dims, fused `SwiGLU -> Q8_G64` reusing `d_gate`/`d_up` with zero aliasing, and skipped `oktin_argmax_fast` inside CUDA graphs when `temperature > 0` with `greedy_changed` invalidation.
+- **Sub-2 MiB CUDA+NVRTC binary (#127, #129, #130):** Combined `-fno-asynchronous-unwind-tables,-fno-unwind-tables`, `-C force-unwind-tables=no`, `oktin-core` `opt-level = "s"`, default `"z"` for `oktin-backend`, and single-arch SASS-only fatbins to keep stripped CUDA+NVRTC release binary at **`1,887,336 B` (`1.80 MiB`)** (`1,368,416 B` / `1.31 MiB` CPU-only, `505,888 B` / `0.48 MiB` `oktin-edge`).
+- **Qwen3.5 loader slice (`#47`, thanks `@tuwchia`):** Added `LinearAttentionConfig`, `ModelMetadata.linear_attention`, canonical `model.language_model.*` → `model.*` tensor mapping (skipping `model.visual.*` and `mtp.*` for text-only inference), and strict `layer_types` / GDN config validation.
+- **BF16 Split-K FlashDecoding & Tensor Core WMMA prefill (`78985f8`, `9ff15ad`, `d3cc92f`):** Added `kernel_gqa_attention_kv_bf16_splitk_hd128` (`oktin_gqa_attention_kv_bf16_splitk_g` / `..._q8_splitk_g`), enabled Split-K for `KvMode::Bf16`, lowered `SPLITK_MIN_SEQ` to `512` with `4x` `sm_count` target saturation, added double-buffered `BK=32` `kernel_mini_blas_bf16_wmma_prefill_gemm` (native BF16 WMMA on `sm_80+`, FP16 WMMA fallback on `sm_75`), lowered `BlasRegime::PrefillTiled` threshold to `>= 16`, added `kernel_gqa_attention_kv_k8v4_flash_hd128_gqa4_batch` (`GQA=4` sharing for Turing `sm_75` Qwen3-4B/8B), and added `dot_bf16_4x4_avx2` batched CPU BF16 prefill in `oktin-core`.
+- **BF16 peak VRAM headroom & docs sync:** Required `>= 4 GiB` free VRAM headroom before selecting `chunk=512` in `prefill.rs` so tight BF16 GPUs keep `chunk=256`, added live GitHub Releases download badge and refreshed colored badges in `README.md`, and synced `docs/REPRODUCIBILITY.md` to `v0.1.4.3`.
+
+### Fixed
+
+- **Governor, `oktin bench` & release version wiring (#113, #117):** Fixed the `Auto` mode `82 °C` thermal cliff (`governor.rs`), wired `--kv-quant` and `--max-tokens` into `oktin bench`, added `OKTIN_DISPLAY_VERSION` (`build.rs`) and `OKTIN_VERSION` in `release-assets.yml`, silenced `curl: (22) 404` shard probes in `oktin pull`, wired live `4/4` CUDA ops into `oktin parity --all-backends`, and added cross-platform `detect_storage_class()`.
+- **CI, labeler & sponsors (#104, #121, #125, #127):** Decoupled macOS release assets with auto-retry on failure, switched fork PR auto-labeling to `workflow_run` (`actions/labeler@v7`), pointed Sponsors metadata and README to `alifakbxr`, and replaced `Contributors` with `Sponsors` in `README.md`.
+- **CUDA clippy, VRAM growth & `NaN` sampling hygiene (#131 + pre-release fixes):** Fixed 4 Rust 1.101 `clippy::neg_cmp_op_on_partial_ord` errors under `--features cuda`, dropped old `PrefillScratch`/`verify_logits` before allocating larger buffers to prevent double-alloc VRAM spikes on tight-memory GPUs, aligned the `NaN` temperature guard in `finish_token_graph_async`, and replaced raw `eprintln!` in `ResidentCudaEngine::new_with_kv_quant` with structured `oktin_protocol::oktin_log!`.
+- *SemVer note:* `Cargo.toml` crate version remains `0.1.4` because Cargo/SemVer requires three-component versions (`MAJOR.MINOR.PATCH`); `v0.1.4.3` is the patch release tag.
+
 ## [0.1.4.2] - 2026-12-30
 
 ### Added
