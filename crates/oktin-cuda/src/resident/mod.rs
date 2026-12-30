@@ -484,6 +484,24 @@ impl ResidentCudaEngine {
         Ok(())
     }
 
+    /// Snapshot the last completed prefill/decode logits for constrained sampling.
+    pub fn last_logits(&self) -> Result<Vec<f32>, CudaError> {
+        let n = self.d_logits.bytes() / std::mem::size_of::<f32>();
+        let mut logits = vec![0.0f32; n];
+        // The greedy pass synchronizes the selected token before returning.
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                logits.as_mut_ptr().cast(),
+                self.d_logits.as_ptr(),
+                std::mem::size_of_val(logits.as_slice()),
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(logits)
+    }
+
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
         let penalty_changed = (self.repetition_penalty - cfg.repeat_penalty).abs() > 1e-6;
         let greedy_changed = (self.sampling.temperature > 0.0) != (cfg.temperature > 0.0);

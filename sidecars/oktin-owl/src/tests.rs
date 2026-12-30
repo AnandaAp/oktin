@@ -129,3 +129,61 @@ fn weight_cache_requires_a_pinned_revision() {
         format!("qwen3-vl:q4-v1:{rev}")
     );
 }
+
+#[test]
+fn point_decoding_blocks_early_eos_and_extra_fields() {
+    for s in [
+        r#"{"point_2d": [123, 456]"#,
+        r#"{"point_2d":[0,1000"#,
+        "[13,",
+        r#"{"point_2d": nu"#,
+    ] {
+        assert_eq!(point_status(s), PointStatus::Prefix);
+    }
+    for s in [
+        r#"{"point_2d": [123, 456]}"#,
+        r#"{"point_2d":null}"#,
+        "[0,1000]",
+    ] {
+        for end in 0..s.len() {
+            assert_eq!(point_status(&s[..end]), PointStatus::Prefix);
+        }
+        assert_eq!(point_status(s), PointStatus::Done);
+    }
+    for s in [
+        r#"{"point_2d":[1,2],"x":3}"#,
+        r#"{"point_2d":[1,2],"point_2d":[3,4]}"#,
+        "[-1,0]",
+        "[01,1]",
+        "[1001,0]",
+        "[1,2.1]",
+        "[1,2,3]",
+        "[1,]",
+        "null",
+        "[]",
+        "[1 2,3]",
+        "[3,4] extra",
+    ] {
+        assert_eq!(point_status(s), PointStatus::Invalid, "{s}");
+    }
+}
+#[test]
+fn legal_logits_close_the_object_instead_of_stopping_early() {
+    let choices = vec![
+        (0u32, "]".into()),
+        (1, "}".into()),
+        (2, "9".into()),
+        (3, " ]}".into()),
+    ];
+    let logits = [4.0, 1.0, 8.0, 6.0];
+    assert_eq!(
+        best_point_token(r#"{"point_2d":[10,20]"#, &choices, &logits),
+        Some(1)
+    );
+    assert_eq!(
+        best_point_token(r#"{"point_2d":[10,1000"#, &choices, &logits),
+        Some(3)
+    );
+    assert_eq!(best_point_token("[10,", &choices, &logits), Some(2));
+    assert_eq!(best_point_token("bad", &choices, &logits), None);
+}

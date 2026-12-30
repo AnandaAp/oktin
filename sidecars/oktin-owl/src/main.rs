@@ -114,6 +114,7 @@ impl Tower {
 }
 struct Owl {
     tok: Tokenizer,
+    pieces: Vec<(u32, String)>,
     tower: Tower,
     decoder: ResidentCudaEngine,
     prefix: Option<Vec<u32>>,
@@ -149,7 +150,20 @@ impl Owl {
             repeat_penalty: 1.,
             ..Default::default()
         });
+        // The Qwen byte-level vocabulary represents spaces as Ġ. Limit the
+        // fallback search to tokens from the point grammar's alphabet.
+        let mut pieces: Vec<_> = tok
+            .get_vocab(false)
+            .into_iter()
+            .filter(|(s, _)| {
+                s.chars()
+                    .all(|c| "0123456789point_2dnull{}[],:\"ĠĊĉ ".contains(c))
+            })
+            .filter_map(|(_, id)| tok.decode(&[id], true).ok().map(|text| (id, text)))
+            .collect();
+        pieces.sort_unstable_by_key(|(id, _)| *id);
         Ok(Self {
+            pieces,
             tok,
             tower,
             decoder,
@@ -259,7 +273,26 @@ impl Owl {
                 .then_some("point_2d")
         });
         let mut checked = None;
-        while ![151643, 151645].contains(&next) && answer.len() < limit {
+        let point = grammar.is_some_and(|g| g.contains("point_2d"));
+        while answer.len() < limit {
+            if point {
+                let prefix = self.tok.decode(&answer, true)?;
+                let candidate = self.tok.decode(&[next], true)?;
+                if candidate.is_empty()
+                    || oktin_owl::point_status(&format!("{prefix}{candidate}"))
+                        == oktin_owl::PointStatus::Invalid
+                {
+                    next = oktin_owl::best_point_token(
+                        &prefix,
+                        &self.pieces,
+                        &self.decoder.last_logits()?,
+                    )
+                    .ok_or("no legal point continuation")?;
+                }
+            }
+            if [151643, 151645].contains(&next) {
+                break;
+            }
             answer.push(next);
             if grammar.is_some() {
                 let partial = self.tok.decode(&answer, true)?;

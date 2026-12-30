@@ -131,3 +131,6 @@ pub fn cache_tag(revision: Option<&str>) -> Result<Option<String>> {
         _ => Err("OKTIN_OWL_REVISION must pin the exact checkpoint revision".into()),
     }
 }
+
+mod point;
+pub use point::{PointStatus, best_point_token, point_status};
