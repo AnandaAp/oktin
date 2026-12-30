@@ -1,9 +1,11 @@
 pub const DISPLAY_VERSION: &str = env!("OKTIN_DISPLAY_VERSION");
 
 pub mod calibrate;
+pub mod cold_load;
 pub mod cuda_loader;
 pub mod noise_shed;
 pub mod profiles;
+pub mod progress;
 pub mod rocm_loader;
 
 use oktin_core::{CoreError, TransformerEngine};

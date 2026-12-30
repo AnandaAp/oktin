@@ -7002,6 +7002,92 @@ int oktin_cuda_mem_info_device(int dev, size_t* free_b, size_t* total_b) {
     return (int)rc;
 }
 
+} // extern "C"
+
+// =============================================================================
+// Bit-exact IEEE-754 BF16 -> Q4_G64 GPU quantizer (sm_60+)
+// - Uses strict __fdiv_rn (no __fdividef / rcp.approx) and roundf (half-away)
+// - Sanitizes NaN/Inf/subnormal/zero-group inputs deterministically
+// =============================================================================
+
+__global__ void kernel_quantize_bf16_to_q4_g64_ieee(
+    const __nv_bfloat16* __restrict__ in_bf16,
+    uint8_t* __restrict__ out_q4,
+    __nv_bfloat16* __restrict__ out_scales,
+    size_t total_groups
+) {
+    for (size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         g < total_groups;
+         g += (size_t)gridDim.x * blockDim.x) {
+        const __nv_bfloat16* src = in_bf16 + g * 64;
+        float vals[64];
+        float amax = 0.0f;
+        bool has_nonzero_finite = false;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            uint16_t raw = *reinterpret_cast<const uint16_t*>(&src[i]);
+            uint16_t abs_raw = raw & 0x7FFFu;
+            float v = 0.0f;
+            if (abs_raw < 0x7F80u) {
+                if (abs_raw != 0u) {
+                    has_nonzero_finite = true;
+                }
+                v = oktin_bf16_to_f32(src[i]);
+            }
+            vals[i] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+
+        // Match CPU oktin-quant (quantize_group64_scalar/avx2):
+        // round-half-away-from-zero (roundf), raw_scale=1.0 only for true all-zero groups
+        // (subnormal-only groups use 1e-30f floor even under --use_fast_math / -ftz=true).
+        float scale = has_nonzero_finite ? fmaxf(__fdiv_rn(amax, 7.0f), 1e-30f) : 1.0f;
+        out_scales[g] = oktin_f32_to_bf16(scale);
+        float eff_scale = fmaxf(oktin_bf16_to_f32(out_scales[g]), 1e-30f);
+        float inv = __fdiv_rn(1.0f, eff_scale);
+
+        uint8_t* dst = out_q4 + g * 32;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float q0 = roundf(vals[i * 2] * inv);
+            float q1 = roundf(vals[i * 2 + 1] * inv);
+            int i0 = (int)fmaxf(-8.0f, fminf(7.0f, q0)) + 8;
+            int i1 = (int)fmaxf(-8.0f, fminf(7.0f, q1)) + 8;
+            dst[i] = (uint8_t)((i0 & 0x0F) | ((i1 & 0x0F) << 4));
+        }
+    }
+}
+
+extern "C" {
+
+int oktin_quantize_bf16_to_q4_g64_ieee(
+    const void* d_in_bf16,
+    uint8_t* d_out_q4,
+    void* d_out_scales_bf16,
+    size_t total_groups
+) {
+    if (total_groups == 0) return 0;
+    if (!d_in_bf16 || !d_out_q4 || !d_out_scales_bf16) return (int)cudaErrorInvalidValue;
+    int dev = 0, maj = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return (int)cudaErrorInvalidDevice;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 6) {
+        return (int)cudaErrorNotSupported;
+    }
+    const size_t threads = 128;
+    const size_t needed = (total_groups / threads) + ((total_groups % threads) != 0 ? 1u : 0u);
+    const unsigned int blocks = (unsigned int)(needed < 65535u ? needed : 65535u);
+    // Launch on default stream (0) to strictly serialize with oktin_cuda_memcpy_h2d / d2h
+    // without racing non-blocking decode_stream() or stalling PinnedH2DUploader's stream.
+    kernel_quantize_bf16_to_q4_g64_ieee<<<blocks, (unsigned int)threads, 0, 0>>>(
+        (const __nv_bfloat16*)d_in_bf16,
+        d_out_q4,
+        (__nv_bfloat16*)d_out_scales_bf16,
+        total_groups
+    );
+    return (int)cudaGetLastError();
+}
+
 int oktin_cuda_device_props(int dev, char* name_buf, size_t name_len, int* major, int* minor) {
     cudaDeviceProp prop;
     cudaError_t rc = cudaGetDeviceProperties(&prop, dev);
