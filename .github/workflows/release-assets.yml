@@ -19,7 +19,6 @@ jobs:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     env:
       SOURCE_DATE_EPOCH: "1700000000"
     strategy:
@@ -45,11 +44,6 @@ jobs:
             asset: oktin-linux-aarch64-musl.tar.gz
             target: aarch64-unknown-linux-musl
             features: ""
-            archive: tar
-          - os: macos-latest
-            asset: oktin-macos-aarch64.tar.gz
-            target: ""
-            features: "--features metal"
             archive: tar
           - os: windows-latest
             asset: oktin-windows-x86_64.zip
@@ -152,9 +146,18 @@ jobs:
           fi
           python3 scripts/generate_sbom.py --version "$TAG" > "dist/oktin-${TAG}-sbom.cdx.json"
       - name: Generate SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
         run: |
           cd dist
           sha256sum oktin-* > SHA256SUMS.txt
+          # Preserve macOS checksum line if build-macos finished and uploaded first.
+          if gh release download "$TAG" -p SHA256SUMS.txt -O prev_SHA256SUMS.txt 2>/dev/null; then
+            grep 'oktin-macos-aarch64\.tar\.gz' prev_SHA256SUMS.txt >> SHA256SUMS.txt || true
+            rm -f prev_SHA256SUMS.txt
+          fi
+          sort -u -k2 SHA256SUMS.txt -o SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -172,3 +175,63 @@ jobs:
             exit 1
           fi
           gh release upload "$TAG" dist/oktin-* dist/SHA256SUMS.txt --clobber
+
+  # Decoupled from `build`/`publish` so Linux & Windows release immediately without waiting
+  # on macOS runner queues; auto-attaches macOS archive + merges SHA256SUMS.txt when ready.
+  build-macos:
+    name: Build & Publish (oktin-macos-aarch64.tar.gz)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.101
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        shell: bash
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+          cargo build --release --locked -p oktin-daemon --features metal
+          cargo build --release --locked -p oktin-edge -p oktin-ffi
+      - name: Package archive (macOS)
+        shell: bash
+        run: |
+          mkdir -p dist stage
+          cp target/release/oktin target/release/oktin-edge LICENSE NOTICE stage/
+          if [ -d crates/oktin-ffi/include ]; then
+            cp -r crates/oktin-ffi/include stage/
+          fi
+          chmod 755 stage/oktin stage/oktin-edge
+          tar -czf dist/oktin-macos-aarch64.tar.gz -C stage .
+          rm -rf stage
+      - name: Attest macOS build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/oktin-macos-aarch64.tar.gz
+      - name: Upload macOS asset & update SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "Error: release tag is empty." >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/oktin-macos-aarch64.tar.gz --clobber
+          cd dist
+          MAC_SUM=$(shasum -a 256 oktin-macos-aarch64.tar.gz)
+          if gh release download "$TAG" -p SHA256SUMS.txt -O SHA256SUMS.txt 2>/dev/null; then
+            grep -v 'oktin-macos-aarch64\.tar\.gz' SHA256SUMS.txt > SHA256SUMS.tmp || true
+            mv SHA256SUMS.tmp SHA256SUMS.txt
+          else
+            : > SHA256SUMS.txt
+          fi
+          echo "$MAC_SUM" >> SHA256SUMS.txt
+          sort -u -k2 SHA256SUMS.txt -o SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
