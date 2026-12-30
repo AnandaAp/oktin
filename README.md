@@ -80,6 +80,7 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 | `qwen3-14b` | `A100-SXM4-40GB` (`sm_80`, `k8v4`, #100) | — | `161.30 ms` | **`103.42 tok/s`** | `11,915 MiB` VRAM |
 | `qwen2.5-3b-instruct` | `RTX 2080 Ti` (`sm_75`, Win11, #39) | — | `26.54 ms` | **`200.16 tok/s`** | — |
 | `qwen3-1.7b` | `RTX 3050 Laptop` (`sm_86`, 4 GiB) | `435.20 ms` | `52.66 ms` | **`142.18 tok/s`** | `496 MiB` / `1,145 MiB` |
+| `qwen2.5-0.5b-instruct` | `RX 9070 XT` (`gfx1201`, WSL2 ROCm, #54) | `2,914 ms` | `71.10 ms` | **`117.22 tok/s`** | `2,141 MiB` / `313 MiB` |
 | `qwen2.5-1.5b-instruct` | `Radxa Dragon Q8B` (ARM64 CPU, #95) | `5,681 ms` | `509.68 ms` | **`24.39 tok/s`** | `894 MiB` RSS |
 | `qwen2.5-1.5b-instruct` | `Radxa Cubie A5E` (ARM64 `A55`, #97) | `112.2 s` | `4,646 ms` | **`4.04 tok/s`** | `840 MiB` RSS |
 
@@ -107,7 +108,7 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 | :--- | :--- | :--- |
 | **CPU (SIMD)** | `oktin-core` | **Hardware-validated** (`x86_64` AVX2/AVX-512 + `ARM64` NEON/dotprod #95/#97) |
 | **NVIDIA CUDA** | `oktin-cuda` | **Hardware-validated** (`A100 sm_80`, `L4 sm_89`, `T4 sm_75`, `RTX 2080 Ti sm_75`, `RTX 3050 sm_86`, `MX130 sm_50`; #39/#100) |
-| **AMD ROCm / HIP** | `oktin-rocm` | VRAM-resident `Q4_G64` dispatch & 8-op live HIP parity (#90/#92); coherent RX 9070 XT output confirmed, re-bench pending (#54) |
+| **AMD ROCm / HIP** | `oktin-rocm` | **Hardware-validated** (`RX 9070 XT gfx1201`, WSL2 ROCm 7.2.3: `117.22 tok/s`, 8/8 live HIP parity, #54) |
 | **Vulkan 1.3** | `oktin-vulkan` | 18/18 FP64-free SPIR-V validated (`glslangValidator`), live parity tested; awaiting receipts |
 | **Apple Metal** | `oktin-metal` | CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon receipt |
 
