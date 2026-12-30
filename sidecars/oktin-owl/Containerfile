@@ -7,7 +7,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY sidecars/oktin-edge ./sidecars/oktin-edge
-COPY sidecars/oktin-owl/flash.cuh sidecars/oktin-owl/Cargo.* sidecars/oktin-owl/build.rs sidecars/oktin-owl/vision.cu ./sidecars/oktin-owl/
+COPY sidecars/oktin-owl/*.cuh sidecars/oktin-owl/Cargo.* sidecars/oktin-owl/build.rs sidecars/oktin-owl/vision.cu ./sidecars/oktin-owl/
 COPY sidecars/oktin-owl/src ./sidecars/oktin-owl/src
 RUN cargo build --locked --release --features cuda --manifest-path sidecars/oktin-owl/Cargo.toml
 

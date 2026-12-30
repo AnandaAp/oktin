@@ -1,4 +1,5 @@
 #include "flash.cuh"
+#include "tiled.cuh"
 #include <type_traits>
 // Qwen3-VL-8B single-frame vision tower, SM86. All matrices row major.
 // Packed rows follow spatial_merge_size=2, with padding only at the end.
