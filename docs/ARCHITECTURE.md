@@ -1,6 +1,6 @@
 # How Oktin Works (Architecture)
 
-Oktin is built like a neat 4-story building. Each floor handles one simple job and only talks to the floors below it. That keeps the app tiny (**1.603 MiB** CUDA+NVRTC / **1.192 MiB** CPU-only), fast, and easy to fix without breaking anything else.
+Oktin is built like a neat 4-story building. Each floor handles one simple job and only talks to the floors below it. That keeps the app tiny (**1.92 MiB** CUDA+NVRTC / **1.37 MiB** CPU-only), fast, and easy to fix without breaking anything else.
 
 This 4-tier rule is checked automatically by a test ([`crates/oktin-engine/tests/workspace_dag.rs`](../crates/oktin-engine/tests/workspace_dag.rs)).
 
