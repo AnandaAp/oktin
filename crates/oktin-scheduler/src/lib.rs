@@ -3,6 +3,7 @@
 //! Designed so aborted/cancelled/failed requests **never** leak a slot (anti-ballooning)
 //! and tenants share capacity fairly in round-robin order.
 
+pub mod continuous;
 pub mod hybrid_dp;
 
 use std::collections::VecDeque;

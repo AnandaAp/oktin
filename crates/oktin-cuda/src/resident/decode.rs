@@ -8,6 +8,15 @@ use crate::CudaError;
 use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
+#[inline]
+pub(super) fn splitmix64_step(state: u64) -> u64 {
+    let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
     /// Runs a single token forward pass entirely inside GPU VRAM and returns the greedy next token ID.
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Result<u32, CudaError> {
@@ -436,7 +445,33 @@ impl ResidentCudaEngine {
                 }
             }
 
-            if self.sampling.temperature > 0.0 {
+            if self.sampling.temperature > 0.0
+                && self.sampling.top_k == 0
+                && self.sampling.top_p >= 1.0
+            {
+                let seed = self.rng_state;
+                self.rng_state = splitmix64_step(self.rng_state);
+                chk(oktin_gumbel_argmax_f32(
+                    self.d_logits.as_f32_ptr(),
+                    cfg.vocab as i32,
+                    self.sampling.temperature,
+                    seed,
+                    self.d_argmax_vals.as_f32_ptr(),
+                    self.d_argmax_idxs.as_ptr() as *mut u32,
+                    self.d_tok_out.as_ptr() as *mut u32,
+                ))?;
+
+                let mut next_tok: u32 = 0;
+                chk(oktin_cuda_memcpy_d2h_async(
+                    &mut next_tok as *mut u32 as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                unwind_sync_guard.0 = std::ptr::null_mut();
+                Ok(next_tok)
+            } else if self.sampling.temperature > 0.0 {
                 if self.host_logits_scratch.len() != cfg.vocab {
                     self.host_logits_scratch.resize(cfg.vocab, 0.0);
                 }
@@ -572,7 +607,9 @@ impl ResidentCudaEngine {
         let can_pipeline = self.use_cuda_graph
             && self.cpu_layer_count() == 0
             && !self.pinned_tok_out.is_null()
-            && (self.sampling.temperature <= 0.0 || self.ensure_pinned_logits());
+            && (self.sampling.temperature <= 0.0
+                || self.uses_gpu_gumbel_sampling()
+                || self.ensure_pinned_logits());
 
         struct InflightSyncGuard(*mut c_void);
         impl Drop for InflightSyncGuard {
@@ -618,5 +655,97 @@ impl ResidentCudaEngine {
         }
 
         Ok((common_len, new_prefill, generated))
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod gumbel_sampling_tests {
+    use super::*;
+
+    fn run_gumbel(logits: &[f32], temp: f32, seed: u64) -> Result<u32, i32> {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(logits.as_ptr() as *const u8, logits.len() * 4) };
+        let d_logits = DeviceBuf::upload_bytes(bytes).expect("upload logits");
+        let d_tmp_vals = DeviceBuf::alloc(64 * 4).expect("alloc tmp vals");
+        let d_tmp_idxs = DeviceBuf::alloc(64 * 4).expect("alloc tmp idxs");
+        let d_out = DeviceBuf::alloc(4).expect("alloc out");
+        let rc = unsafe {
+            oktin_gumbel_argmax_f32(
+                d_logits.as_f32_ptr(),
+                logits.len() as i32,
+                temp,
+                seed,
+                d_tmp_vals.as_f32_ptr(),
+                d_tmp_idxs.as_ptr() as *mut u32,
+                d_out.as_ptr() as *mut u32,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let sync_rc = unsafe { oktin_cuda_synchronize() };
+        assert_eq!(sync_rc, 0, "sync failed: {sync_rc}");
+        let mut tok: u32 = 0;
+        let cp_rc = unsafe {
+            oktin_cuda_memcpy_d2h(&mut tok as *mut u32 as *mut c_void, d_out.as_ptr(), 4)
+        };
+        assert_eq!(cp_rc, 0, "d2h failed: {cp_rc}");
+        Ok(tok)
+    }
+
+    #[test]
+    fn test_gumbel_argmax_deterministic_and_seed_variation() {
+        let logits = vec![0.0f32; 1027];
+        let a = run_gumbel(&logits, 1.0, 42).expect("gumbel run a");
+        let b = run_gumbel(&logits, 1.0, 42).expect("gumbel run b");
+        assert_eq!(a, b, "same seed must produce identical token");
+        assert!((a as usize) < logits.len());
+
+        let mut seed = 1u64;
+        let mut distinct = std::collections::HashSet::new();
+        for _ in 0..16 {
+            distinct.insert(run_gumbel(&logits, 1.0, seed).expect("gumbel sample"));
+            seed = splitmix64_step(seed);
+        }
+        assert!(
+            distinct.len() >= 8,
+            "expected varied samples over flat logits, got only {} distinct",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn test_gumbel_argmax_low_temp_and_non_finite_handling() {
+        let mut logits = vec![0.0f32; 259];
+        logits[137] = 50.0;
+        logits[0] = f32::NAN;
+        logits[1] = f32::INFINITY;
+        logits[2] = f32::NEG_INFINITY;
+        logits[258] = f32::NAN;
+
+        let tok = run_gumbel(&logits, 0.05, 999).expect("gumbel low temp");
+        assert_eq!(tok, 137, "low temperature must select finite maximum");
+
+        let all_bad = vec![f32::NAN, f32::NEG_INFINITY, f32::INFINITY];
+        let bad_tok = run_gumbel(&all_bad, 1.0, 7).expect("gumbel all non-finite");
+        assert_eq!(bad_tok, 0, "all non-finite logits must safely return 0");
+
+        assert!(
+            run_gumbel(&logits, 0.0, 1).is_err(),
+            "zero temperature must return error"
+        );
+        assert!(
+            run_gumbel(&logits, f32::NAN, 1).is_err(),
+            "NaN temperature must return error"
+        );
+        assert!(
+            run_gumbel(&logits, 1e-40f32, 1).is_err(),
+            "subnormal temperature overflowing 1/T must return error"
+        );
+    }
+
+    #[test]
+    fn test_gumbel_argmax_single_element() {
+        assert_eq!(run_gumbel(&[3.5f32], 1.0, 123).expect("single logit"), 0);
     }
 }
