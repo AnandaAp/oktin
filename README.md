@@ -1,5 +1,5 @@
 <p>
-  <img src="assets/oktin-banner.svg" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
+  <img src="assets/oktin-banner.svg?v=0.1.4.2" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
 </p>
 
 # Oktin
