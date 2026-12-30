@@ -6,6 +6,8 @@ use super::*;
 use crate::CudaError;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
+#[cfg(feature = "cuda")]
+use std::sync::OnceLock;
 
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
@@ -174,16 +176,35 @@ impl ResidentCudaEngine {
         let is_sm80_plus = super::cuda_sm_version()
             .map(|(maj, _)| maj >= 8)
             .unwrap_or(false);
-        let max_prefill_chunk = if is_sm80_plus {
+        static PREFILL_CHUNK_ENV: OnceLock<Option<usize>> = OnceLock::new();
+        let env_chunk = *PREFILL_CHUNK_ENV.get_or_init(|| {
+            std::env::var("OKTIN_PREFILL_CHUNK")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .map(|v| v.clamp(8, 1024))
+        });
+        let max_prefill_chunk = if let Some(forced) = env_chunk {
+            forced
+        } else if is_sm80_plus {
+            // Restrict chunk=512 to mid/high-end sm_80+ GPUs (>=40 SMs and >=12 GiB VRAM)
+            // so compact laptop/entry GPUs (e.g. RTX 3050 16 SMs / 4 GiB, 2 MB L2) keep
+            // the 256-token scratch footprint and avoid unnecessary thermal bursts.
+            const MIN_SM_FOR_CHUNK_512: i32 = 40;
+            const MIN_VRAM_FOR_CHUNK_512: usize = 12 * 1024 * 1024 * 1024;
+            let sm_count = unsafe { oktin_cuda_sm_count() };
             let need_512 =
                 super::buffers::prefill_scratch_bytes(cfg, 512).saturating_add(256 * 1024 * 1024);
             let mut cur_dev: i32 = 0;
             let mut free_b: usize = 0;
             let mut total_b: usize = 0;
-            if unsafe {
-                oktin_cuda_get_device(&mut cur_dev) == 0
-                    && oktin_cuda_mem_info_device(cur_dev, &mut free_b, &mut total_b) == 0
-            } && free_b >= need_512
+            if sm_count >= MIN_SM_FOR_CHUNK_512
+                && unsafe {
+                    oktin_cuda_get_device(&mut cur_dev) == 0
+                        && oktin_cuda_mem_info_device(cur_dev, &mut free_b, &mut total_b) == 0
+                }
+                && total_b >= MIN_VRAM_FOR_CHUNK_512
+                && free_b >= need_512
             {
                 512usize
             } else {

@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstdlib>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
 typedef __nv_bfloat16 mini_bf16_t;
@@ -1133,20 +1134,26 @@ int oktin_mini_blas_q4_dp4a_prefill(
             if ((((uintptr_t)w_q4 & 15u) == 0u) && (((uintptr_t)x_pairs & 15u) == 0u) && dev >= 0 && dev < 16) {
                 int st32 = s_mma_k32_ok[dev].load(std::memory_order_acquire);
                 if (st32 == 0) {
-                    cudaFuncAttributes attr32{};
-                    if (cudaFuncGetAttributes(&attr32, kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill) == cudaSuccess) {
-                        st32 = (attr32.binaryVersion >= 80 && attr32.ptxVersion >= 80) ? 2 : 1;
-                        if (st32 == 2) {
-                            (void)cudaFuncSetAttribute(
-                                kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill,
-                                cudaFuncAttributePreferredSharedMemoryCarveout,
-                                cudaSharedmemCarveoutMaxShared
-                            );
-                            (void)cudaGetLastError();
-                        }
+                    const char* disable_k32 = std::getenv("OKTIN_CUDA_DISABLE_MMA_K32");
+                    if (disable_k32 != nullptr && disable_k32[0] == '1' && disable_k32[1] == '\0') {
+                        st32 = 1;
                         s_mma_k32_ok[dev].store(st32, std::memory_order_release);
                     } else {
-                        (void)cudaGetLastError();
+                        cudaFuncAttributes attr32{};
+                        if (cudaFuncGetAttributes(&attr32, kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill) == cudaSuccess) {
+                            st32 = (attr32.binaryVersion >= 80 && attr32.ptxVersion >= 80) ? 2 : 1;
+                            if (st32 == 2) {
+                                (void)cudaFuncSetAttribute(
+                                    kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared
+                                );
+                                (void)cudaGetLastError();
+                            }
+                            s_mma_k32_ok[dev].store(st32, std::memory_order_release);
+                        } else {
+                            (void)cudaGetLastError();
+                        }
                     }
                 }
                 use_k32 = (st32 == 2);

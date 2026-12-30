@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstdlib>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <limits.h>
@@ -6592,6 +6593,11 @@ static bool oktin_hmma_fa2_available() {
     }
     int s = state[dev].load(std::memory_order_acquire);
     if (s != 0) return s == 2;
+    const char* disable_fa2 = std::getenv("OKTIN_CUDA_DISABLE_HMMA_FA2");
+    if (disable_fa2 != nullptr && disable_fa2[0] == '1' && disable_fa2[1] == '\0') {
+        state[dev].store(1, std::memory_order_release);
+        return false;
+    }
     int maj = 0, min = 0;
     bool ok = false;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess
