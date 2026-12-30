@@ -175,6 +175,28 @@ impl ProgressWriter<std::io::Stderr> {
     pub fn stderr(json_mode: bool) -> Self {
         Self::new(std::io::stderr(), TerminalCaps::detect(json_mode))
     }
+
+    pub fn should_suppress_from_env(log_format: Option<&str>, progress_off: Option<&str>) -> bool {
+        let json_logs = log_format
+            .map(|v| v.trim().eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        let disabled = progress_off
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            })
+            .unwrap_or(false);
+        json_logs || disabled
+    }
+
+    pub fn from_env_stderr() -> Self {
+        let log_format = std::env::var("OKTIN_LOG_FORMAT").ok();
+        let progress_off = std::env::var("OKTIN_PROGRESS_OFF").ok();
+        Self::stderr(Self::should_suppress_from_env(
+            log_format.as_deref(),
+            progress_off.as_deref(),
+        ))
+    }
 }
 
 impl<W: Write + Send> ProgressWriter<W> {
@@ -595,5 +617,21 @@ mod tests {
             "json_mode must suppress all progress output, got: {:?}",
             buf.text()
         );
+    }
+
+    #[test]
+    fn test_should_suppress_from_env() {
+        assert!(!ProgressWriter::should_suppress_from_env(None, None));
+        assert!(!ProgressWriter::should_suppress_from_env(
+            Some("text"),
+            Some("0")
+        ));
+        assert!(ProgressWriter::should_suppress_from_env(Some("json"), None));
+        assert!(ProgressWriter::should_suppress_from_env(
+            Some(" JSON "),
+            None
+        ));
+        assert!(ProgressWriter::should_suppress_from_env(None, Some("1")));
+        assert!(ProgressWriter::should_suppress_from_env(None, Some("true")));
     }
 }

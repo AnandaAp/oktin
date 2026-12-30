@@ -299,7 +299,7 @@ pub fn load_resident_cuda_with_options_and_label(
             res
         };
 
-        let progress_writer = crate::progress::ProgressWriter::stderr(false);
+        let progress_writer = crate::progress::ProgressWriter::from_env_stderr();
         let staging = std::cell::RefCell::new(oktin_cuda::resident::Q4UploadStaging::default());
         let gpu_quantizer = std::cell::RefCell::new(oktin_cuda::resident::GpuQ4Quantizer::new());
         let quantize_and_upload_2d = |logical_name: &str,
@@ -778,7 +778,7 @@ pub fn load_resident_cuda_with_options_and_label(
     {
         let mut writer_guard = cache_writer.borrow_mut();
         let cpu_total = n_layers.saturating_sub(gpu_layers);
-        let cpu_progress_writer = crate::progress::ProgressWriter::stderr(false);
+        let cpu_progress_writer = crate::progress::ProgressWriter::from_env_stderr();
         let mut cpu_progress = (cpu_total > 0)
             .then(|| cpu_progress_writer.bar("Loading CPU", Some(cpu_total as u64), "layer"));
         for l in gpu_layers..n_layers {

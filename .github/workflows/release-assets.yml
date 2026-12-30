@@ -71,11 +71,11 @@ jobs:
           OKTIN_VERSION: ${{ github.event.release.tag_name || github.event.inputs.tag }}
         run: |
           if [ -n "${{ matrix.target }}" ]; then
-            export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+            export RUSTFLAGS="-C target-feature=+crt-static -C force-unwind-tables=no --remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
             cargo build --release --locked -p oktin-daemon -p oktin-edge -p oktin-ffi --target "${{ matrix.target }}" ${{ matrix.features }}
           else
             if [ "${{ matrix.archive }}" = "tar" ]; then
-              export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+              export RUSTFLAGS="-C force-unwind-tables=no --remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
             fi
             cargo build --release --locked -p oktin-daemon ${{ matrix.features }}
             cargo build --release --locked -p oktin-edge -p oktin-ffi
@@ -199,7 +199,7 @@ jobs:
         env:
           OKTIN_VERSION: ${{ github.event.release.tag_name || github.event.inputs.tag }}
         run: |
-          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
+          export RUSTFLAGS="-C force-unwind-tables=no --remap-path-prefix=${GITHUB_WORKSPACE}=/oktin"
           cargo build --release --locked -p oktin-daemon --features metal
           cargo build --release --locked -p oktin-edge -p oktin-ffi
       - name: Package archive (macOS)
