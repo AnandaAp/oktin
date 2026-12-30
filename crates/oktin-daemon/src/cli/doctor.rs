@@ -44,7 +44,7 @@ pub(crate) fn cmd_doctor() {
 
     println!(
         "=== Oktin Doctor Diagnostic Report (v{}) ===",
-        env!("CARGO_PKG_VERSION")
+        oktin_daemon::DISPLAY_VERSION
     );
     println!(
         "[✓] OS / Arch          : {} / {}",
@@ -75,6 +75,7 @@ pub(crate) fn cmd_doctor() {
             profile.memory.total_mb, profile.memory.available_mb, profile.budget.hot_ram_budget_mb
         );
     }
+    let vk = oktin_hw::backend::VulkanPreflight::detect();
     if gpu.available {
         println!(
             "[✓] GPU Detected       : {} ({}, driver {}, {} MB total / {} MB free, usable {} MB)",
@@ -84,6 +85,11 @@ pub(crate) fn cmd_doctor() {
             gpu.total_vram_mb,
             gpu.free_vram_mb,
             vram.usable_vram_mb
+        );
+    } else if vk.available {
+        println!(
+            "[i] GPU Detected       : None via CUDA/ROCm (Vulkan detected: {})",
+            vk.device_name
         );
     } else {
         println!(
@@ -113,7 +119,6 @@ pub(crate) fn cmd_doctor() {
     } else {
         println!("[✓] Memory Topology    : Discrete host RAM + device VRAM");
     }
-    let vk = oktin_hw::backend::VulkanPreflight::detect();
     if vk.fp64_free_ready {
         println!(
             "[✓] Vulkan Preflight   : {} (API {}, FP64-free ready)",
@@ -169,13 +174,18 @@ pub(crate) fn cmd_doctor() {
         exec_plan.io_chunk_bytes / 1024,
         exec_plan.kv_compressor
     );
+    let models_dir = if cfg!(windows) {
+        "%LOCALAPPDATA%\\oktin\\models\\"
+    } else {
+        "~/.local/share/oktin/models/"
+    };
     if models.is_empty() {
         println!(
-            "[WARN] Installed Models: 0 models found in ~/.local/share/oktin/models/\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
+            "[WARN] Installed Models: 0 models found in {models_dir}\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
         );
     } else {
         println!(
-            "[✓] Installed Models   : {} non-GGUF model(s) in ~/.local/share/oktin/models/",
+            "[✓] Installed Models   : {} non-GGUF model(s) in {models_dir}",
             models.len()
         );
     }
@@ -305,7 +315,7 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
     let cpu_pool_threads = oktin_core::cpu_engine::cpu_threads();
     format!(
         "{{\"schema\":\"oktin.doctor.v1\",\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu\":{{\"logical_cores\":{},\"thread_budget\":{},\"cpu_pool_threads\":{},\"simd_features\":[{}]}},\"memory\":{{\"total_mb\":{},\"available_mb\":{},\"hot_ram_budget_mb\":{}}},\"gpu\":{{\"available\":{},\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"vram_usable_mb\":{},\"has_tensor_cores\":{},\"has_dp4a\":{}}},\"gpus\":[{}],\"storage\":{{\"class\":\"{}\",\"page_size\":{},\"sector_size\":{},\"io_strategy\":\"{:?}\",\"io_chunk_kb\":{},\"kv_compressor\":\"{}\"}},\"models_installed\":{},\"backends\":{{\"cpu\":true,\"cuda\":{},\"rocm\":{},\"metal\":{},\"vulkan\":{}}},\"daemon\":{{\"online\":{},\"socket\":\"{}\"}}}}",
-        oktin_ipc::escape_json(env!("CARGO_PKG_VERSION")),
+        oktin_ipc::escape_json(oktin_daemon::DISPLAY_VERSION),
         oktin_ipc::escape_json(std::env::consts::OS),
         oktin_ipc::escape_json(std::env::consts::ARCH),
         profile.logical_cores,

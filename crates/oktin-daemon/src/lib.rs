@@ -1,3 +1,5 @@
+pub const DISPLAY_VERSION: &str = env!("OKTIN_DISPLAY_VERSION");
+
 pub mod calibrate;
 pub mod cuda_loader;
 pub mod noise_shed;
