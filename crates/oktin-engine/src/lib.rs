@@ -151,7 +151,7 @@ impl OktinEngineBuilder {
                 .join("tokenizer.json")
         };
         let tokenizer = if tok_path.is_file() {
-            BpeTokenizer::from_file(&tok_path).unwrap_or_else(|_| BpeTokenizer::empty())
+            BpeTokenizer::from_file(&tok_path).map_err(|e| EngineError::new("tokenizer", e))?
         } else {
             BpeTokenizer::empty()
         };
