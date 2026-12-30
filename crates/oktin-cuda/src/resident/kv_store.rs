@@ -5,6 +5,70 @@ use crate::CudaError;
 
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
+    /// Computes the maximum number of paged KV blocks that safely fit in GPU VRAM
+    /// using `buffers::compute_dynamic_kv_block_capacity`.
+    pub fn dynamic_kv_block_capacity(&self, block_size: usize, util_ratio: f64) -> usize {
+        let block_tokens = block_size.max(1) as u64;
+        let kv_dim = self.cfg.kv_dim as u64;
+        let kv_heads = self.cfg.num_kv_heads as u64;
+        let n_layers = self.layers.len() as u64;
+        let per_layer_per_token: u64 = match self.kv_quant {
+            oktin_protocol::KvMode::Bf16 => kv_dim * 4,
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                kv_dim * 2 + kv_heads * 8
+            }
+            oktin_protocol::KvMode::K8V4
+            | oktin_protocol::KvMode::Turbo
+            | oktin_protocol::KvMode::Affine4 => kv_dim + (kv_dim / 2) + kv_heads * 8,
+        };
+        let bytes_per_block = per_layer_per_token
+            .saturating_mul(block_tokens)
+            .saturating_mul(n_layers);
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        let rc = unsafe { crate::ffi::oktin_cuda_mem_info_device(0, &mut free_b, &mut total_b) };
+        if rc != 0 || total_b == 0 {
+            return 0;
+        }
+        let total_vram_bytes = total_b as u64;
+        let free_vram_bytes = free_b as u64;
+        let cur_scratch = self
+            .prefill_scratch
+            .as_ref()
+            .map(|sc| {
+                (sc.b_tokens.bytes()
+                    + sc.b_hidden.bytes()
+                    + sc.b_normed.bytes()
+                    + sc.b_q.bytes()
+                    + sc.b_k.bytes()
+                    + sc.b_v.bytes()
+                    + sc.b_attn.bytes()
+                    + sc.b_proj.bytes()
+                    + sc.b_gate.bytes()
+                    + sc.b_up.bytes()
+                    + sc.b_x_pairs.bytes()
+                    + sc.b_x_scales.bytes()
+                    + sc.b_x_bias.bytes()) as u64
+            })
+            .unwrap_or(0);
+        super::buffers::compute_dynamic_kv_block_capacity(
+            total_vram_bytes,
+            free_vram_bytes,
+            cur_scratch,
+            cur_scratch,
+            bytes_per_block,
+            util_ratio,
+        )
+    }
+
+    pub fn graph_buckets(&self) -> &super::graph_buckets::BatchedGraphBucketRegistry {
+        &self.graph_buckets
+    }
+
+    pub fn graph_buckets_mut(&mut self) -> &mut super::graph_buckets::BatchedGraphBucketRegistry {
+        &mut self.graph_buckets
+    }
+
     pub fn clear_kv(&mut self) {
         oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();

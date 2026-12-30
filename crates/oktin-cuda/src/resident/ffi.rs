@@ -246,6 +246,15 @@ unsafe extern "C" {
         d_tmp_idxs: *mut u32,
         d_out_idx: *mut u32,
     ) -> i32;
+    pub(super) fn oktin_gumbel_argmax_f32(
+        d_logits: *const f32,
+        n: i32,
+        temperature: f32,
+        seed: u64,
+        d_tmp_vals: *mut f32,
+        d_tmp_idxs: *mut u32,
+        d_out_idx: *mut u32,
+    ) -> i32;
     pub(super) fn oktin_q4_gemm_prefill(
         d_weight_q4: *const u8,
         d_scales_bf16: *const c_void,
