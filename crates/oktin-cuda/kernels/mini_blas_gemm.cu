@@ -562,6 +562,7 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
 // Tensor Core BF16 prefill GEMM:
 // - sm_80+ (L4/A100/RTX 30xx): native __nv_bfloat16 16x16x16 WMMA
 // - sm_75  (T4 Turing):        FP16 16x16x16 WMMA fallback with on-the-fly BF16->FP16 conversion
+// Double-buffered BK=32 pipeline cuts __syncthreads() barriers in half and overlaps loads with MMA.
 // Each block computes a 64x64 output tile using 4 warps (each warp owns 32x32 = 2x2 WMMA tiles).
 __global__ void kernel_mini_blas_bf16_wmma_prefill_gemm(
     const mini_bf16_t* __restrict__ w_bf16,
@@ -586,9 +587,33 @@ __global__ void kernel_mini_blas_bf16_wmma_prefill_gemm(
     using tc_t = half;
 #endif
 
-    // Shared memory: A [64][16], B [64][16] (row-major [N][K] so col_major B fragment matches W^T)
-    __shared__ tc_t s_a[64 * 16];
-    __shared__ tc_t s_b[64 * 16];
+    // Double-buffered shared memory: 2 stages x (A [64][32] + B [64][32]) = 16 KiB total.
+    constexpr int BK_STEP = 32;
+    __shared__ tc_t s_a[2][64 * BK_STEP];
+    __shared__ tc_t s_b[2][64 * BK_STEP];
+
+    auto load_stage = [&](int stage, int k0) {
+        tc_t* sa = s_a[stage];
+        tc_t* sb = s_b[stage];
+        // 128 threads cooperatively load 64x32 = 2048 elements (16 elements per thread)
+        #pragma unroll
+        for (int idx = tid; idx < 2048; idx += 128) {
+            int r = idx >> 5;
+            int c = idx & 31;
+            int mg = m0 + r;
+            int ng = n0 + r;
+            int kg = k0 + c;
+            float xv = (mg < M && kg < K) ? x[(size_t)mg * K + kg] : 0.0f;
+            float wv = (ng < N && kg < K) ? mini_blas_bf16_to_f32(w_bf16[(size_t)ng * K + kg]) : 0.0f;
+#if __CUDA_ARCH__ >= 800
+            sa[idx] = __float2bfloat16(xv);
+            sb[idx] = __float2bfloat16(wv);
+#else
+            sa[idx] = __float2half_rn(xv);
+            sb[idx] = __float2half_rn(wv);
+#endif
+        }
+    };
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
     #pragma unroll
@@ -599,45 +624,40 @@ __global__ void kernel_mini_blas_bf16_wmma_prefill_gemm(
         }
     }
 
-    for (int k0 = 0; k0 < K; k0 += 16) {
-        // 128 threads cooperatively load 64x16 = 1024 elements (8 elements per thread)
-        #pragma unroll
-        for (int idx = tid; idx < 1024; idx += 128) {
-            int r = idx >> 4;
-            int c = idx & 15;
-            int mg = m0 + r;
-            int ng = n0 + r;
-            int kg = k0 + c;
-            float xv = (mg < M && kg < K) ? x[(size_t)mg * K + kg] : 0.0f;
-            float wv = (ng < N && kg < K) ? mini_blas_bf16_to_f32(w_bf16[(size_t)ng * K + kg]) : 0.0f;
-#if __CUDA_ARCH__ >= 800
-            s_a[idx] = __float2bfloat16(xv);
-            s_b[idx] = __float2bfloat16(wv);
-#else
-            s_a[idx] = __float2half_rn(xv);
-            s_b[idx] = __float2half_rn(wv);
-#endif
-        }
-        __syncthreads();
+    const int num_stages = (K + BK_STEP - 1) / BK_STEP;
+    int cur = 0;
+    load_stage(cur, 0);
+    __syncthreads();
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, tc_t, wmma::row_major> fa[2];
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, tc_t, wmma::col_major> fb[2];
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            wmma::load_matrix_sync(fa[i], s_a + (warp_m + i * 16) * 16, 16);
+    for (int s = 0; s < num_stages; ++s) {
+        int nxt = cur ^ 1;
+        if (s + 1 < num_stages) {
+            load_stage(nxt, (s + 1) * BK_STEP);
         }
+        const tc_t* sa = s_a[cur];
+        const tc_t* sb = s_b[cur];
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            wmma::load_matrix_sync(fb[j], s_b + (warp_n + j * 16) * 16, 16);
-        }
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int kk = 0; kk < BK_STEP; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, tc_t, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, tc_t, wmma::col_major> fb[2];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                wmma::load_matrix_sync(fa[i], sa + (warp_m + i * 16) * BK_STEP + kk, BK_STEP);
+            }
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+                wmma::load_matrix_sync(fb[j], sb + (warp_n + j * 16) * BK_STEP + kk, BK_STEP);
+            }
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+                }
             }
         }
         __syncthreads();
+        cur = nxt;
     }
 
     __shared__ float s_out[4][256];

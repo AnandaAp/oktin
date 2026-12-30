@@ -2573,6 +2573,56 @@ impl HostWeight {
                             }
                         }
                     }
+                    if let Self::Bf16 {
+                        data,
+                        in_dim,
+                        out_dim,
+                        ..
+                    } = self
+                    {
+                        let stride_ok =
+                            data.len() >= out_dim.saturating_mul(*in_dim).saturating_mul(2);
+                        if stride_ok {
+                            while i + 4 <= rows_in_chunk && r0 + i + 3 < *out_dim {
+                                let mut j = 0usize;
+                                while j + 4 <= t {
+                                    let mut tmp4x4 = [[0.0f32; 4]; 4];
+                                    crate::dot_bf16_4x4(
+                                        data,
+                                        r0 + i,
+                                        *in_dim,
+                                        [
+                                            xs[j].as_ref().x,
+                                            xs[j + 1].as_ref().x,
+                                            xs[j + 2].as_ref().x,
+                                            xs[j + 3].as_ref().x,
+                                        ],
+                                        &mut tmp4x4,
+                                    );
+                                    for k in 0..4 {
+                                        chunk[(i + k) * t + j..(i + k) * t + j + 4]
+                                            .copy_from_slice(&tmp4x4[k]);
+                                    }
+                                    j += 4;
+                                }
+                                while j < t {
+                                    let mut tmp4 = [0.0f32; 4];
+                                    crate::dot_bf16_4rows(
+                                        data,
+                                        r0 + i,
+                                        *in_dim,
+                                        xs[j].as_ref().x,
+                                        &mut tmp4,
+                                    );
+                                    for (k, &v) in tmp4.iter().enumerate() {
+                                        chunk[(i + k) * t + j] = v;
+                                    }
+                                    j += 1;
+                                }
+                                i += 4;
+                            }
+                        }
+                    }
                     while i < rows_in_chunk {
                         let row_out = &mut chunk[i * t..(i + 1) * t];
                         for (dst, x) in row_out.iter_mut().zip(xs.iter()) {

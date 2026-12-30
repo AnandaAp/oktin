@@ -6634,6 +6634,135 @@ __global__ void kernel_gqa_attention_kv_k8v4_flash_hd128_batch(
     }
 }
 
+// GQA-4 variant for Turing sm_75 (e.g. Tesla T4 with Qwen3-4B / Qwen3-8B: 32 heads, 8 kv_heads).
+// Shares each cooperative TILE_KV=32 K/V load across 4 query heads (4x less KV traffic & unpacking).
+__global__ void kernel_gqa_attention_kv_k8v4_flash_hd128_gqa4_batch(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ k_cache_q8,
+    const uint8_t* __restrict__ v_cache_q4,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ out,
+    int batch_m,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    float scale
+) {
+    constexpr int TILE_Q = 8;
+    constexpr int TILE_KV = 32;
+    int kv_h = blockIdx.x;
+    int m_base = blockIdx.y * TILE_Q;
+    if (m_base >= batch_m || kv_h >= num_kv_heads) return;
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int m = m_base + warp_id;
+    bool q_valid = (m < batch_m);
+    int seq_len = q_valid ? (start_pos + m + 1) : 0;
+    int max_seq_in_tile = start_pos + min(batch_m, m_base + TILE_Q);
+    int q_dim = num_heads * 128;
+    int kv_stride = num_kv_heads * 128;
+    int v_stride = num_kv_heads * 64;
+    int h0 = kv_h * 4;
+    int v_shift = (lane >> 4) << 2;
+    int v_lane = lane & 15;
+
+    float4 qv[4];
+    float a0[4] = {0}, a1[4] = {0}, a2[4] = {0}, a3[4] = {0};
+    float maxv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float sumv[4] = {0}, wvv[4] = {0};
+    if (q_valid) {
+        const float* qp = q + (size_t)m * q_dim;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            qv[g] = __ldg(&((const float4*)(qp + (size_t)(h0 + g) * 128))[lane]);
+        }
+    }
+
+    __shared__ __align__(16) int8_t s_k[TILE_KV][128];
+    __shared__ __align__(16) uint8_t s_v[TILE_KV][64];
+    __shared__ float s_ks[TILE_KV];
+    __shared__ float s_vs[TILE_KV];
+
+    for (int t0 = 0; t0 < max_seq_in_tile; t0 += TILE_KV) {
+        int tile_len = min(TILE_KV, max_seq_in_tile - t0);
+        int r_k = tid >> 3;
+        int c_k = tid & 7;
+        if (r_k < tile_len) {
+            const int4* kp = (const int4*)(k_cache_q8 + (size_t)(t0 + r_k) * kv_stride + (size_t)kv_h * 128);
+            ((int4*)s_k[r_k])[c_k] = __ldg(&kp[c_k]);
+        }
+        if (tid < 128) {
+            int r_v = tid >> 2;
+            int c_v = tid & 3;
+            if (r_v < tile_len) {
+                const int4* vp = (const int4*)(v_cache_q4 + (size_t)(t0 + r_v) * v_stride + (size_t)kv_h * 64);
+                ((int4*)s_v[r_v])[c_v] = __ldg(&vp[c_v]);
+            }
+        }
+        if (tid < tile_len) {
+            size_t si = (size_t)(t0 + tid) * num_kv_heads + (size_t)kv_h;
+            s_ks[tid] = __ldg(&k_scales[si]);
+            s_vs[tid] = __ldg(&v_scales[si]);
+        }
+        __syncthreads();
+
+        if (q_valid && t0 < seq_len) {
+            int r_end = min(tile_len, seq_len - t0);
+            for (int r = 0; r < r_end; ++r) {
+                char4 k4 = ((const char4*)s_k[r])[lane];
+                float kx = (float)k4.x, ky = (float)k4.y, kz = (float)k4.z, kw = (float)k4.w;
+                uint32_t pk = ((const uint32_t*)s_v[r])[v_lane] >> v_shift;
+                float vx = (float)(pk & 0x0Fu);
+                float vy = (float)((pk >> 8) & 0x0Fu);
+                float vz = (float)((pk >> 16) & 0x0Fu);
+                float vw = (float)((pk >> 24) & 0x0Fu);
+                float ks_s = s_ks[r] * scale;
+                float vs = s_vs[r];
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    float d = fmaf(qv[g].x, kx, fmaf(qv[g].y, ky, fmaf(qv[g].z, kz, qv[g].w * kw)));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d += __shfl_xor_sync(0xffffffff, d, off);
+                    }
+                    float s = d * ks_s;
+                    float nm = fmaxf(maxv[g], s);
+                    float eo = (sumv[g] > 0.0f) ? __expf(maxv[g] - nm) : 0.0f;
+                    float ec = __expf(s - nm);
+                    float ev = ec * vs;
+                    a0[g] = fmaf(ev, vx, a0[g] * eo);
+                    a1[g] = fmaf(ev, vy, a1[g] * eo);
+                    a2[g] = fmaf(ev, vz, a2[g] * eo);
+                    a3[g] = fmaf(ev, vw, a3[g] * eo);
+                    sumv[g] = fmaf(sumv[g], eo, ec);
+                    wvv[g] = fmaf(wvv[g], eo, ev);
+                    maxv[g] = nm;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (q_valid) {
+        float* op = out + (size_t)m * q_dim;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (sumv[g] > 0.0f) {
+                float inv = 1.0f / sumv[g];
+                float bias = 8.0f * wvv[g];
+                ((float4*)(op + (size_t)(h0 + g) * 128))[lane] = make_float4(
+                    (a0[g] - bias) * inv, (a1[g] - bias) * inv,
+                    (a2[g] - bias) * inv, (a3[g] - bias) * inv
+                );
+            } else {
+                ((float4*)(op + (size_t)(h0 + g) * 128))[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+    }
+}
+
 // =============================================================================
 // PR-A: Ampere+ (sm_80+) BF16 HMMA FlashAttention-2 Prefill (head_dim == 128)
 // - Uses mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (312 TFLOPS on A100)
@@ -7174,7 +7303,13 @@ int oktin_gqa_attention_kv_k8v4_batch(
     } else if (flash_aligned && batch_m >= 2) {
         int q_tiles = (int)(((unsigned int)batch_m + 7u) >> 3);
         if (q_tiles > 65535) return -1;
-        if ((num_heads / num_kv_heads) == 2) {
+        if ((num_heads / num_kv_heads) == 4) {
+            dim3 fgrid(num_kv_heads, q_tiles);
+            kernel_gqa_attention_kv_k8v4_flash_hd128_gqa4_batch<<<fgrid, 256, 0, decode_stream()>>>(
+                d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
+                d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
+            );
+        } else if ((num_heads / num_kv_heads) == 2) {
             dim3 fgrid(num_kv_heads, q_tiles);
             kernel_gqa_attention_kv_k8v4_flash_hd128_batch<true><<<fgrid, 256, 0, decode_stream()>>>(
                 d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
