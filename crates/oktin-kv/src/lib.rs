@@ -1,3 +1,4 @@
+pub mod block_hash;
 pub mod paged;
 pub mod radix;
 
