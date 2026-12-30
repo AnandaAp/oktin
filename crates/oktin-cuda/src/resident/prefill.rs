@@ -1328,6 +1328,12 @@ mod prefill_chunk_tests {
                 run_flash_parity_case(num_h, num_kv, 128, m, pos, false, false);
             }
         }
+        // Explicit non-power-of-2 GQA shapes (Qwen2.5-7B G=7 and Qwen3-14B G=5) with warp sharing.
+        for &(num_h, num_kv) in &[(28usize, 4usize), (10usize, 2usize)] {
+            for &(m, pos) in &[(65usize, 0usize), (97usize, 33usize)] {
+                run_flash_parity_case(num_h, num_kv, 128, m, pos, false, false);
+            }
+        }
     }
 
     #[test]
@@ -1336,6 +1342,12 @@ mod prefill_chunk_tests {
             let num_kv = 2usize;
             let num_h = num_kv * gqa;
             for &(m, pos) in &[(16usize, 0usize), (33, 35), (64, 0), (65, 35)] {
+                run_k8v4_fa2_parity_case(num_h, num_kv, m, pos, true);
+            }
+        }
+        // Explicit non-power-of-2 GQA shapes (G=7 and G=5) with warp sharing and K/V overlap.
+        for &(num_h, num_kv) in &[(28usize, 4usize), (10usize, 2usize)] {
+            for &(m, pos) in &[(65usize, 0usize), (97usize, 35usize)] {
                 run_k8v4_fa2_parity_case(num_h, num_kv, m, pos, true);
             }
         }
