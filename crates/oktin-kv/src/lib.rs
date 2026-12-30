@@ -1,3 +1,4 @@
+pub mod paged;
 pub mod radix;
 
 use oktin_protocol::{fnv1a_64, fnv1a_64_update, zeroize_bytes, zeroize_f32};
