@@ -14,6 +14,162 @@ fn string_array_in(obj: &BTreeMap<String, JsonValue>, key: &str) -> Vec<String> 
         .unwrap_or_default()
 }
 
+/// Canonicalizes Hugging Face checkpoint keys to Oktin's text-decoder naming
+/// (`model.language_model.layers.N.*` -> `model.layers.N.*`, `model.language_model.norm.weight`
+/// -> `model.norm.weight`). Returns `None` for non-text towers that text-only inference ignores
+/// (`model.visual.*`, `mtp.*`).
+fn canonical_text_tensor_name(name: &str) -> Option<String> {
+    if name == "model.visual" || name.starts_with("model.visual.") || name.starts_with("mtp.") {
+        return None;
+    }
+    for prefix in ["model.language_model.", "language_model."] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest == "lm_head.weight" {
+                return Some("lm_head.weight".to_string());
+            }
+            return Some(format!("model.{rest}"));
+        }
+    }
+    Some(name.to_string())
+}
+
+/// Parses GDN / hybrid linear-attention dimensions from a Qwen3.5-family `config.json`.
+///
+/// Returns `Ok(None)` for non-hybrid models (e.g. Qwen2/Llama/Mamba configs), and fails fast
+/// when a hybrid config declares `layer_types` but omits required GDN dimensions or has
+/// inconsistent layer counts.
+fn parse_linear_attention_config(
+    cfg: &BTreeMap<String, JsonValue>,
+    text_cfg: Option<&BTreeMap<String, JsonValue>>,
+    layer_types: &[String],
+    num_hidden_layers: usize,
+    model_type: &str,
+) -> Result<Option<LinearAttentionConfig>, LoaderError> {
+    const GDN_KEYS: [&str; 6] = [
+        "linear_conv_kernel_dim",
+        "linear_num_key_heads",
+        "linear_num_value_heads",
+        "linear_key_head_dim",
+        "linear_value_head_dim",
+        "linear_attn_config",
+    ];
+    let is_qwen35 = matches!(ModelArch::from_model_type(model_type), ModelArch::Qwen3_5);
+    let has_any_gdn_key = GDN_KEYS
+        .iter()
+        .any(|k| text_cfg.is_some_and(|t| t.contains_key(*k)) || cfg.contains_key(*k));
+    let has_linear_layers = layer_types
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("linear_attention"));
+    if !is_qwen35 && !has_any_gdn_key && !has_linear_layers {
+        return Ok(None);
+    }
+
+    if layer_types.is_empty() {
+        if is_qwen35 {
+            return Err(LoaderError::InvalidFormat(
+                "qwen3_5 config missing layer_types (expected linear_attention / full_attention entries)"
+                    .to_string(),
+            ));
+        }
+    } else {
+        if let Some(bad) = layer_types.iter().find(|t| {
+            !t.eq_ignore_ascii_case("linear_attention") && !t.eq_ignore_ascii_case("full_attention")
+        }) {
+            return Err(LoaderError::InvalidFormat(format!(
+                "unsupported layer type '{bad}' in layer_types (expected linear_attention or full_attention)"
+            )));
+        }
+        if num_hidden_layers > 0 && layer_types.len() != num_hidden_layers {
+            return Err(LoaderError::InvalidFormat(format!(
+                "layer_types has {} entries but num_hidden_layers={num_hidden_layers}",
+                layer_types.len()
+            )));
+        }
+    }
+
+    if !has_linear_layers && !has_any_gdn_key {
+        return Ok(None);
+    }
+
+    let nested = text_cfg
+        .and_then(|t| t.get("linear_attn_config"))
+        .or_else(|| cfg.get("linear_attn_config"))
+        .and_then(JsonValue::as_object);
+    let num = |key: &str| -> Option<usize> {
+        text_cfg
+            .and_then(|t| t.get(key))
+            .or_else(|| cfg.get(key))
+            .or_else(|| nested.and_then(|n| n.get(key)))
+            .and_then(JsonValue::as_u64)
+            .map(|v| v as usize)
+    };
+    let flag = |key: &str| -> bool {
+        text_cfg
+            .and_then(|t| t.get(key))
+            .or_else(|| cfg.get(key))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    };
+
+    let mut missing: Vec<&str> = Vec::new();
+    let conv_kernel_dim = num("linear_conv_kernel_dim").unwrap_or_else(|| {
+        missing.push("linear_conv_kernel_dim");
+        0
+    });
+    let num_key_heads = num("linear_num_key_heads").unwrap_or_else(|| {
+        missing.push("linear_num_key_heads");
+        0
+    });
+    let num_value_heads = num("linear_num_value_heads").unwrap_or_else(|| {
+        missing.push("linear_num_value_heads");
+        0
+    });
+    let key_head_dim = num("linear_key_head_dim").unwrap_or_else(|| {
+        missing.push("linear_key_head_dim");
+        0
+    });
+    let value_head_dim = num("linear_value_head_dim").unwrap_or_else(|| {
+        missing.push("linear_value_head_dim");
+        0
+    });
+    if !missing.is_empty() {
+        return Err(LoaderError::InvalidFormat(format!(
+            "hybrid linear-attention config missing required params: {}",
+            missing.join(", ")
+        )));
+    }
+    if [
+        conv_kernel_dim,
+        num_key_heads,
+        num_value_heads,
+        key_head_dim,
+        value_head_dim,
+    ]
+    .contains(&0)
+    {
+        return Err(LoaderError::InvalidFormat(
+            "hybrid linear-attention params must be non-zero (conv kernel, head counts, head dims)"
+                .to_string(),
+        ));
+    }
+    let full_attention_interval = num("full_attention_interval").unwrap_or_else(|| {
+        layer_types
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case("full_attention"))
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    });
+    Ok(Some(LinearAttentionConfig {
+        conv_kernel_dim,
+        num_key_heads,
+        num_value_heads,
+        key_head_dim,
+        value_head_dim,
+        full_attention_interval,
+        attn_output_gate: flag("attn_output_gate"),
+    }))
+}
+
 struct DetectedCapabilities {
     capabilities: Vec<String>,
     is_causal: bool,
@@ -261,6 +417,10 @@ impl SafeTensorsLoader {
                 if name == "__metadata__" {
                     continue;
                 }
+                let Some(canonical_name) = canonical_text_tensor_name(name) else {
+                    // Vision tower / MTP draft tensors are outside text-only inference scope.
+                    continue;
+                };
                 let t_obj = val.as_object().ok_or_else(|| {
                     LoaderError::InvalidFormat(format!("tensor '{name}' is not an object"))
                 })?;
@@ -349,14 +509,21 @@ impl SafeTensorsLoader {
 
                 let entry_idx = entries.len();
                 entries.push(TensorEntry {
-                    name: name.clone(),
+                    name: canonical_name.clone(),
                     dtype,
                     shape,
                     data_offset: (data_base + rel_start) as u64,
                     byte_len,
                     quant_meta: None,
                 });
-                entry_index.insert(name.clone(), (shard_idx, entry_idx));
+                if entry_index
+                    .insert(canonical_name.clone(), (shard_idx, entry_idx))
+                    .is_some()
+                {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "duplicate tensor name after text-decoder mapping: {canonical_name}"
+                    )));
+                }
             }
 
             shards.push(ShardMap { mmap });
@@ -380,6 +547,10 @@ impl SafeTensorsLoader {
                     let text_cfg = cfg.get("text_config").and_then(JsonValue::as_object);
                     let get_val =
                         |key: &str| cfg.get(key).or_else(|| text_cfg.and_then(|t| t.get(key)));
+                    let rope_params = text_cfg
+                        .and_then(|t| t.get("rope_parameters"))
+                        .and_then(JsonValue::as_object)
+                        .or_else(|| cfg.get("rope_parameters").and_then(JsonValue::as_object));
                     metadata.capabilities = detected.capabilities;
                     metadata.is_causal = detected.is_causal;
                     metadata.has_linear_attention = detected.is_linear;
@@ -460,10 +631,24 @@ impl SafeTensorsLoader {
                     if let Some(eps) = get_val("rms_norm_eps").and_then(JsonValue::as_f64) {
                         metadata.rms_norm_eps = eps as f32;
                     }
-                    if let Some(theta) = get_val("rope_theta").and_then(JsonValue::as_f64) {
+                    if let Some(theta) =
+                        get_val("rope_theta")
+                            .and_then(JsonValue::as_f64)
+                            .or_else(|| {
+                                rope_params
+                                    .and_then(|r| r.get("rope_theta"))
+                                    .and_then(JsonValue::as_f64)
+                            })
+                    {
                         metadata.rope_theta = theta as f32;
                     }
-                    if let Some(prf) = get_val("partial_rotary_factor").and_then(JsonValue::as_f64)
+                    if let Some(prf) = get_val("partial_rotary_factor")
+                        .and_then(JsonValue::as_f64)
+                        .or_else(|| {
+                            rope_params
+                                .and_then(|r| r.get("partial_rotary_factor"))
+                                .and_then(JsonValue::as_f64)
+                        })
                         && prf > 0.0
                         && prf <= 1.0
                     {
@@ -489,6 +674,13 @@ impl SafeTensorsLoader {
                         .and_then(|q| q.get("quant_method"))
                         .and_then(JsonValue::as_str)
                         .map(str::to_string);
+                    metadata.linear_attention = parse_linear_attention_config(
+                        &cfg,
+                        text_cfg,
+                        &metadata.layer_types,
+                        metadata.layer_count as usize,
+                        &metadata.model_type,
+                    )?;
                 }
             }
         }
@@ -1226,8 +1418,15 @@ mod tests {
             "vision_config": {"hidden_size": 1280},
             "text_config": {
                 "model_type": "qwen3_5",
-                "num_hidden_layers": 32,
-                "layer_types": ["linear_attention", "full_attention"]
+                "num_hidden_layers": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "full_attention_interval": 4,
+                "attn_output_gate": true
             }
         }"#;
         fs::write(dir.join("config.json"), config).expect("write config");
@@ -1250,8 +1449,13 @@ mod tests {
             "model_type": "qwen3_5_text",
             "architectures": ["Qwen3_5ForCausalLM"],
             "text_config": {
+                "num_hidden_layers": 3,
                 "layer_types": ["linear_attention", "linear_attention", "full_attention"],
-                "linear_attn_config": {"linear_conv_kernel_dim": 4}
+                "linear_attn_config": {"linear_conv_kernel_dim": 4},
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128
             }
         }"#;
         fs::write(dir.join("config.json"), config).expect("write config");
@@ -1360,6 +1564,262 @@ mod tests {
         let loader = open_model_auto(&path).expect("missing config should still load");
         assert_eq!(loader.tensor_entries().len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_named_safetensors(path: &Path, tensors: &[(&str, &[u8])]) {
+        let mut header = String::from("{");
+        let mut offset = 0usize;
+        let mut payload: Vec<u8> = Vec::new();
+        for (i, (name, data)) in tensors.iter().enumerate() {
+            if i > 0 {
+                header.push(',');
+            }
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[{offset},{}]}}",
+                offset + data.len()
+            ));
+            offset += data.len();
+            payload.extend_from_slice(data);
+        }
+        header.push('}');
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        buf.extend_from_slice(header.as_bytes());
+        buf.extend_from_slice(&payload);
+        fs::write(path, &buf).expect("write safetensors");
+    }
+
+    fn assert_invalid_config(config: &str, fragments: &[&str]) {
+        let dir = temp_model_dir("bad_cfg");
+        fs::write(dir.join("config.json"), config).expect("write config");
+        let path = write_minimal_safetensors(&dir);
+        let err = match open_model_auto(&path) {
+            Ok(_) => panic!("expected invalid config error"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, LoaderError::InvalidFormat(_)),
+            "expected InvalidFormat, got {err:?}"
+        );
+        let msg = err.to_string();
+        for fragment in fragments {
+            assert!(msg.contains(fragment), "expected '{fragment}' in '{msg}'");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen35_text_config_parses_gdn_metadata() {
+        let dir = temp_model_dir("qwen35_gdn_meta");
+        let config = r#"{
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "tie_word_embeddings": false,
+            "vision_config": {"depth": 27, "hidden_size": 1152},
+            "text_config": {
+                "attn_output_gate": true,
+                "full_attention_interval": 4,
+                "head_dim": 256,
+                "hidden_size": 4096,
+                "intermediate_size": 12288,
+                "layer_types": [
+                    "linear_attention", "linear_attention",
+                    "linear_attention", "full_attention"
+                ],
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "model_type": "qwen3_5_text",
+                "num_attention_heads": 16,
+                "num_hidden_layers": 4,
+                "num_key_value_heads": 4,
+                "partial_rotary_factor": 0.25,
+                "rms_norm_eps": 1e-06,
+                "rope_parameters": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                    "rope_type": "default"
+                },
+                "vocab_size": 248320
+            }
+        }"#;
+        fs::write(dir.join("config.json"), config).expect("write config");
+        let loader = open_model_auto(write_minimal_safetensors(&dir)).expect("qwen3_5 opens");
+        let meta = loader.metadata();
+        assert_eq!(meta.model_type, "qwen3_5");
+        assert_eq!(meta.layer_count, 4);
+        assert_eq!(meta.hidden_size, 4096);
+        assert_eq!(meta.vocab_size, 248320);
+        assert_eq!(meta.rope_theta, 10_000_000.0);
+        assert!((meta.partial_rotary_factor - 0.25).abs() < 1e-6);
+        assert_eq!(meta.layer_types.len(), 4);
+        assert!(meta.has_linear_attention);
+        assert_eq!(
+            meta.linear_attention,
+            Some(crate::LinearAttentionConfig {
+                conv_kernel_dim: 4,
+                num_key_heads: 16,
+                num_value_heads: 32,
+                key_head_dim: 128,
+                value_head_dim: 128,
+                full_attention_interval: 4,
+                attn_output_gate: true,
+            })
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen35_language_model_tensor_mapping() {
+        let dir = temp_model_dir("qwen35_map");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128}}"#,
+        )
+        .expect("write config");
+        let path = dir.join("model.safetensors");
+        write_named_safetensors(
+            &path,
+            &[
+                ("model.language_model.embed_tokens.weight", &[1, 0, 0, 0]),
+                (
+                    "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                    &[2, 0, 0, 0],
+                ),
+                (
+                    "model.language_model.layers.3.self_attn.q_proj.weight",
+                    &[3, 0, 0, 0],
+                ),
+                ("model.language_model.norm.weight", &[4, 0, 0, 0]),
+                ("lm_head.weight", &[5, 0, 0, 0]),
+                ("model.visual.blocks.0.attn.qkv.weight", &[6, 0, 0, 0]),
+                ("mtp.fc.weight", &[7, 0, 0, 0]),
+            ],
+        );
+        let loader = open_model_auto(&path).expect("qwen3_5 text mapping opens");
+        let names: Vec<&str> = loader
+            .tensor_entries()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "lm_head.weight",
+                "model.embed_tokens.weight",
+                "model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.layers.3.self_attn.q_proj.weight",
+                "model.norm.weight",
+            ]
+        );
+        assert_eq!(loader.metadata().tensor_count, 5);
+        assert_eq!(
+            loader
+                .weights_slice("model.embed_tokens.weight")
+                .expect("mapped embed"),
+            &[1, 0, 0, 0]
+        );
+        assert_eq!(
+            loader
+                .weights_slice("model.layers.0.linear_attn.in_proj_qkv.weight")
+                .expect("mapped gdn"),
+            &[2, 0, 0, 0]
+        );
+        assert!(matches!(
+            loader.weights_slice("model.visual.blocks.0.attn.qkv.weight"),
+            Err(LoaderError::TensorNotFound(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen35_sharded_text_only_mapping() {
+        let dir = temp_model_dir("qwen35_sharded");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128}}"#,
+        )
+        .expect("write config");
+        write_named_safetensors(
+            &dir.join("model-00001-of-00002.safetensors"),
+            &[
+                ("model.language_model.embed_tokens.weight", &[1, 0, 0, 0]),
+                ("model.visual.patch_embed.proj.weight", &[9, 0, 0, 0]),
+            ],
+        );
+        write_named_safetensors(
+            &dir.join("model-00002-of-00002.safetensors"),
+            &[
+                (
+                    "model.language_model.layers.3.self_attn.q_proj.weight",
+                    &[3, 0, 0, 0],
+                ),
+                ("mtp.norm.weight", &[8, 0, 0, 0]),
+            ],
+        );
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{
+                "model.language_model.embed_tokens.weight":"model-00001-of-00002.safetensors",
+                "model.visual.patch_embed.proj.weight":"model-00001-of-00002.safetensors",
+                "model.language_model.layers.3.self_attn.q_proj.weight":"model-00002-of-00002.safetensors",
+                "mtp.norm.weight":"model-00002-of-00002.safetensors"
+            }}"#,
+        )
+        .expect("write index");
+        let loader = open_model_auto(dir.join("model.safetensors.index.json"))
+            .expect("sharded qwen3_5 opens");
+        assert_eq!(loader.metadata().tensor_count, 2);
+        assert_eq!(
+            loader
+                .weights_slice("model.embed_tokens.weight")
+                .expect("shard1 tensor"),
+            &[1, 0, 0, 0]
+        );
+        assert_eq!(
+            loader
+                .weights_slice("model.layers.3.self_attn.q_proj.weight")
+                .expect("shard2 tensor"),
+            &[3, 0, 0, 0]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reject_malformed_hybrid_gdn_configs() {
+        assert_invalid_config(
+            r#"{"model_type":"qwen3_5","text_config":{"num_hidden_layers":4,"layer_types":["linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128}}"#,
+            &["layer_types has 2 entries", "num_hidden_layers=4"],
+        );
+        assert_invalid_config(
+            r#"{"model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"layer_types":["sliding_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128}}"#,
+            &["unsupported layer type", "sliding_attention"],
+        );
+        assert_invalid_config(
+            r#"{"model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"layer_types":["linear_attention","full_attention"]}}"#,
+            &["missing required params", "linear_num_key_heads"],
+        );
+        assert_invalid_config(
+            r#"{"model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"hidden_size":64}}"#,
+            &["missing layer_types"],
+        );
+    }
+
+    #[test]
+    fn test_mamba_config_skips_gdn_param_parsing() {
+        let dir = temp_model_dir("mamba_regression");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"mamba","architectures":["MambaForCausalLM"],"hidden_size":256,"num_hidden_layers":2}"#,
+        )
+        .expect("write config");
+        let loader = open_model_auto(write_minimal_safetensors(&dir)).expect("mamba loads");
+        let meta = loader.metadata();
+        assert!(meta.has_linear_attention);
+        assert_eq!(meta.linear_attention, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

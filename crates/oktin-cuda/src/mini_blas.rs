@@ -19,7 +19,7 @@ pub enum BlasRegime {
 pub fn select_regime(m: usize) -> BlasRegime {
     match m {
         0 | 1 => BlasRegime::DecodeGemv,
-        2..=64 => BlasRegime::SmallBatchSmem,
+        2..=15 => BlasRegime::SmallBatchSmem,
         _ => BlasRegime::PrefillTiled,
     }
 }
@@ -375,8 +375,9 @@ mod tests {
         assert_eq!(select_regime(0), BlasRegime::DecodeGemv);
         assert_eq!(select_regime(1), BlasRegime::DecodeGemv);
         assert_eq!(select_regime(2), BlasRegime::SmallBatchSmem);
-        assert_eq!(select_regime(16), BlasRegime::SmallBatchSmem);
-        assert_eq!(select_regime(64), BlasRegime::SmallBatchSmem);
+        assert_eq!(select_regime(15), BlasRegime::SmallBatchSmem);
+        assert_eq!(select_regime(16), BlasRegime::PrefillTiled);
+        assert_eq!(select_regime(64), BlasRegime::PrefillTiled);
         assert_eq!(select_regime(65), BlasRegime::PrefillTiled);
         assert_eq!(select_regime(128), BlasRegime::PrefillTiled);
         assert_eq!(select_regime(1024), BlasRegime::PrefillTiled);
@@ -476,9 +477,14 @@ mod tests {
                 "mini_blas parity M={m:>3} ({:?}): bf16_max_abs_err={max_err_bf16:.3e}, q4_max_abs_err={max_err_q4:.3e}",
                 select_regime(m)
             );
+            let bf16_tol = if select_regime(m) == BlasRegime::PrefillTiled {
+                1e-2
+            } else {
+                1e-4
+            };
             assert!(
-                max_err_bf16 <= 1e-4,
-                "BF16 parity failed for M={m}: {max_err_bf16} > 1e-4"
+                max_err_bf16 <= bf16_tol,
+                "BF16 parity failed for M={m}: {max_err_bf16} > {bf16_tol}"
             );
             assert!(
                 max_err_q4 <= 1e-2,

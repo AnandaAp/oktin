@@ -557,6 +557,116 @@ __global__ void kernel_mini_blas_q4_dp4a_prefill(
 #endif
 }
 
+#include <mma.h>
+
+// Tensor Core BF16 prefill GEMM:
+// - sm_80+ (L4/A100/RTX 30xx): native __nv_bfloat16 16x16x16 WMMA
+// - sm_75  (T4 Turing):        FP16 16x16x16 WMMA fallback with on-the-fly BF16->FP16 conversion
+// Each block computes a 64x64 output tile using 4 warps (each warp owns 32x32 = 2x2 WMMA tiles).
+__global__ void kernel_mini_blas_bf16_wmma_prefill_gemm(
+    const mini_bf16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int M,
+    int N,
+    int K
+) {
+#if __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    const int warp_id = threadIdx.x >> 5;
+    const int tid = threadIdx.x;
+    const int warp_m = (warp_id >> 1) * 32; // 0 or 32
+    const int warp_n = (warp_id & 1) * 32;  // 0 or 32
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+
+#if __CUDA_ARCH__ >= 800
+    using tc_t = __nv_bfloat16;
+#else
+    using tc_t = half;
+#endif
+
+    // Shared memory: A [64][16], B [64][16] (row-major [N][K] so col_major B fragment matches W^T)
+    __shared__ tc_t s_a[64 * 16];
+    __shared__ tc_t s_b[64 * 16];
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            wmma::fill_fragment(acc[i][j], 0.0f);
+        }
+    }
+
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        // 128 threads cooperatively load 64x16 = 1024 elements (8 elements per thread)
+        #pragma unroll
+        for (int idx = tid; idx < 1024; idx += 128) {
+            int r = idx >> 4;
+            int c = idx & 15;
+            int mg = m0 + r;
+            int ng = n0 + r;
+            int kg = k0 + c;
+            float xv = (mg < M && kg < K) ? x[(size_t)mg * K + kg] : 0.0f;
+            float wv = (ng < N && kg < K) ? mini_blas_bf16_to_f32(w_bf16[(size_t)ng * K + kg]) : 0.0f;
+#if __CUDA_ARCH__ >= 800
+            s_a[idx] = __float2bfloat16(xv);
+            s_b[idx] = __float2bfloat16(wv);
+#else
+            s_a[idx] = __float2half_rn(xv);
+            s_b[idx] = __float2half_rn(wv);
+#endif
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, tc_t, wmma::row_major> fa[2];
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, tc_t, wmma::col_major> fb[2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            wmma::load_matrix_sync(fa[i], s_a + (warp_m + i * 16) * 16, 16);
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            wmma::load_matrix_sync(fb[j], s_b + (warp_n + j * 16) * 16, 16);
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    __shared__ float s_out[4][256];
+    float* w_out = s_out[warp_id];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            wmma::store_matrix_sync(w_out, acc[i][j], 16, wmma::mem_row_major);
+            __syncwarp();
+            int lane = tid & 31;
+            #pragma unroll
+            for (int e = lane; e < 256; e += 32) {
+                int r = e >> 4;
+                int c = e & 15;
+                int mg = m0 + warp_m + i * 16 + r;
+                int ng = n0 + warp_n + j * 16 + c;
+                if (mg < M && ng < N) {
+                    out[(size_t)mg * N + ng] = w_out[e];
+                }
+            }
+            __syncwarp();
+        }
+    }
+#else
+    (void)w_bf16; (void)x; (void)out; (void)M; (void)N; (void)K;
+#endif
+}
+
 extern "C" {
 
 int oktin_mini_blas_bf16_prefill_gemm(
@@ -575,14 +685,25 @@ int oktin_mini_blas_bf16_prefill_gemm(
         ((unsigned int)M + (unsigned int)PREFILL_BM - 1u) / (unsigned int)PREFILL_BM
     );
     cudaStream_t s = (cudaStream_t)stream;
-    kernel_mini_blas_bf16_prefill_gemm<<<grid, 256, 0, s>>>(
-        (const mini_bf16_t*)w_bf16,
-        x,
-        out,
-        M,
-        N,
-        K
-    );
+    if (M >= 16 && N >= 16 && K >= 16) {
+        kernel_mini_blas_bf16_wmma_prefill_gemm<<<grid, 128, 0, s>>>(
+            (const mini_bf16_t*)w_bf16,
+            x,
+            out,
+            M,
+            N,
+            K
+        );
+    } else {
+        kernel_mini_blas_bf16_prefill_gemm<<<grid, 256, 0, s>>>(
+            (const mini_bf16_t*)w_bf16,
+            x,
+            out,
+            M,
+            N,
+            K
+        );
+    }
     return (int)cudaGetLastError();
 }
 

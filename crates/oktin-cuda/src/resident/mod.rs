@@ -42,7 +42,7 @@ use std::ffi::c_void;
 /// Maximum Split-K partitions per query head for FlashDecoding.
 pub const SPLITK_MAX: usize = 16;
 /// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
-pub const SPLITK_MIN_SEQ: usize = 1024;
+pub const SPLITK_MIN_SEQ: usize = 512;
 
 /// Returns the effective minimum sequence length for activating Split-K (`256` when
 /// `num_heads < sm_count`, otherwise `SPLITK_MIN_SEQ`).
@@ -55,8 +55,9 @@ pub fn choose_split_k_min_seq(sm_count: usize, num_heads: usize) -> usize {
     }
 }
 
-/// Pure Split-K partition selector: targets ~2 blocks per SM when `num_heads < 2 * sm_count`.
-/// Returns `1` (disabled) for unsupported `head_dim`, short `max_seq`, or `KvMode::Bf16`.
+/// Pure Split-K partition selector: targets ~4 blocks per SM when `num_heads < 4 * sm_count`
+/// so long-context decode saturates both mid-range (T4 40 SMs) and datacenter (L4 58 SMs) GPUs.
+/// Returns `1` (disabled) for unsupported `head_dim` or short `max_seq`.
 pub fn choose_split_k_raw(
     sm_count: usize,
     num_heads: usize,
@@ -73,7 +74,7 @@ pub fn choose_split_k_raw(
     {
         return 1;
     }
-    let target_blocks = sm_count.saturating_mul(2);
+    let target_blocks = sm_count.saturating_mul(4);
     if num_heads >= target_blocks {
         return 1;
     }
@@ -83,8 +84,8 @@ pub fn choose_split_k_raw(
 
 #[cfg(feature = "cuda")]
 #[inline]
-pub fn kv_mode_supports_splitk(kv_quant: oktin_protocol::KvMode) -> bool {
-    !matches!(kv_quant, oktin_protocol::KvMode::Bf16)
+pub fn kv_mode_supports_splitk(_kv_quant: oktin_protocol::KvMode) -> bool {
+    true
 }
 
 #[cfg(feature = "cuda")]
@@ -266,8 +267,11 @@ impl ResidentCudaEngine {
             kv_quant,
             oktin_protocol::KvMode::Affine8 | oktin_protocol::KvMode::Affine4
         ) {
-            eprintln!(
-                "oktin-cuda: KvMode::{kv_quant} currently aliases symmetric {} CUDA kernels (no affine zero-point buffer)",
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Warn,
+                "oktin-cuda",
+                "kv_affine_alias",
+                "KvMode::{kv_quant} currently aliases symmetric {} CUDA kernels (no affine zero-point buffer)",
                 if kv_quant == oktin_protocol::KvMode::Affine8 {
                     "q8"
                 } else {
@@ -3469,21 +3473,22 @@ mod splitk_policy_tests {
 
     #[test]
     fn test_choose_split_k_raw_policy() {
-        // A100 (108 SMs), Qwen3-14B (40 heads, hd=128): ceil(216/40)=6 -> next_pow2=8
-        assert_eq!(choose_split_k_raw(108, 40, 128, 20480, true), 8);
-        // Unsupported KV mode (Bf16) is excluded
+        // A100 (108 SMs), Qwen3-14B (40 heads, hd=128): ceil(432/40)=11 -> next_pow2=16
+        assert_eq!(choose_split_k_raw(108, 40, 128, 20480, true), 16);
+        // Unsupported flag excluded
         assert_eq!(choose_split_k_raw(108, 40, 128, 20480, false), 1);
-        // Tesla T4 (40 SMs), Qwen3-14B (40 heads): ceil(80/40)=2
-        assert_eq!(choose_split_k_raw(40, 40, 128, 20480, true), 2);
+        // Tesla T4 (40 SMs), Qwen3-14B (40 heads): ceil(160/40)=4
+        assert_eq!(choose_split_k_raw(40, 40, 128, 20480, true), 4);
         // Small head count clamps to SPLITK_MAX (16)
         assert_eq!(choose_split_k_raw(108, 8, 128, 4096, true), SPLITK_MAX);
-        // Already saturated (num_heads >= 2 * sm_count) -> 1
-        assert_eq!(choose_split_k_raw(16, 32, 128, 4096, true), 1);
+        // Already saturated (num_heads >= 4 * sm_count) -> 1
+        assert_eq!(choose_split_k_raw(16, 64, 128, 4096, true), 1);
         // Guards: head_dim != 128, max_seq < SPLITK_MIN_SEQ, zero heads/SMs
         assert_eq!(choose_split_k_raw(108, 40, 64, 4096, true), 1);
         assert_eq!(choose_split_k_raw(108, 40, 128, 255, true), 1);
-        assert_eq!(choose_split_k_raw(108, 40, 128, 1023, true), 8);
-        assert_eq!(choose_split_k_raw(40, 40, 128, 1023, true), 1);
+        assert_eq!(choose_split_k_raw(108, 40, 128, 1023, true), 16);
+        assert_eq!(choose_split_k_raw(40, 40, 128, 511, true), 1);
+        assert_eq!(choose_split_k_raw(40, 40, 128, 512, true), 4);
         assert_eq!(choose_split_k_raw(108, 0, 128, 4096, true), 1);
         assert_eq!(choose_split_k_raw(0, 40, 128, 4096, true), 1);
     }
@@ -3497,6 +3502,6 @@ mod splitk_policy_tests {
         assert!(kv_mode_supports_splitk(KvMode::Turbo));
         assert!(kv_mode_supports_splitk(KvMode::Affine4));
         assert!(kv_mode_supports_splitk(KvMode::Affine8));
-        assert!(!kv_mode_supports_splitk(KvMode::Bf16));
+        assert!(kv_mode_supports_splitk(KvMode::Bf16));
     }
 }

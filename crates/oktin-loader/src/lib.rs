@@ -93,6 +93,26 @@ pub struct TensorEntry {
     pub quant_meta: Option<QuantMeta>,
 }
 
+/// Gated DeltaNet / hybrid linear-attention parameters parsed from `config.json`
+/// (Qwen3.5-family `text_config`). Present only when the config declares linear-attention layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearAttentionConfig {
+    /// Depthwise causal conv1d kernel width (`linear_conv_kernel_dim`, typically 4).
+    pub conv_kernel_dim: usize,
+    /// Number of key/query heads in the recurrence (`linear_num_key_heads`).
+    pub num_key_heads: usize,
+    /// Number of value/state heads in the recurrence (`linear_num_value_heads`).
+    pub num_value_heads: usize,
+    /// Per-head key/query dimension (`linear_key_head_dim`).
+    pub key_head_dim: usize,
+    /// Per-head value/state dimension (`linear_value_head_dim`).
+    pub value_head_dim: usize,
+    /// Every Nth layer is full attention (`full_attention_interval`, e.g. 4 = 3:1 GDN:attention).
+    pub full_attention_interval: usize,
+    /// Whether full-attention layers apply an output gate (`attn_output_gate`).
+    pub attn_output_gate: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelMetadata {
     pub format: ModelFormat,
@@ -129,6 +149,8 @@ pub struct ModelMetadata {
     pub is_causal: bool,
     pub has_linear_attention: bool,
     pub layer_types: Vec<String>,
+    /// Parsed GDN/hybrid linear-attention dimensions (Qwen3.5-family `text_config`).
+    pub linear_attention: Option<LinearAttentionConfig>,
     pub has_vision: bool,
     pub has_audio: bool,
 }
@@ -170,6 +192,7 @@ impl Default for ModelMetadata {
             is_causal: true,
             has_linear_attention: false,
             layer_types: Vec::new(),
+            linear_attention: None,
             has_vision: false,
             has_audio: false,
         }

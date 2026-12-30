@@ -46,6 +46,7 @@ impl ResidentCudaEngine {
             None => true,
         };
         if needs_alloc {
+            self.prefill_scratch = None;
             self.prefill_scratch = Some(PrefillScratch::alloc(
                 cfg,
                 m.max(64.min(cfg.max_seq.max(1))),
@@ -57,6 +58,7 @@ impl ResidentCudaEngine {
         };
         if need_logits {
             let cap = m.max(9);
+            self.verify_logits = None;
             self.verify_logits = Some((cap, DeviceBuf::alloc(cap * self.cfg.vocab * 4)?));
         }
         let b_logits_ptr = self
