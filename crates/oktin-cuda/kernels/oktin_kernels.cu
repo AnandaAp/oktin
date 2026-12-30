@@ -3349,6 +3349,126 @@ int oktin_argmax_fast(
     return (int)cudaGetLastError();
 }
 
+// 19b. gumbel_argmax_f32: fused stateless SplitMix64 Gumbel-Max sampling over vocab logits.
+// Reuses the 2-stage 64-block reduction buffers (`d_tmp_vals`/`d_tmp_idxs`) with zero extra VRAM.
+__device__ __forceinline__ float oktin_gumbel_noise(uint64_t seed, uint32_t idx) {
+    uint64_t z = seed + (uint64_t)idx * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    // Map top 24 bits to uniform [0, 1) and clamp strictly inside (1e-7, 1 - 1e-7)
+    // so both logf(u) and logf(-logf(u)) stay finite.
+    float u = (float)((uint32_t)(z >> 40)) * (1.0f / 16777216.0f);
+    u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+    return -logf(-logf(u));
+}
+
+__global__ void kernel_gumbel_argmax_stage1(
+    const float* __restrict__ logits,
+    int n,
+    float inv_temp,
+    uint64_t seed,
+    float* __restrict__ block_vals,
+    uint32_t* __restrict__ block_idxs
+) {
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+
+    int tid = threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    float best_v = -INFINITY;
+    uint32_t best_i = 0;
+
+    int n4 = (((uintptr_t)logits & 15) == 0) ? (n >> 2) : 0;
+    const float4* logits4 = (const float4*)logits;
+    for (int i4 = blockIdx.x * blockDim.x + tid; i4 < n4; i4 += stride) {
+        float4 v4 = __ldg(&logits4[i4]);
+        int base = i4 << 2;
+        if (isfinite(v4.x)) {
+            float s = v4.x * inv_temp + oktin_gumbel_noise(seed, (uint32_t)base);
+            if (s > best_v) { best_v = s; best_i = (uint32_t)base; }
+        }
+        if (isfinite(v4.y)) {
+            float s = v4.y * inv_temp + oktin_gumbel_noise(seed, (uint32_t)(base + 1));
+            if (s > best_v) { best_v = s; best_i = (uint32_t)(base + 1); }
+        }
+        if (isfinite(v4.z)) {
+            float s = v4.z * inv_temp + oktin_gumbel_noise(seed, (uint32_t)(base + 2));
+            if (s > best_v) { best_v = s; best_i = (uint32_t)(base + 2); }
+        }
+        if (isfinite(v4.w)) {
+            float s = v4.w * inv_temp + oktin_gumbel_noise(seed, (uint32_t)(base + 3));
+            if (s > best_v) { best_v = s; best_i = (uint32_t)(base + 3); }
+        }
+    }
+    for (int i = (n4 << 2) + blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        float v = __ldg(&logits[i]);
+        if (isfinite(v)) {
+            float s = v * inv_temp + oktin_gumbel_noise(seed, (uint32_t)i);
+            if (s > best_v) {
+                best_v = s;
+                best_i = (uint32_t)i;
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    int lane = tid & 31;
+    int warp_id = tid >> 5;
+    if (lane == 0) {
+        s_val[warp_id] = best_v;
+        s_idx[warp_id] = best_i;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        int num_warps = blockDim.x >> 5;
+        float wv = (lane < num_warps) ? s_val[lane] : -INFINITY;
+        uint32_t wi = (lane < num_warps) ? s_idx[lane] : 0u;
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, wv, off);
+            uint32_t oi = __shfl_down_sync(0xffffffff, wi, off);
+            if (ov > wv) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            block_vals[blockIdx.x] = wv;
+            block_idxs[blockIdx.x] = wi;
+        }
+    }
+}
+
+int oktin_gumbel_argmax_f32(
+    const float* d_logits,
+    int n,
+    float temperature,
+    uint64_t seed,
+    float* d_tmp_vals,
+    uint32_t* d_tmp_idxs,
+    uint32_t* d_out_idx
+) {
+    if (!d_logits || !d_tmp_vals || !d_tmp_idxs || !d_out_idx ||
+        n <= 0 || !isfinite(temperature) || temperature <= 0.0f) {
+        return (int)cudaErrorInvalidValue;
+    }
+    constexpr int NUM_BLOCKS = 64;
+    float inv_temp = 1.0f / temperature;
+    kernel_gumbel_argmax_stage1<<<NUM_BLOCKS, 256, 0, decode_stream()>>>(
+        d_logits, n, inv_temp, seed, d_tmp_vals, d_tmp_idxs
+    );
+    kernel_argmax_stage2<<<1, 64, 0, decode_stream()>>>(
+        d_tmp_vals, d_tmp_idxs, NUM_BLOCKS, d_out_idx
+    );
+    return (int)cudaGetLastError();
+}
+
 // 20. Batched GPU Prefill Kernels (M > 1 prompt tokens in parallel!)
 __global__ void kernel_embed_lookup_q4_batch(
     const uint8_t* __restrict__ table_q4,

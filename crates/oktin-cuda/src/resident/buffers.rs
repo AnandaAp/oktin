@@ -124,6 +124,129 @@ impl Drop for DeviceBuf {
 
 pub use oktin_quant::quant::f32_to_bf16_bits;
 
+/// Computes how many paged KV cache blocks fit in GPU VRAM after warmup activation profiling.
+///
+/// Accounts for:
+/// - `used = total_vram_bytes.saturating_sub(free_vram_bytes)`
+/// - `peak_overhead = peak_activation_bytes.saturating_sub(current_activation_bytes)`
+/// - `target = (total_vram_bytes as f64 * clamped_ratio) as u64`, where `util_ratio` is clamped
+///   to `(0.0, 0.98]` (non-finite or non-positive values return `0`).
+/// - `available = target.saturating_sub(used.saturating_add(peak_overhead))`
+/// - Returns `(available / bytes_per_block) as usize`, or `0` safely if `bytes_per_block == 0`.
+pub fn compute_dynamic_kv_block_capacity(
+    total_vram_bytes: u64,
+    free_vram_bytes: u64,
+    peak_activation_bytes: u64,
+    current_activation_bytes: u64,
+    bytes_per_block: u64,
+    util_ratio: f64,
+) -> usize {
+    if bytes_per_block == 0 || !util_ratio.is_finite() || util_ratio <= 0.0 {
+        return 0;
+    }
+    let ratio = util_ratio.clamp(f64::MIN_POSITIVE, 0.98);
+    let used = total_vram_bytes.saturating_sub(free_vram_bytes);
+    let peak_overhead = peak_activation_bytes.saturating_sub(current_activation_bytes);
+    let target = ((total_vram_bytes as f64) * ratio) as u64;
+    let available = target.saturating_sub(used.saturating_add(peak_overhead));
+    (available / bytes_per_block) as usize
+}
+
+#[cfg(test)]
+mod dynamic_kv_sizing_tests {
+    use super::compute_dynamic_kv_block_capacity;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn test_4gb_8gb_24gb_capacities() {
+        let block = 4 * MIB;
+
+        // 4 GB card: 2.5 GiB weights loaded (1.5 GiB free), 256 MiB peak overhead, 0.90 util.
+        // target = 3.6 GiB, used+peak = 2.75 GiB -> 0.85 GiB available = 217 blocks.
+        let cap_4g = compute_dynamic_kv_block_capacity(
+            4 * GIB,
+            (1.5 * GIB as f64) as u64,
+            512 * MIB,
+            256 * MIB,
+            block,
+            0.90,
+        );
+        let expected_4g = (((4 * GIB) as f64 * 0.90) as u64 - (2560 * MIB + 256 * MIB)) / block;
+        assert_eq!(cap_4g, expected_4g as usize);
+
+        // 8 GB card: 4.5 GiB used (3.5 GiB free), 512 MiB peak overhead, 0.90 util.
+        let cap_8g = compute_dynamic_kv_block_capacity(
+            8 * GIB,
+            (3.5 * GIB as f64) as u64,
+            768 * MIB,
+            256 * MIB,
+            block,
+            0.90,
+        );
+        let expected_8g = (((8 * GIB) as f64 * 0.90) as u64 - (4608 * MIB + 512 * MIB)) / block;
+        assert_eq!(cap_8g, expected_8g as usize);
+
+        // 24 GB card: 16 GiB used (8 GiB free), 1 GiB peak overhead, 0.92 util.
+        let cap_24g =
+            compute_dynamic_kv_block_capacity(24 * GIB, 8 * GIB, 2 * GIB, GIB, block, 0.92);
+        let expected_24g = (((24 * GIB) as f64 * 0.92) as u64 - (16 * GIB + GIB)) / block;
+        assert_eq!(cap_24g, expected_24g as usize);
+        assert!(cap_24g > cap_8g && cap_8g > cap_4g);
+    }
+
+    #[test]
+    fn test_tight_vram_and_zero_block_size() {
+        // Used + peak overhead exceeds target -> 0 blocks.
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(4 * GIB, 256 * MIB, 512 * MIB, 0, 4 * MIB, 0.90),
+            0
+        );
+        // Zero bytes_per_block -> 0 safely (no divide by zero).
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(8 * GIB, 4 * GIB, 0, 0, 0, 0.90),
+            0
+        );
+        // Available smaller than one block -> 0.
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(GIB, 256 * MIB, 0, 0, 512 * MIB, 0.90),
+            0
+        );
+    }
+
+    #[test]
+    fn test_util_ratio_clamping_and_saturation() {
+        let block = MIB;
+        let at_max = compute_dynamic_kv_block_capacity(4 * GIB, 4 * GIB, 0, 0, block, 0.98);
+        let above_max = compute_dynamic_kv_block_capacity(4 * GIB, 4 * GIB, 0, 0, block, 1.50);
+        assert_eq!(above_max, at_max, "util_ratio > 0.98 must clamp to 0.98");
+
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(4 * GIB, 4 * GIB, 0, 0, block, 0.0),
+            0
+        );
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(4 * GIB, 4 * GIB, 0, 0, block, -0.5),
+            0
+        );
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(4 * GIB, 4 * GIB, 0, 0, block, f64::NAN),
+            0
+        );
+        assert_eq!(
+            compute_dynamic_kv_block_capacity(4 * GIB, 4 * GIB, 0, 0, block, f64::INFINITY),
+            0
+        );
+
+        // Peak < current saturates overhead to 0; free > total saturates used to 0.
+        let saturated =
+            compute_dynamic_kv_block_capacity(4 * GIB, 5 * GIB, 128 * MIB, 512 * MIB, block, 0.50);
+        let expected = ((4 * GIB) as f64 * 0.50) as u64 / block;
+        assert_eq!(saturated, expected as usize);
+    }
+}
+
 /// Chunk size per pinned host staging slot for double-buffered async H2D uploads (16 MiB x 2 = 32 MiB).
 #[cfg(feature = "cuda")]
 pub const PINNED_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
