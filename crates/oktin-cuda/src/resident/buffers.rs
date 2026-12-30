@@ -825,6 +825,49 @@ impl DeviceWeight {
         in_dim: i32,
         stream: *mut c_void,
     ) -> i32 {
+        // SAFETY: Caller satisfies all `gemm_batch_w4a16_min_m_on_stream` preconditions.
+        unsafe {
+            self.gemm_batch_w4a16_min_m_on_stream(d_x, d_out, batch_m, out_dim, in_dim, 64, stream)
+        }
+    }
+
+    /// Speculative-verification variant of [`Self::gemm_batch_w4a16_on_stream`] that routes
+    /// small verification batches (`batch_m >= 2`, e.g. `K+1 = 2..=9`) through the Ampere+
+    /// W4A16 BF16 Tensor Core kernel directly on FP32 activations, skipping runtime Q8
+    /// activation quantization and reusing the single Phase 3 W4A16 kernel without binary bloat.
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::gemm_batch_w4a16_on_stream`]. Additionally, `stream`
+    /// must match the thread-local active CUDA stream (`oktin_cuda_set_active_stream`) so
+    /// `Bf16` (`batch_m <= 64`) and non-W4A16 fallbacks stay ordered on the same stream.
+    #[inline]
+    pub unsafe fn gemm_batch_w4a16_speculative_on_stream(
+        &self,
+        d_x: *const f32,
+        d_out: *mut f32,
+        batch_m: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32 {
+        // SAFETY: Caller satisfies all `gemm_batch_w4a16_min_m_on_stream` preconditions.
+        unsafe {
+            self.gemm_batch_w4a16_min_m_on_stream(d_x, d_out, batch_m, out_dim, in_dim, 2, stream)
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_batch_w4a16_min_m_on_stream(
+        &self,
+        d_x: *const f32,
+        d_out: *mut f32,
+        batch_m: i32,
+        out_dim: i32,
+        in_dim: i32,
+        min_m: i32,
+        stream: *mut c_void,
+    ) -> i32 {
         if batch_m <= 0 || out_dim <= 0 || in_dim <= 0 {
             return 0;
         }
@@ -851,7 +894,7 @@ impl DeviceWeight {
                 }
             }
             Self::Q4 { data, scales } => {
-                if batch_m >= 64 && (in_dim % 64) == 0 {
+                if batch_m >= min_m && (in_dim % 64) == 0 {
                     // SAFETY: Caller guarantees 16B-aligned buffers, `in_dim % 64 == 0`, and W4A16 support.
                     unsafe {
                         crate::mini_blas::q4_w4a16_prefill_device(
