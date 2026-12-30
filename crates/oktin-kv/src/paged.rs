@@ -173,7 +173,12 @@ impl PagedKvAllocator {
                 .block_ids
                 .get(block_idx)
                 .filter(|&&id| id < self.blocks.len())
-                .map_or(-1, |&id| (id * self.block_size + offset) as i32);
+                .and_then(|&id| {
+                    id.checked_mul(self.block_size)
+                        .and_then(|base| base.checked_add(offset))
+                        .and_then(|s| i32::try_from(s).ok())
+                })
+                .unwrap_or(-1);
             slots.push(slot);
         }
         slots
@@ -192,7 +197,8 @@ impl PagedKvAllocator {
         if block_id >= self.blocks.len() {
             return None;
         }
-        Some((block_id * self.block_size + offset) as i32)
+        let slot = block_id.checked_mul(self.block_size)?.checked_add(offset)?;
+        i32::try_from(slot).ok()
     }
 
     /// Flattens multiple block tables into a row-major tensor padded with `-1` to the
@@ -202,7 +208,7 @@ impl PagedKvAllocator {
         let mut out = Vec::with_capacity(tables.len() * max_len);
         for table in tables {
             for &block_id in &table.block_ids {
-                out.push(block_id as i32);
+                out.push(i32::try_from(block_id).unwrap_or(-1));
             }
             let pad = max_len - table.block_ids.len();
             out.extend(std::iter::repeat_n(-1, pad));

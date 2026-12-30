@@ -3460,6 +3460,9 @@ int oktin_gumbel_argmax_f32(
     }
     constexpr int NUM_BLOCKS = 64;
     float inv_temp = 1.0f / temperature;
+    if (!isfinite(inv_temp)) {
+        return (int)cudaErrorInvalidValue;
+    }
     kernel_gumbel_argmax_stage1<<<NUM_BLOCKS, 256, 0, decode_stream()>>>(
         d_logits, n, inv_temp, seed, d_tmp_vals, d_tmp_idxs
     );

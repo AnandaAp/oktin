@@ -1244,7 +1244,40 @@ impl ResidentCudaEngine {
                 ))?;
             }
             chk(oktin_cuda_graph_launch(graph_exec, self.decode_stream))?;
-            if self.sampling.temperature > 0.0 {
+            if self.sampling.temperature > 0.0
+                && self.sampling.top_k == 0
+                && self.sampling.top_p >= 1.0
+            {
+                let seed = self.rng_state;
+                self.rng_state = super::decode::splitmix64_step(self.rng_state);
+                chk(oktin_gumbel_argmax_f32(
+                    self.d_logits.as_f32_ptr(),
+                    self.cfg.vocab as i32,
+                    self.sampling.temperature,
+                    seed,
+                    self.d_argmax_vals.as_f32_ptr(),
+                    self.d_argmax_idxs.as_ptr() as *mut u32,
+                    self.d_tok_out.as_ptr() as *mut u32,
+                ))?;
+                if !self.pinned_tok_out.is_null() {
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        self.pinned_tok_out as *mut c_void,
+                        self.d_tok_out.as_ptr(),
+                        4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                    next_tok = *self.pinned_tok_out;
+                } else {
+                    chk(oktin_cuda_memcpy_d2h_async(
+                        &mut next_tok as *mut u32 as *mut c_void,
+                        self.d_tok_out.as_ptr(),
+                        4,
+                        self.decode_stream,
+                    ))?;
+                    chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                }
+            } else if self.sampling.temperature > 0.0 {
                 if self.ensure_pinned_logits() {
                     chk(oktin_cuda_memcpy_d2h_async(
                         self.pinned_logits as *mut c_void,

@@ -135,7 +135,7 @@ impl ResidentPrefixBridge {
             };
         }
         self.block_cache.set_enabled(true);
-        let _block_match = self.block_cache.lookup_prefix(session_key, tokens);
+        let block_match = self.block_cache.lookup_prefix(session_key, tokens);
         let block_sz = self.kv.block_size();
         let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
         if self.active_session != Some(session_key) {
@@ -165,7 +165,11 @@ impl ResidentPrefixBridge {
 
         let kv_live_tokens = self.kv.lookup_prefix_session_len(session_key, tokens);
         let max_aligned = (tokens.len().saturating_sub(1) / block_sz) * block_sz;
-        let prefix_reuse_len = (first_diff * block_sz).min(kv_live_tokens).min(max_aligned);
+        let block_cache_tokens = block_match.matched_blocks.saturating_mul(block_sz);
+        let mut prefix_reuse_len = (first_diff * block_sz).min(kv_live_tokens).min(max_aligned);
+        if block_cache_tokens > 0 {
+            prefix_reuse_len = prefix_reuse_len.min(block_cache_tokens);
+        }
 
         ResidentPrefixPlan {
             prefix_reuse_len,
@@ -203,6 +207,9 @@ impl ResidentPrefixBridge {
                 .radix_insert_for_session(session_key, &tokens[..end], key.0);
         }
         let _ = self.kv.radix_evict_to_budget(self.max_radix_tokens);
+        for &old_id in &self.active_paged_table.block_ids {
+            let _ = self.block_cache.evict_block(old_id);
+        }
         self.paged.deallocate(&mut self.active_paged_table, false);
         if let Ok(table) = self.paged.allocate_seq(tokens.len()) {
             let mut prefix_hash = None;
