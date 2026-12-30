@@ -48,4 +48,4 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.oktin-cuda]
-opt-level = 3
+opt-level = "z"

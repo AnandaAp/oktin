@@ -212,13 +212,12 @@ pub(crate) fn dot_bf16_4rows(
     );
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if crate::cpu_engine::has_avx512f() {
             // SAFETY: AVX-512F detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_avx512(data, r0, in_dim, vec, out4) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::cpu_engine::has_avx2_fma() {
             // SAFETY: AVX2+FMA detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_avx2(data, r0, in_dim, vec, out4) };
             return;

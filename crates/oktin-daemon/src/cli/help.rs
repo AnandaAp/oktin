@@ -51,12 +51,15 @@ pub fn print_command_help(cmd: &str) -> bool {
                --model <path>         Model file or directory (.safetensors / .oktin)\n\
                --device <mode>        Device mode: auto | cpu | gpu | hybrid (default: cpu)\n\
                --quant <tier>         Quantization: bf16 | auto | q8 | q6 | q5 | q4 | q4_i64 | q3 | q2\n\
+               --ctx <n>              Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --kv-quant <mode>      KV cache mode: bf16 | q8 | k8v4 | turbo\n\
                --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
                --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
                --mode <governor>      Governor mode: auto | shared | dedicated\n\
                --draft-model <path>   Optional draft model for speculative decoding\n\
-               --speculative-k <n>    Draft lookahead token count\n\
+               --speculative-k <n>    Draft lookahead token count (1-8, default: 4)\n\
+               --speculative-ngram    Opt-in suffix n-gram self-speculation (greedy only)\n\
+               --shed-noise           Opt-in pre-tokenize noise shedding\n\
                --socket <path>        Override Unix domain socket / IPC endpoint\n\
                --no-cache             Disable .oktin Q4 mmap cache\n\
                --verify-cache         Verify full payload FNV-1a checksum on .oktin open\n\
@@ -75,6 +78,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --device <mode>                     Explicit device mode\n\
                --q4 | --bf16                       Select weight precision (default: --q4)\n\
                --quant <tier>                      Explicit quantization tier\n\
+               --ctx <n>                           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                -q, --quiet                         Print pure generated text only (for pipes/bots)\n\
                --json-stream                       Emit NDJSON events per line (for bots/scripts)\n\
                --system <prompt>                   Optional system prompt\n\
@@ -82,6 +86,8 @@ pub fn print_command_help(cmd: &str) -> bool {
                --gpu-split <auto|50,50>            Layer split ratio across GPUs\n\
                --socket <path>                     Override IPC socket path\n\
                --verify-cache                      Verify full .oktin checksum on open\n\
+               --speculative-ngram                 Opt-in suffix n-gram self-speculation (greedy only)\n\
+               --shed-noise                        Opt-in pre-tokenize noise shedding\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
                --allow-kv-spill                    Permit disk .kv spill (standard mode only)\n\
                --allow-runs-log                    Permit runs.jsonl receipt log (standard mode only)\n\
@@ -263,8 +269,10 @@ pub fn print_command_help(cmd: &str) -> bool {
                --model <name>      Model name or path (required)\n\
                --device <mode>     auto | gpu | cpu | hybrid (default: auto)\n\
                --quant <tier>      q4 | bf16 (default: q4)\n\
+               --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\
                --prompt <text>     Custom benchmark prompt\n\
+               --shed-noise        Opt-in pre-tokenize noise shedding\n\
                --socket <path>     Override IPC socket path\n\
                --json              Emit machine-readable JSON receipt\n\
                -h, --help          Show this help"
