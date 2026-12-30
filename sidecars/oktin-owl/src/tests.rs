@@ -121,6 +121,8 @@ fn text_only_health_probe_preserves_chat_template() {
 fn weight_cache_requires_a_pinned_revision() {
     assert_eq!(cache_tag(None).unwrap(), None);
     assert!(cache_tag(Some("main")).is_err());
+    assert!(cache_tag(Some("abcd")).is_err());
+    assert!(cache_tag(Some(&"z".repeat(40))).is_err());
     let rev = "06d5faecff74840bab2be2425e9c42667a5d04fc";
     assert_eq!(
         cache_tag(Some(rev)).unwrap().unwrap(),
