@@ -567,6 +567,38 @@ unsafe extern "C" {
         scale: f32,
         split_k: i32,
     ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_bf16_splitk_g(
+        d_q: *const f32,
+        d_k_cache_bf16: *const c_void,
+        d_v_cache_bf16: *const c_void,
+        d_out: *mut f32,
+        d_split_acc: *mut f32,
+        d_split_m: *mut f32,
+        d_split_l: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+        split_k: i32,
+    ) -> i32;
+    pub(super) fn oktin_gqa_attention_kv_bf16_q8_splitk_g(
+        d_q: *const f32,
+        d_k_cache_bf16: *const c_void,
+        d_v_cache_bf16: *const c_void,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        d_split_acc: *mut f32,
+        d_split_m: *mut f32,
+        d_split_l: *mut f32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        d_params: *const i32,
+        scale: f32,
+        split_k: i32,
+    ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_k8v4_batch(
         d_q: *const f32,
         d_k_cache_q8: *const i8,

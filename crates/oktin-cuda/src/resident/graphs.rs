@@ -726,19 +726,39 @@ impl ResidentCudaEngine {
 
                         if can_dp4a_q && cfg.head_dim.is_multiple_of(64) && cfg.head_dim <= 256 {
                             if let Some((ow, os)) = layer.o_w.q4_ptrs() {
-                                chk(oktin_gqa_attention_kv_bf16_q8_g(
-                                    self.d_q.as_f32_ptr(),
-                                    self.k_caches[i].as_ptr(),
-                                    self.v_caches[i].as_ptr(),
-                                    self.d_x_pairs.as_ptr(),
-                                    self.d_x_scales.as_f32_ptr(),
-                                    self.d_x_bias.as_f32_ptr(),
-                                    cfg.num_heads as i32,
-                                    cfg.num_kv_heads as i32,
-                                    cfg.head_dim as i32,
-                                    d_params,
-                                    scale,
-                                ))?;
+                                if let Some((sa, sm, sl, sk)) = split_ptrs {
+                                    chk(oktin_gqa_attention_kv_bf16_q8_splitk_g(
+                                        self.d_q.as_f32_ptr(),
+                                        self.k_caches[i].as_ptr(),
+                                        self.v_caches[i].as_ptr(),
+                                        self.d_x_pairs.as_ptr(),
+                                        self.d_x_scales.as_f32_ptr(),
+                                        self.d_x_bias.as_f32_ptr(),
+                                        sa,
+                                        sm,
+                                        sl,
+                                        cfg.num_heads as i32,
+                                        cfg.num_kv_heads as i32,
+                                        cfg.head_dim as i32,
+                                        d_params,
+                                        scale,
+                                        sk,
+                                    ))?;
+                                } else {
+                                    chk(oktin_gqa_attention_kv_bf16_q8_g(
+                                        self.d_q.as_f32_ptr(),
+                                        self.k_caches[i].as_ptr(),
+                                        self.v_caches[i].as_ptr(),
+                                        self.d_x_pairs.as_ptr(),
+                                        self.d_x_scales.as_f32_ptr(),
+                                        self.d_x_bias.as_f32_ptr(),
+                                        cfg.num_heads as i32,
+                                        cfg.num_kv_heads as i32,
+                                        cfg.head_dim as i32,
+                                        d_params,
+                                        scale,
+                                    ))?;
+                                }
                                 chk(oktin_q4_gemv_dp4a(
                                     ow,
                                     os,
@@ -749,6 +769,60 @@ impl ResidentCudaEngine {
                                     self.d_proj.as_f32_ptr(),
                                     cfg.hidden as i32,
                                     cfg.q_dim as i32,
+                                ))?;
+                            } else {
+                                if let Some((sa, sm, sl, sk)) = split_ptrs {
+                                    chk(oktin_gqa_attention_kv_bf16_splitk_g(
+                                        self.d_q.as_f32_ptr(),
+                                        self.k_caches[i].as_ptr(),
+                                        self.v_caches[i].as_ptr(),
+                                        self.d_attn.as_f32_ptr(),
+                                        sa,
+                                        sm,
+                                        sl,
+                                        cfg.num_heads as i32,
+                                        cfg.num_kv_heads as i32,
+                                        cfg.head_dim as i32,
+                                        d_params,
+                                        scale,
+                                        sk,
+                                    ))?;
+                                } else {
+                                    chk(oktin_gqa_attention_kv_bf16_g(
+                                        self.d_q.as_f32_ptr(),
+                                        self.k_caches[i].as_ptr(),
+                                        self.v_caches[i].as_ptr(),
+                                        self.d_attn.as_f32_ptr(),
+                                        cfg.num_heads as i32,
+                                        cfg.num_kv_heads as i32,
+                                        cfg.head_dim as i32,
+                                        d_params,
+                                        scale,
+                                    ))?;
+                                }
+                                chk(layer.o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    self.d_proj.as_f32_ptr(),
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
+                        } else {
+                            if let Some((sa, sm, sl, sk)) = split_ptrs {
+                                chk(oktin_gqa_attention_kv_bf16_splitk_g(
+                                    self.d_q.as_f32_ptr(),
+                                    self.k_caches[i].as_ptr(),
+                                    self.v_caches[i].as_ptr(),
+                                    self.d_attn.as_f32_ptr(),
+                                    sa,
+                                    sm,
+                                    sl,
+                                    cfg.num_heads as i32,
+                                    cfg.num_kv_heads as i32,
+                                    cfg.head_dim as i32,
+                                    d_params,
+                                    scale,
+                                    sk,
                                 ))?;
                             } else {
                                 chk(oktin_gqa_attention_kv_bf16_g(
@@ -762,25 +836,7 @@ impl ResidentCudaEngine {
                                     d_params,
                                     scale,
                                 ))?;
-                                chk(layer.o_w.gemv(
-                                    self.d_attn.as_f32_ptr(),
-                                    self.d_proj.as_f32_ptr(),
-                                    cfg.hidden as i32,
-                                    cfg.q_dim as i32,
-                                ))?;
                             }
-                        } else {
-                            chk(oktin_gqa_attention_kv_bf16_g(
-                                self.d_q.as_f32_ptr(),
-                                self.k_caches[i].as_ptr(),
-                                self.v_caches[i].as_ptr(),
-                                self.d_attn.as_f32_ptr(),
-                                cfg.num_heads as i32,
-                                cfg.num_kv_heads as i32,
-                                cfg.head_dim as i32,
-                                d_params,
-                                scale,
-                            ))?;
                             if can_dp4a_q {
                                 if let Some((ow, os)) = layer.o_w.q4_ptrs() {
                                     chk(oktin_quantize_q8_g64(
@@ -1551,14 +1607,15 @@ impl ResidentCudaEngine {
         if rc != 0 {
             return Err(CudaError::KernelError(rc));
         }
+        let use_sampling = self.sampling.temperature > 0.0;
         let use_gumbel = self.uses_gpu_gumbel_sampling();
-        if self.sampling.temperature > 0.0 && !use_gumbel && self.pinned_logits.is_null() {
+        if use_sampling && !use_gumbel && self.pinned_logits.is_null() {
             return Err(CudaError::KernelError(-1));
         }
-        if (self.sampling.temperature <= 0.0 || use_gumbel) && self.pinned_tok_out.is_null() {
+        if (!use_sampling || use_gumbel) && self.pinned_tok_out.is_null() {
             return Err(CudaError::KernelError(-1));
         }
-        if self.sampling.temperature > 0.0 && !use_gumbel {
+        if use_sampling && !use_gumbel {
             // SAFETY: stream sync completed and `pinned_logits` is non-null with `cfg.vocab` f32s.
             let logits = unsafe { std::slice::from_raw_parts(self.pinned_logits, self.cfg.vocab) };
             Ok(sample_logits(logits, &self.sampling, &mut self.rng_state))

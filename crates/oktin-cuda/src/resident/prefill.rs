@@ -198,13 +198,17 @@ impl ResidentCudaEngine {
             let mut cur_dev: i32 = 0;
             let mut free_b: usize = 0;
             let mut total_b: usize = 0;
+            // Require >= 4 GiB free VRAM headroom above the 512-token scratch buffer
+            // so BF16 models on 16-24 GiB GPUs (e.g. L4 Qwen3-8B BF16) keep chunk=256
+            // instead of spiking peak VRAM, while Q4 keeps chunk=512.
+            const MIN_FREE_HEADROOM_FOR_512: usize = 4 * 1024 * 1024 * 1024;
             if sm_count >= MIN_SM_FOR_CHUNK_512
                 && unsafe {
                     oktin_cuda_get_device(&mut cur_dev) == 0
                         && oktin_cuda_mem_info_device(cur_dev, &mut free_b, &mut total_b) == 0
                 }
                 && total_b >= MIN_VRAM_FOR_CHUNK_512
-                && free_b >= need_512
+                && free_b >= need_512.saturating_add(MIN_FREE_HEADROOM_FOR_512)
             {
                 512usize
             } else {
@@ -224,14 +228,16 @@ impl ResidentCudaEngine {
         }
         let current_m = self.prefill_scratch.as_ref().map_or(0, |s| s.max_m);
         if current_m < desired_m {
+            // Release the smaller scratch buffer first so old and new allocations
+            // never coexist in VRAM on tight-memory GPUs.
+            self.prefill_scratch = None;
             match PrefillScratch::alloc(cfg, desired_m) {
                 Ok(s) => self.prefill_scratch = Some(s),
                 Err(first_err) => {
-                    // Graceful low-VRAM fallback: step down through smaller chunk sizes while
-                    // keeping any already-allocated scratch buffer if growth fails.
+                    // Graceful low-VRAM fallback: step down through smaller chunk sizes.
                     let mut last_err = first_err;
                     for &fallback_m in &[256usize, 128, 64, 32, 8] {
-                        if fallback_m < desired_m && fallback_m > current_m {
+                        if fallback_m < desired_m {
                             match PrefillScratch::alloc(cfg, fallback_m) {
                                 Ok(s) => {
                                     self.prefill_scratch = Some(s);
