@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_cuda::resident::{DeviceBuf, ResidentCudaEngine, SamplingConfig};
 use oktin_loader::{ModelFormatLoader, SafeTensorsLoader, TensorDtype};
-use oktin_owl::{Result, grid, patches, prompt};
+use oktin_owl::{Result, VisionSpec, grid, prompt};
 use serde_json::{Value, json};
 use std::{
     ffi::c_void,
@@ -15,7 +15,17 @@ use tokenizers::Tokenizer;
 const MODEL: &str = "gui-owl-1.5-8b";
 const LIMIT: usize = 16 * 1024 * 1024;
 
+#[repr(C)]
+struct VisionConfig {
+    width: i32,
+    ff: i32,
+    depth: i32,
+    projection: i32,
+    taps: [i32; 3],
+    flash_from: i32,
+}
 unsafe extern "C" {
+    fn owl_workspace(cfg: *const VisionConfig, h: i32, w: i32) -> usize;
     fn owl_vision(
         weights: *const *mut c_void,
         pixels: *mut c_void,
@@ -23,62 +33,56 @@ unsafe extern "C" {
         w: i32,
         scratch: *mut c_void,
         out: *mut f32,
+        cfg: *const VisionConfig,
     ) -> i32;
 }
 
-struct Tower(Vec<DeviceBuf>);
+struct Tower {
+    weights: Vec<DeviceBuf>,
+    cfg: VisionConfig,
+    work: Option<DeviceBuf>,
+}
 impl Tower {
-    fn load(loader: &SafeTensorsLoader) -> Result<Self> {
+    fn load(loader: &SafeTensorsLoader, spec: VisionSpec) -> Result<Self> {
         let mut weights = Vec::new();
-        let mut add = |name: &str, shape: &[usize]| -> Result<()> {
-            let key = format!("model.visual.{name}");
-            let e = loader
+        for (suffix, shape) in spec.weights() {
+            let key = format!("model.visual.{suffix}");
+            let entry = loader
                 .tensor_entries()
                 .iter()
                 .find(|e| e.name == key)
                 .ok_or_else(|| format!("missing {key}"))?;
-            if e.dtype != TensorDtype::BF16 || e.shape != shape {
-                return Err(format!("invalid {key}: {:?} {:?}", e.shape, e.dtype).into());
+            if entry.dtype != TensorDtype::BF16 || entry.shape != shape {
+                return Err(format!("invalid {key}: {:?} {:?}", entry.shape, entry.dtype).into());
             }
             weights.push(DeviceBuf::upload_bytes(loader.weights_slice(&key)?)?);
-            Ok(())
-        };
-        add("patch_embed.proj.weight", &[1152, 3, 2, 16, 16])?;
-        add("patch_embed.proj.bias", &[1152])?;
-        add("pos_embed.weight", &[2304, 1152])?;
-        let mut pair = |name: &str, out: usize, input: usize| -> Result<()> {
-            let mut shape = vec![out];
-            if input > 0 {
-                shape.push(input)
-            }
-            add(&format!("{name}.weight"), &shape)?;
-            add(&format!("{name}.bias"), &[out])
-        };
-        for layer in 0..27 {
-            for (name, out, input) in [
-                ("norm1", 1152, 0),
-                ("attn.qkv", 3456, 1152),
-                ("attn.proj", 1152, 1152),
-                ("norm2", 1152, 0),
-                ("mlp.linear_fc1", 4304, 1152),
-                ("mlp.linear_fc2", 1152, 4304),
-            ] {
-                pair(&format!("blocks.{layer}.{name}"), out, input)?;
-            }
         }
-        for i in 0..4 {
-            let name = if i == 0 {
-                "merger".into()
-            } else {
-                format!("deepstack_merger_list.{}", i - 1)
-            };
-            pair(&format!("{name}.norm"), if i == 0 { 1152 } else { 4608 }, 0)?;
-            pair(&format!("{name}.linear_fc1"), 4608, 4608)?;
-            pair(&format!("{name}.linear_fc2"), 4096, 4608)?;
+        let flash_from =
+            std::env::var("OKTIN_VL_FLASH_FROM").map_or(Ok(0), |s| s.parse::<usize>())?;
+        if flash_from > spec.depth {
+            return Err("invalid flash layer".into());
         }
-        Ok(Self(weights))
+        let cfg = VisionConfig {
+            width: spec.width as i32,
+            ff: spec.ff as i32,
+            depth: spec.depth as i32,
+            projection: spec.projection as i32,
+            taps: spec.taps.map(|i| i as i32),
+            flash_from: flash_from as i32,
+        };
+        eprintln!(
+            "Qwen3-VL: D{}, depth {}, fused from layer {}",
+            spec.head_dim(),
+            spec.depth,
+            flash_from
+        );
+        Ok(Self {
+            weights,
+            cfg,
+            work: None,
+        })
     }
-    fn encode(&self, bytes: &[u8]) -> Result<(DeviceBuf, usize, usize)> {
+    fn encode(&mut self, bytes: &[u8]) -> Result<(DeviceBuf, usize, usize)> {
         let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let (width, height) = reader.into_dimensions()?;
         let (h, w) = grid(width, height)?;
@@ -89,13 +93,18 @@ impl Tower {
             (h * 32) as u32,
             image::imageops::FilterType::CatmullRom,
         );
-        let px = DeviceBuf::upload_bytes(&patches(&rgb))?;
-        let n = (4 * h * w).next_multiple_of(64);
-        let work = DeviceBuf::alloc(2 * n * (2 * 1152 + 4304 + 3 * 16 * 80 + n + 80))?;
-        let out = DeviceBuf::alloc(4 * 4 * h * w * 4096)?;
-        let pointers: Vec<_> = self.0.iter().map(DeviceBuf::as_ptr).collect();
-        // Each entry's dtype and shape were checked at upload. The scratch arena
-        // covers x, normalized input, MLP, packed QKV, one score matrix and context.
+        let px = DeviceBuf::upload_bytes(rgb.as_raw())?;
+        // Workspace sizing and slicing share the same CUDA layout.
+        let bytes = unsafe { owl_workspace(&self.cfg, h as i32, w as i32) };
+        if self.work.as_ref().is_none_or(|b| b.bytes() < bytes) {
+            self.work = None;
+            self.work = Some(DeviceBuf::alloc(bytes)?);
+        }
+        let work = self.work.as_ref().ok_or("missing visual workspace")?;
+        let out = DeviceBuf::alloc(4 * 4 * h * w * self.cfg.projection as usize)?;
+        let pointers: Vec<_> = self.weights.iter().map(DeviceBuf::as_ptr).collect();
+        // Dtypes and shapes were checked before upload. All allocations
+        // remain alive until owl_vision synchronizes the device.
         let rc = unsafe {
             owl_vision(
                 pointers.as_ptr(),
@@ -104,6 +113,7 @@ impl Tower {
                 w as i32,
                 work.as_ptr(),
                 out.as_f32_ptr(),
+                &self.cfg,
             )
         };
         if rc != 0 {
@@ -113,6 +123,7 @@ impl Tower {
     }
 }
 struct Owl {
+    model_id: String,
     tok: Tokenizer,
     pieces: Vec<(u32, String)>,
     tower: Tower,
@@ -123,21 +134,30 @@ struct Owl {
 impl Owl {
     fn load(root: &Path) -> Result<Self> {
         let tok = Tokenizer::from_file(root.join("tokenizer.json"))?;
-        let loader = SafeTensorsLoader::open_qwen3_vl(&root.join("model.safetensors.index.json"))?;
+        let config: Value = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
+        let spec = VisionSpec::parse(&config["vision_config"])?;
+        let index = root.join("model.safetensors.index.json");
+        let path = if index.is_file() {
+            index
+        } else {
+            root.join("model.safetensors")
+        };
+        let loader = SafeTensorsLoader::open_qwen3_vl(&path)?;
         let meta = loader.metadata();
-        if meta.hidden_size != 4096
-            || meta.layer_count != 36
-            || meta.vocab_size != 151936
+        let rope = &config["text_config"]["rope_scaling"];
+        if meta.hidden_size as usize != spec.projection
             || meta.head_dim != Some(128)
-            || meta.num_attention_heads != 32
-            || meta.num_key_value_heads != 8
+            || rope["mrope_interleaved"] != true
+            || rope["mrope_section"] != json!([24, 20, 20])
             || tok.token_to_id("<|image_pad|>") != Some(151655)
+            || tok.token_to_id("<|im_end|>") != Some(151645)
+            || meta.vocab_size <= 151655
         {
-            return Err("expected Qwen3-VL-8B".into());
+            return Err("unsupported Qwen3-VL decoder layout or token IDs".into());
         }
         let revision = std::env::var("OKTIN_OWL_REVISION").ok();
         let cache = oktin_owl::cache_tag(revision.as_deref())?;
-        let tower = Tower::load(&loader)?;
+        let tower = Tower::load(&loader, spec)?;
         let mut decoder = oktin_daemon::cuda_loader::load_resident_cuda_with_options(
             &loader,
             16384,
@@ -163,6 +183,7 @@ impl Owl {
             .collect();
         pieces.sort_unstable_by_key(|(id, _)| *id);
         Ok(Self {
+            model_id: std::env::var("OKTIN_MODEL_ID").unwrap_or_else(|_| MODEL.into()),
             pieces,
             tok,
             tower,
@@ -177,7 +198,8 @@ impl Owl {
         after: &str,
         raw: &str,
         limit: usize,
-    ) -> Result<(u32, usize, usize, bool)> {
+    ) -> Result<(u32, usize, usize, bool, f64)> {
+        let visual = Instant::now();
         let image = STANDARD.decode(raw)?;
         let cached = self.frame.as_ref().is_some_and(|(v, ..)| v == &image);
         if !cached {
@@ -186,6 +208,7 @@ impl Owl {
             let (features, h, w) = self.tower.encode(&image)?;
             self.frame = Some((image, features, h, w));
         }
+        let vision_ms = visual.elapsed().as_secs_f64() * 1000.;
         let (_, features, h, w) = self.frame.as_ref().unwrap();
         let mut ids = self.tok.encode(before, false)?.get_ids().to_vec();
         let first = ids.len();
@@ -202,20 +225,20 @@ impl Owl {
             .prefill_qwen3_vl(&ids, first, *h, *w, features, reuse)?;
         self.prefix = Some(ids[..first].to_vec());
 
-        Ok((next, ids.len(), cache_n, cached))
+        Ok((next, ids.len(), cache_n, cached, vision_ms))
     }
     fn complete(&mut self, req: &Value) -> Result<Value> {
         let (before, after, raw) = prompt(req)?;
         let start = Instant::now();
         let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
 
-        let (answer, prompt_tokens, completion_tokens, cache_n, cached, end, ms) =
+        let (answer, prompt_tokens, completion_tokens, cache_n, cached, end, ms, vision_ms) =
             if let Some(raw) = raw {
-                let (next, count, cache_n, cached) =
+                let (next, count, cache_n, cached, vision_ms) =
                     self.prefill_image(before, &after, raw, limit)?;
                 let (text, generated, end, ms) =
                     self.decode_image(req, &after, limit, next, count)?;
-                (text, count, generated, cache_n, cached, end, ms)
+                (text, count, generated, cache_n, cached, end, ms, vision_ms)
             } else {
                 self.prefix = None;
                 self.decoder.clear_kv();
@@ -247,14 +270,15 @@ impl Owl {
                     false,
                     end,
                     decode.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.),
+                    0.,
                 )
             };
-        let prefill_ms = start.elapsed().as_secs_f64() * 1000. - ms;
+        let prefill_ms = start.elapsed().as_secs_f64() * 1000. - ms - vision_ms;
         Ok(json!({
-            "id":"chatcmpl-owl","object":"chat.completion","model":MODEL,
+            "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":end}],
             "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens},
-            "timings":{"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_cached":cached,"cache_n":cache_n}
+            "timings":{"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"vision_cached":cached,"cache_n":cache_n}
         }))
     }
     fn decode_image(
@@ -321,7 +345,7 @@ impl Owl {
         match (r.method().as_str(), r.url()) {
             ("GET", "/health") => Ok(json!({"status":"ok","engine":"oktin-owl"})),
             ("GET", "/v1/models") => {
-                Ok(json!({"object":"list","data":[{"id":MODEL,"object":"model"}]}))
+                Ok(json!({"object":"list","data":[{"id":self.model_id,"object":"model"}]}))
             }
             ("POST", "/v1/chat/completions") => {
                 let mut buf = Vec::new();

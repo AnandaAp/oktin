@@ -153,7 +153,8 @@ impl ResidentCudaEngine {
         reuse_image_prefix: bool,
     ) -> Result<u32, CudaError> {
         if self.cfg.head_dim != 128
-            || self.cfg.hidden != 4096
+            || self.cfg.hidden == 0
+            || self.cfg.hidden > 16384
             || self.kv_quant != oktin_protocol::KvMode::Bf16
             || self.cpu_layer_count() != 0
             || tokens.len() >= self.cfg.max_seq
