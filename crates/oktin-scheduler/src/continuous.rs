@@ -35,9 +35,15 @@ impl ContinuousSeq {
         self.prompt_tokens.saturating_add(self.generated_tokens)
     }
 
-    /// Number of prompt tokens not yet cached or scheduled.
+    /// Total tokens that must be prefilled before decode resumes
+    /// (`prompt_tokens + generated_tokens` after a preemption).
+    pub fn prefill_target_tokens(&self) -> usize {
+        self.prompt_tokens.saturating_add(self.generated_tokens)
+    }
+
+    /// Number of prompt (plus previously generated, if preempted) tokens not yet cached or scheduled.
     pub fn remaining_prefill_tokens(&self) -> usize {
-        self.prompt_tokens.saturating_sub(
+        self.prefill_target_tokens().saturating_sub(
             self.num_cached_tokens
                 .saturating_add(self.num_scheduled_tokens),
         )
@@ -225,7 +231,7 @@ impl ContinuousScheduler {
             let prefill_done = seq
                 .num_cached_tokens
                 .saturating_add(seq.num_scheduled_tokens)
-                >= seq.prompt_tokens;
+                >= seq.prefill_target_tokens();
 
             if prefill_done {
                 let mut completed_prefill = self
@@ -324,7 +330,7 @@ impl ContinuousScheduler {
                     seq.generated_tokens = seq.generated_tokens.saturating_add(num_tokens);
                 }
                 let hit_max = seq.generated_tokens >= seq.max_new_tokens
-                    && seq.num_cached_tokens >= seq.prompt_tokens;
+                    && seq.num_cached_tokens >= seq.prefill_target_tokens();
                 if hit_eos || hit_max {
                     let mut done = self.running.remove(pos);
                     self.free_kv_blocks += done.allocated_blocks;
@@ -341,7 +347,7 @@ impl ContinuousScheduler {
                     seq.generated_tokens = seq.generated_tokens.saturating_add(num_tokens);
                 }
                 let hit_max = seq.generated_tokens >= seq.max_new_tokens
-                    && seq.num_cached_tokens >= seq.prompt_tokens;
+                    && seq.num_cached_tokens >= seq.prefill_target_tokens();
                 if hit_eos || hit_max {
                     let mut done = self.waiting.remove(pos).expect("position existed above");
                     self.free_kv_blocks += done.allocated_blocks;
@@ -425,7 +431,8 @@ mod tests {
             status: SequenceStatus::Waiting,
         };
         assert_eq!(seq.total_tokens(), 55);
-        assert_eq!(seq.remaining_prefill_tokens(), 20);
+        assert_eq!(seq.prefill_target_tokens(), 55);
+        assert_eq!(seq.remaining_prefill_tokens(), 25);
         assert_eq!(seq.needed_blocks(16), 4);
         assert_eq!(seq.needed_blocks(0), 55);
     }
@@ -682,5 +689,45 @@ mod tests {
         assert!(sched.is_finished());
         assert_eq!(sched.stats().free_kv_blocks, 16);
         assert_eq!(sched.stats().total_completed, 2);
+    }
+
+    #[test]
+    fn preempted_seq_recomputes_prompt_plus_generated_tokens() {
+        let mut sched = ContinuousScheduler::new(cfg(2, 32, 4, 2, 4));
+        sched.add_sequence(1, 4, 6).expect("add seq 1");
+        sched.add_sequence(2, 4, 6).expect("add seq 2");
+
+        let p = sched.schedule_step().expect("prefill");
+        assert!(p.is_prefill);
+        assert_eq!(p.seq_ids, vec![1, 2]);
+        assert!(sched.postprocess_step(&p, &[]).is_empty());
+
+        // Decode step 1 crosses block boundary for seq 1, preempting seq 2 (LIFO).
+        let d1 = sched.schedule_step().expect("decode 1");
+        assert!(!d1.is_prefill);
+        assert_eq!(d1.seq_ids, vec![1]);
+        assert_eq!(sched.stats().total_preemptions, 1);
+        assert!(sched.postprocess_step(&d1, &[]).is_empty());
+
+        let s2 = sched.waiting.front().expect("preempted seq 2");
+        assert_eq!(s2.seq_id, 2);
+        assert_eq!(s2.prefill_target_tokens(), 4);
+
+        let mut seq = ContinuousSeq {
+            seq_id: 99,
+            prompt_tokens: 4,
+            max_new_tokens: 10,
+            num_cached_tokens: 0,
+            num_scheduled_tokens: 0,
+            generated_tokens: 3,
+            allocated_blocks: 0,
+            status: SequenceStatus::Waiting,
+        };
+        assert_eq!(seq.prefill_target_tokens(), 7);
+        assert_eq!(seq.remaining_prefill_tokens(), 7);
+        seq.num_cached_tokens = 4;
+        assert_eq!(seq.remaining_prefill_tokens(), 3);
+        seq.num_scheduled_tokens = 3;
+        assert_eq!(seq.remaining_prefill_tokens(), 0);
     }
 }

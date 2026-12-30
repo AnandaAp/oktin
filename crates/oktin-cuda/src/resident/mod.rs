@@ -165,6 +165,7 @@ pub struct ResidentCudaEngine {
     cuda_graph_head: *mut c_void,
     cuda_graph_head_exec: *mut c_void,
     use_cuda_graph: bool,
+    graph_buckets: graph_buckets::BatchedGraphBucketRegistry,
     pub cached_tokens: Vec<u32>,
     host_logits_scratch: Vec<f32>,
     host_hidden_scratch: Vec<f32>,
@@ -437,6 +438,10 @@ impl ResidentCudaEngine {
             cuda_graph_head: std::ptr::null_mut(),
             cuda_graph_head_exec: std::ptr::null_mut(),
             use_cuda_graph: std::env::var_os("OKTIN_NO_CUDA_GRAPH").is_none(),
+            graph_buckets: graph_buckets::BatchedGraphBucketRegistry::new(
+                graph_buckets::GraphBucketPlan::default_plan(),
+                cfg.hidden.saturating_mul(std::mem::size_of::<f32>()),
+            ),
             cfg: cfg.clone(),
             embed_w,
             final_norm_w,

@@ -65,6 +65,9 @@ pub struct ResidentPrefixPlan {
 /// (`RadixPrefixTree` + `KvCacheManager`) into resident CPU and CUDA engines.
 pub struct ResidentPrefixBridge {
     kv: oktin_kv::KvCacheManager,
+    paged: oktin_kv::paged::PagedKvAllocator,
+    active_paged_table: oktin_kv::paged::PagedBlockTable,
+    block_cache: oktin_kv::block_hash::BlockPrefixCache,
     active_session: Option<u64>,
     active_blocks: Vec<(u64, u64)>,
     max_radix_tokens: usize,
@@ -79,17 +82,31 @@ impl Default for ResidentPrefixBridge {
 
 impl ResidentPrefixBridge {
     pub fn new(block_size: usize, max_radix_tokens: usize) -> Self {
+        let bsz = block_size.max(1);
+        let max_rad = max_radix_tokens.max(bsz);
+        let max_blocks = (max_rad / bsz).max(1);
         Self {
             kv: oktin_kv::KvCacheManager::new(
-                block_size.max(1),
+                bsz,
                 oktin_kv::KvQuantization::F32,
                 16 * 1024 * 1024,
                 16 * 1024 * 1024,
                 None,
             ),
+            paged: oktin_kv::paged::PagedKvAllocator::new(max_blocks, bsz),
+            active_paged_table: oktin_kv::paged::PagedBlockTable {
+                block_ids: Vec::new(),
+                total_tokens: 0,
+            },
+            block_cache: oktin_kv::block_hash::BlockPrefixCache::new(
+                bsz,
+                max_blocks,
+                false,
+                oktin_kv::process_boot_nonce(),
+            ),
             active_session: None,
             active_blocks: Vec::new(),
-            max_radix_tokens: max_radix_tokens.max(block_size.max(1)),
+            max_radix_tokens: max_rad,
             epoch: 0,
         }
     }
@@ -110,12 +127,15 @@ impl ResidentPrefixBridge {
         tokens: &[u32],
     ) -> ResidentPrefixPlan {
         if !Self::is_enabled(zdr) {
+            self.block_cache.set_enabled(false);
             self.clear_all();
             return ResidentPrefixPlan {
                 epoch: self.epoch,
                 ..Default::default()
             };
         }
+        self.block_cache.set_enabled(true);
+        let _block_match = self.block_cache.lookup_prefix(session_key, tokens);
         let block_sz = self.kv.block_size();
         let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
         if self.active_session != Some(session_key) {
@@ -165,8 +185,12 @@ impl ResidentPrefixBridge {
         tokens: &[u32],
     ) {
         if !Self::is_enabled(zdr) || self.epoch != expected_epoch {
+            if !Self::is_enabled(zdr) {
+                self.block_cache.set_enabled(false);
+            }
             return;
         }
+        self.block_cache.set_enabled(true);
         let block_sz = self.kv.block_size();
         let new_blocks = self.kv.prefix_block_hashes_128(session_key, tokens);
         for (idx, &(key, tok_count)) in new_blocks.iter().enumerate() {
@@ -179,6 +203,23 @@ impl ResidentPrefixBridge {
                 .radix_insert_for_session(session_key, &tokens[..end], key.0);
         }
         let _ = self.kv.radix_evict_to_budget(self.max_radix_tokens);
+        self.paged.deallocate(&mut self.active_paged_table, false);
+        if let Ok(table) = self.paged.allocate_seq(tokens.len()) {
+            let mut prefix_hash = None;
+            for (idx, &block_id) in table.block_ids.iter().enumerate() {
+                let start = idx * block_sz;
+                let end = start + block_sz;
+                if end <= tokens.len() {
+                    prefix_hash = self.block_cache.register_block(
+                        prefix_hash,
+                        session_key,
+                        &tokens[start..end],
+                        block_id,
+                    );
+                }
+            }
+            self.active_paged_table = table;
+        }
         self.active_session = Some(session_key);
         self.active_blocks = new_blocks.into_iter().map(|(k, _)| k).collect();
     }
@@ -194,9 +235,11 @@ impl ResidentPrefixBridge {
     pub fn invalidate_session(&mut self, session_key: u64) {
         self.epoch = self.epoch.wrapping_add(1);
         let _ = self.kv.radix_invalidate_session(session_key);
+        let _ = self.block_cache.invalidate_session(session_key);
         if self.active_session == Some(session_key) {
             let stale = std::mem::take(&mut self.active_blocks);
             let _ = self.kv.tombstone_blocks(&stale);
+            self.paged.deallocate(&mut self.active_paged_table, true);
             self.active_session = None;
         }
     }
@@ -208,11 +251,22 @@ impl ResidentPrefixBridge {
         self.epoch = self.epoch.wrapping_add(1);
         self.active_session = None;
         self.active_blocks.clear();
+        self.block_cache.set_enabled(false);
+        self.block_cache.purge_all();
+        self.paged.deallocate(&mut self.active_paged_table, true);
         let _ = self.kv.tombstone_all();
     }
 
     pub fn cached_radix_tokens(&self) -> usize {
         self.kv.radix_cached_tokens()
+    }
+
+    pub fn paged_stats(&self) -> oktin_kv::paged::PagedKvStats {
+        self.paged.stats()
+    }
+
+    pub fn block_prefix_stats(&self) -> oktin_kv::block_hash::BlockPrefixStats {
+        self.block_cache.stats()
     }
 }
 
@@ -237,6 +291,7 @@ pub struct DaemonState {
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub batch_scheduler: BatchScheduler,
+    pub continuous_scheduler: Mutex<oktin_scheduler::continuous::ContinuousScheduler>,
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
@@ -313,6 +368,17 @@ impl DaemonState {
             live_trim_level: AtomicU8::new(initial_plan.trim_level.as_u8()),
             active_requests: Mutex::new(HashMap::new()),
             batch_scheduler: BatchScheduler::new(max_concurrent, 32),
+            continuous_scheduler: Mutex::new(
+                oktin_scheduler::continuous::ContinuousScheduler::new(
+                    oktin_scheduler::continuous::ContinuousSchedulerConfig {
+                        max_num_seqs: max_concurrent,
+                        max_num_batched_tokens: 2048,
+                        max_queue_depth: 32,
+                        total_kv_blocks: 256,
+                        block_size: 16,
+                    },
+                ),
+            ),
             profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
@@ -1543,6 +1609,13 @@ mod pid_tests {
             assert!(rp.cached_radix_tokens() > 0);
         }
         state.set_zdr_policy(strict);
+        {
+            let rp = state.resident_prefix.lock().unwrap();
+            assert_eq!(rp.cached_radix_tokens(), 0);
+            assert!(!rp.block_prefix_stats().enabled);
+            assert_eq!(rp.block_prefix_stats().cached_blocks, 0);
+            assert_eq!(rp.paged_stats().used_blocks, 0);
+        }
         assert_eq!(
             state.resident_prefix.lock().unwrap().cached_radix_tokens(),
             0

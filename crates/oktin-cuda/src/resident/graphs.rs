@@ -1025,6 +1025,9 @@ impl ResidentCudaEngine {
                     graph_slot,
                     exec_slot,
                 ))?;
+                if !use_splitk {
+                    self.graph_buckets.record_captured(1);
+                }
             } else {
                 if !self.layers.is_empty() {
                     chk(oktin_add_inplace_f32(
@@ -1047,6 +1050,9 @@ impl ResidentCudaEngine {
                     graph_slot,
                     exec_slot,
                 ))?;
+                if !use_splitk {
+                    self.graph_buckets.record_captured(1);
+                }
             }
         }
         Ok(())
@@ -1208,6 +1214,7 @@ impl ResidentCudaEngine {
             }
             return Ok(0);
         }
+        self.graph_buckets.record_replay(1);
         let win = self.repetition_window.min(128);
         let mut recent_buf = [u32::MAX; 128];
         if self.repetition_penalty > 1.0 && !self.cached_tokens.is_empty() && win > 0 {
