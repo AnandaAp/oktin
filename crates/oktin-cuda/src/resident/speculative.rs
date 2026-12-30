@@ -283,6 +283,9 @@ impl ResidentCudaEngine {
                             q_norm_ptr,
                             k_norm_ptr,
                             cfg.rms_eps,
+                            0,
+                            0,
+                            0,
                         ))?;
                         if start_pos + m >= 128 && cfg.head_dim <= 256 {
                             chk(oktin_gqa_attention_kv_bf16_flash_batch(

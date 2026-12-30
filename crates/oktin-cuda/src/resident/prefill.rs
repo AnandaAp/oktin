@@ -30,7 +30,7 @@ impl ResidentCudaEngine {
         start_pos: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<u32>, CudaError> {
-        self.prefill_batch_gpu_inner(tokens, start_pos, is_cancelled, None)
+        self.prefill_batch_gpu_inner(tokens, start_pos, is_cancelled, None, None)
     }
 
     /// Runs a full GPU/Hybrid forward pass and returns final-normed hidden states `[tokens.len(), hidden]`.
@@ -44,7 +44,8 @@ impl ResidentCudaEngine {
         self.ensure_kv_allocated()?;
         self.clear_kv();
         let mut out_hidden = Vec::with_capacity(tokens.len().saturating_mul(self.cfg.hidden));
-        let res = self.prefill_batch_gpu_inner(tokens, 0, &mut || false, Some(&mut out_hidden));
+        let res =
+            self.prefill_batch_gpu_inner(tokens, 0, &mut || false, Some(&mut out_hidden), None);
         oktin_protocol::zeroize_f32(&mut self.host_hidden_scratch);
         self.clear_kv();
         res?;
@@ -141,14 +142,61 @@ impl ResidentCudaEngine {
         result
     }
 
+    /// Qwen3-VL image plane followed by three DeepStack planes, all FP32.
+    pub fn prefill_qwen3_vl(
+        &mut self,
+        tokens: &[u32],
+        image_start: usize,
+        gh: usize,
+        gw: usize,
+        planes: &DeviceBuf,
+        reuse_image_prefix: bool,
+    ) -> Result<u32, CudaError> {
+        if self.cfg.head_dim != 128
+            || self.cfg.hidden != 4096
+            || self.kv_quant != oktin_protocol::KvMode::Bf16
+            || self.cpu_layer_count() != 0
+            || tokens.len() >= self.cfg.max_seq
+            || gh == 0
+            || gw == 0
+            || gh > 512
+            || gw > 512
+            || gh * gw > 4096
+            || image_start > tokens.len()
+            || image_start + gh * gw >= tokens.len()
+            || planes.bytes() != 4 * gh * gw * self.cfg.hidden * 4
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        // A cache hit is valid only for identical frame bytes and prefix IDs.
+        // Never skip the visual pass after a KV trim.
+        let skip = if reuse_image_prefix && self.k_caches.len() == self.layers.len() {
+            image_start + gh * gw
+        } else {
+            0
+        };
+        self.ensure_kv_allocated()?;
+        self.clear_kv();
+        self.prefill_batch_gpu_inner(
+            &tokens[skip..],
+            skip,
+            &mut || false,
+            None,
+            Some((image_start, gh, gw, planes)),
+        )?
+        .ok_or(CudaError::KernelError(-1))
+    }
+
     fn prefill_batch_gpu_inner(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
         is_cancelled: &mut dyn FnMut() -> bool,
         mut hidden_sink: Option<&mut Vec<f32>>,
+        image: Option<(usize, usize, usize, &DeviceBuf)>,
     ) -> Result<Option<u32>, CudaError> {
         const PREFILL_CHUNK: usize = 256;
+        let (img_start, gh, gw) = image.map_or((0, 0, 0), |(a, b, c, _)| (a, b, c));
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())
@@ -331,6 +379,22 @@ impl ResidentCudaEngine {
                     if i > 0 && is_cancelled() {
                         let _ = oktin_cuda_synchronize();
                         return Ok(None);
+                    }
+                    if let Some((_, _, _, planes)) = image
+                        && i < 4
+                    {
+                        let lo = cur_pos.max(img_start);
+                        let hi = (cur_pos + m).min(img_start + gh * gw);
+                        if hi > lo {
+                            chk(oktin_visual_merge(
+                                b_hidden.as_f32_ptr().add((lo - cur_pos) * cfg.hidden),
+                                planes
+                                    .as_f32_ptr()
+                                    .add((i * gh * gw + lo - img_start) * cfg.hidden),
+                                ((hi - lo) * cfg.hidden) as i32,
+                                i as i32,
+                            ))?;
+                        }
                     }
                     let prev_proj = if i == 0 {
                         std::ptr::null()
@@ -521,6 +585,9 @@ impl ResidentCudaEngine {
                                 q_norm_ptr,
                                 k_norm_ptr,
                                 cfg.rms_eps,
+                                img_start as i32,
+                                gh as i32,
+                                gw as i32,
                             ))?;
                             if cur_pos + m >= 128 && cfg.head_dim <= 256 {
                                 chk(oktin_gqa_attention_kv_bf16_flash_batch(

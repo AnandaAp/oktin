@@ -1,0 +1,120 @@
+use serde_json::Value;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub fn grid(width: u32, height: u32) -> Result<(usize, usize)> {
+    if width.min(height) < 16
+        || u64::from(width) * u64::from(height) > 16777216
+        || width.max(height) > 32 * width.min(height)
+    {
+        return Err("invalid image dimensions".into());
+    }
+    let ratio = width as f64 / height as f64;
+    let h = (2048. / ratio).sqrt().round() as usize;
+    let w = (2048. * ratio).sqrt().round() as usize;
+    Ok((h, w))
+}
+pub fn patches(img: &image::RgbImage) -> Vec<u8> {
+    let mut data = Vec::with_capacity(img.as_raw().len() * 2);
+    for y in (0..img.height()).step_by(32) {
+        for x in (0..img.width()).step_by(32) {
+            for dy in [0, 16] {
+                for dx in [0, 16] {
+                    for c in 0..3 {
+                        for _ in 0..2 {
+                            for py in 0..16 {
+                                for px in 0..16 {
+                                    data.push(img.get_pixel(x + dx + px, y + dy + py)[c]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    data
+}
+pub fn prompt(req: &Value) -> Result<(String, String, &str)> {
+    let mut frame = None;
+    let mut pre = String::new();
+    let mut text = String::new();
+    for msg in req["messages"].as_array().ok_or("missing messages")? {
+        let role = msg["role"].as_str().ok_or("missing role")?;
+        if !matches!(role, "user" | "system" | "assistant") {
+            return Err("invalid role".into());
+        }
+        text.push_str(&format!("<|im_start|>{role}\n"));
+        append_content(msg, &mut text, &mut pre, &mut frame)?;
+        text.push_str("<|im_end|>\n");
+    }
+    text.push_str("<|im_start|>assistant\n");
+    Ok((pre, text, frame.ok_or("missing screenshot")?))
+}
+#[cfg(test)]
+mod tests;
+
+/// Only the two output contracts used by owl-point are supported.
+pub fn checked_text(grammar: Option<&str>, text: String) -> Result<String> {
+    match grammar {
+        None => Ok(text),
+        Some(r#"root ::= "yes" | "no""#) => {
+            let answer = text.trim().trim_end_matches('.').to_ascii_lowercase();
+            if matches!(answer.as_str(), "yes" | "no") {
+                Ok(answer)
+            } else {
+                Err("invalid visibility response".into())
+            }
+        }
+        Some(g) if g.contains("point_2d") => checked_point(&text),
+        _ => Err("unsupported grammar".into()),
+    }
+}
+fn checked_point(text: &str) -> Result<String> {
+    let mut obj = serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .next()
+        .ok_or("empty point")??;
+    if obj.is_array() {
+        obj = serde_json::json!({"point_2d":obj});
+    }
+    let point = obj.get("point_2d").ok_or("missing point")?;
+    if obj.as_object().is_none_or(|o| o.len() != 1) {
+        return Err("unexpected keys".into());
+    }
+    if !point.is_null() {
+        let xy = point.as_array().ok_or("expected array")?;
+        if xy.len() != 2 || !xy.iter().all(|v| v.as_u64().is_some_and(|x| x <= 1000)) {
+            return Err("invalid coordinates".into());
+        }
+    }
+    Ok(obj.to_string())
+}
+fn append_content<'a>(
+    msg: &'a Value,
+    text: &mut String,
+    pre: &mut String,
+    frame: &mut Option<&'a str>,
+) -> Result<()> {
+    if let Some(s) = msg["content"].as_str() {
+        text.push_str(s)
+    } else {
+        for item in msg["content"].as_array().ok_or("invalid content")? {
+            match item["type"].as_str() {
+                Some("text") => text.push_str(item["text"].as_str().ok_or("invalid text")?),
+                Some("image_url") if frame.is_none() => {
+                    let url = item["image_url"]["url"].as_str().unwrap_or_default();
+                    *frame = Some(
+                        url.strip_prefix("data:image/png;base64,")
+                            .or_else(|| url.strip_prefix("data:image/jpeg;base64,"))
+                            .ok_or("expected inline PNG or JPEG")?,
+                    );
+                    text.push_str("<|vision_start|>");
+                    *pre = std::mem::take(text);
+                    text.push_str("<|vision_end|>");
+                }
+                _ => return Err("expected text and one screenshot".into()),
+            }
+        }
+    }
+    Ok(())
+}

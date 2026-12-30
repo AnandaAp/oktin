@@ -309,6 +309,12 @@ unsafe extern "C" {
         batch_m: i32,
         dim: i32,
     ) -> i32;
+    pub(super) fn oktin_visual_merge(
+        hidden: *mut f32,
+        image: *const f32,
+        count: i32,
+        add: i32,
+    ) -> i32;
     pub(super) fn oktin_rope_kv_append_batch(
         d_q: *mut f32,
         d_k: *mut f32,
@@ -325,6 +331,9 @@ unsafe extern "C" {
         d_q_norm_w: *const c_void,
         d_k_norm_w: *const c_void,
         rms_eps: f32,
+        image_start: i32,
+        gh: i32,
+        gw: i32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_bf16_batch(
         d_q: *const f32,

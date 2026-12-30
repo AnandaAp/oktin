@@ -1,0 +1,19 @@
+FROM rust:1.101-slim-bookworm AS rust
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH OKTIN_CUDA_ARCH=sm_86
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY sidecars/oktin-edge ./sidecars/oktin-edge
+COPY sidecars/oktin-owl/Cargo.* sidecars/oktin-owl/build.rs sidecars/oktin-owl/vision.cu ./sidecars/oktin-owl/
+COPY sidecars/oktin-owl/src ./sidecars/oktin-owl/src
+RUN cargo build --locked --release --features cuda --manifest-path sidecars/oktin-owl/Cargo.toml
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+COPY --from=build /src/sidecars/oktin-owl/target/release/oktin-owl /usr/local/bin/oktin-owl
+ENV HOME=/tmp
+USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=4 CMD ["/usr/local/bin/oktin-owl","--health"]
+ENTRYPOINT ["/usr/local/bin/oktin-owl"]
