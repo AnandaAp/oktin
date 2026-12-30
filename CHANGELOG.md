@@ -4,6 +4,19 @@ All notable changes to Oktin are documented here, separated into **Added** (new 
 
 ## [Unreleased]
 
+## [0.1.4.4] - 2026-12-31
+
+### Added
+
+- **Vulkan `DEVICE_LOCAL` staging & dedicated compute queue (thanks `scarsaiyan` on `r/IntelArc`):** Added `create_device_buffer_staged()` (host-visible staging buffer + `vkCmdCopyBuffer` into `DEVICE_LOCAL` VRAM, working with ReBAR on or off with host-coherent fallback) and switched `upload_q4_weight()` to use it; preferred dedicated compute-only queue families (no `GRAPHICS` bit, e.g. `qfam[1]` on Intel Arc A750).
+- **Live Vulkan parity in `oktin parity --all-backends`:** Added `oktin_vulkan::run_live_vulkan_parity()` (`vulkan_q4_g64_gemv` and `vulkan_rmsnorm_f32`) and wired it into `oktin parity --all-backends` instead of only printing `vulkan=compiled`.
+
+### Fixed
+
+- **`oktin doctor --reprobe` JSON & Vulkan GPU reporting:** Stopped the `cpu_bw_probe` info line from printing before stdout JSON in `--json` mode, populated `gpu.available` / `gpu.name` / `gpu.sm` (`vulkan-<api>`) / `gpus[]` when a Vulkan GPU is detected without CUDA/ROCm, and updated `gpu_backend_status` to recognize `--features vulkan` and Vulkan devices.
+- *Binary sizes:* **`1,376,448 B` (`1.31 MiB`)** CPU-only · **`1,887,992 B` (`1.80 MiB`)** CUDA+NVRTC · **`505,888 B` (`0.48 MiB`)** `oktin-edge`.
+- *SemVer note:* `Cargo.toml` crate version remains `0.1.4` because Cargo/SemVer requires three-component versions (`MAJOR.MINOR.PATCH`); `v0.1.4.4` is the patch release tag.
+
 ## [0.1.4.3] - 2026-12-31
 
 ### Added

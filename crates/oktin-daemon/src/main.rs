@@ -1776,20 +1776,13 @@ fn main() {
                 );
                 let cache_path = oktin_hw::microprobe::default_hw_profile_cache_path();
                 let _ = oktin_hw::microprobe::save_microprobe_cache(&cache_path, "local", &caps);
-                if let Some(bw) = caps.measured_bw_cpu_gbs {
-                    if args[1..].iter().any(|a| a == "--json") {
-                        oktin_protocol::oktin_log!(
-                            oktin_protocol::LogLevel::Info,
-                            "oktin-daemon",
-                            "cpu_bw_probe",
-                            "CPU stream bandwidth: {bw:.2} GB/s"
-                        );
-                    } else {
-                        println!(
-                            "[probe] CPU stream bandwidth: {bw:.2} GB/s (cached at {})",
-                            cache_path.display()
-                        );
-                    }
+                if let Some(bw) = caps.measured_bw_cpu_gbs
+                    && !args[1..].iter().any(|a| a == "--json")
+                {
+                    println!(
+                        "[probe] CPU stream bandwidth: {bw:.2} GB/s (cached at {})",
+                        cache_path.display()
+                    );
                 }
             }
             cmd_doctor();
