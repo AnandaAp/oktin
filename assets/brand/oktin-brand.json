@@ -4,16 +4,16 @@
   "mascot": "Minimalist flat 2D pangolin (trenggiling) with Rust-orange & amber scales",
   "colors": {
     "primary": "#F97316",
-    "primary_hover": "#EA580C",
+    "primary_text_light": "#C2410C",
     "secondary": "#FDBA74",
-    "outline": "#111318",
-    "surface_light": "#FAF8F5",
-    "surface_dark": "#0B0D10",
-    "surface_dark_alt": "#111318",
-    "border_dark": "#232832",
-    "text_dark": "#FAF8F5",
-    "text_muted_dark": "#A3ADB8",
-    "ok": "#10B981"
+    "outline": "#1C1917",
+    "canvas_light": "#FAF8F5",
+    "surface_light_alt": "#F3EFEA",
+    "border_light": "#E5DFD7",
+    "text_light": "#1C1917",
+    "text_muted_light": "#57534E",
+    "canvas_dark_opt": "#0E1014",
+    "ok": "#059669"
   },
   "assets": {
     "master_transparent_1024": "assets/brand/oktin-mascot-1024.png",
@@ -31,5 +31,6 @@
     "idle_loop": "subtle vertical bob (-4px..+4px, 2.8s ease-in-out)",
     "speed_burst": "scaleX(0.96)->1.0 + translateX(-6px)->0 + orange accent streak",
     "seasonal_layer_slot": "Place hat/snow/lantern/confetti overlays inside <g id='seasonal-overlay'> in oktin-mascot-animated.svg without altering base mascot layer."
-  }
+  },
+  "default_theme": "warm-light"
 }
