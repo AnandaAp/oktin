@@ -1333,7 +1333,10 @@ impl ResidentCudaEngine {
     }
 
     /// Launches the fused GPU Gumbel-Max sampling kernel and copies the winning token ID (4 B).
-    unsafe fn launch_gumbel_sample_d2h(&mut self, out_tok: &mut u32) -> Result<(), CudaError> {
+    pub(super) unsafe fn launch_gumbel_sample_d2h(
+        &mut self,
+        out_tok: &mut u32,
+    ) -> Result<(), CudaError> {
         let chk = |rc: i32| {
             if rc == 0 {
                 Ok(())

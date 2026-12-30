@@ -765,7 +765,9 @@ impl ResidentCudaEngine {
                             self.repetition_penalty,
                         ))?;
                     }
-                    if self.sampling.temperature > 0.0 {
+                    if self.uses_gpu_gumbel_sampling() {
+                        self.launch_gumbel_sample_d2h(&mut next_tok)?;
+                    } else if self.sampling.temperature > 0.0 {
                         if self.host_logits_scratch.len() != cfg.vocab {
                             self.host_logits_scratch.resize(cfg.vocab, 0.0);
                         }
