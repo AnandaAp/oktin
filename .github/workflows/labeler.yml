@@ -1,8 +1,9 @@
 name: PR Labeler
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [requested]
 
 permissions:
   contents: read
@@ -10,12 +11,26 @@ permissions:
 
 jobs:
   label:
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      # Safe with pull_request_target: actions/labeler reads .github/labeler.yml
-      # from the trusted base branch via the GitHub API and never checks out or
-      # executes untrusted fork code.
-      - uses: actions/labeler@v7
+      - name: Resolve PR number
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_FROM_PAYLOAD: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          PR_NUM="$PR_FROM_PAYLOAD"
+          if [ -z "$PR_NUM" ]; then
+            PR_NUM="$(gh api "repos/${REPO}/pulls?state=open&head=${HEAD_OWNER}:${HEAD_BRANCH}" --jq '.[0].number // empty')"
+          fi
+          echo "number=${PR_NUM}" >> "$GITHUB_OUTPUT"
+      - name: Apply labels
+        if: steps.pr.outputs.number != ''
+        uses: actions/labeler@v7
         with:
-          repo-token: "${{ secrets.GITHUB_TOKEN }}"
           configuration-path: .github/labeler.yml
+          pr-number: ${{ steps.pr.outputs.number }}
