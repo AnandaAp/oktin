@@ -195,6 +195,121 @@ unsafe fn dot_bf16_4rows_avx512(
     }
 }
 
+/// 4x4 tiled BF16 dot product sharing each unpacked weight load across 4 tokens and 4 weight rows.
+/// Cuts BF16 weight loads and BF16->FP32 shift unpacks by 4x during CPU prefill.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_bf16_4x4_avx2(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vecs: [&[f32]; 4],
+    out4x4: &mut [[f32; 4]; 4],
+) {
+    // SAFETY: Caller guarantees AVX2+FMA support and `data.len() >= (r0 + 4) * in_dim * 2`.
+    unsafe {
+        use std::arch::x86_64::*;
+        let stride = in_dim * 2;
+        let base = data.as_ptr();
+        let wp = [
+            base.add(r0 * stride),
+            base.add((r0 + 1) * stride),
+            base.add((r0 + 2) * stride),
+            base.add((r0 + 3) * stride),
+        ];
+        let xp = [
+            vecs[0].as_ptr(),
+            vecs[1].as_ptr(),
+            vecs[2].as_ptr(),
+            vecs[3].as_ptr(),
+        ];
+        let n = in_dim
+            .min(vecs[0].len())
+            .min(vecs[1].len())
+            .min(vecs[2].len())
+            .min(vecs[3].len());
+        let mut acc = [[_mm256_setzero_ps(); 4]; 4];
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let x0 = _mm256_loadu_ps(xp[0].add(i));
+            let x1 = _mm256_loadu_ps(xp[1].add(i));
+            let x2 = _mm256_loadu_ps(xp[2].add(i));
+            let x3 = _mm256_loadu_ps(xp[3].add(i));
+            for r in 0..4 {
+                let w = _mm256_castsi256_ps(_mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(wp[r].add(i * 2) as *const __m128i)),
+                    16,
+                ));
+                acc[r][0] = _mm256_fmadd_ps(w, x0, acc[r][0]);
+                acc[r][1] = _mm256_fmadd_ps(w, x1, acc[r][1]);
+                acc[r][2] = _mm256_fmadd_ps(w, x2, acc[r][2]);
+                acc[r][3] = _mm256_fmadd_ps(w, x3, acc[r][3]);
+            }
+            i += 8;
+        }
+        let hsum = |a: __m256| {
+            let s = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+            _mm_cvtss_f32(s)
+        };
+        let mut out = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            for t in 0..4 {
+                out[r][t] = hsum(acc[r][t]);
+            }
+        }
+        while i < n {
+            let x0 = *xp[0].add(i);
+            let x1 = *xp[1].add(i);
+            let x2 = *xp[2].add(i);
+            let x3 = *xp[3].add(i);
+            for r in 0..4 {
+                let p = wp[r];
+                let w = bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)]));
+                out[r][0] += w * x0;
+                out[r][1] += w * x1;
+                out[r][2] += w * x2;
+                out[r][3] += w * x3;
+            }
+            i += 1;
+        }
+        *out4x4 = out;
+    }
+}
+
+pub(crate) fn dot_bf16_4x4(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vecs: [&[f32]; 4],
+    out4x4: &mut [[f32; 4]; 4],
+) {
+    let needed = (r0.saturating_add(4))
+        .saturating_mul(in_dim)
+        .saturating_mul(2);
+    assert!(
+        data.len() >= needed,
+        "dot_bf16_4x4 out of bounds: data.len()={} < {needed}",
+        data.len()
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu_engine::has_avx2_fma() {
+            // SAFETY: AVX2+FMA detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
+            unsafe { dot_bf16_4x4_avx2(data, r0, in_dim, vecs, out4x4) };
+            return;
+        }
+    }
+    for t in 0..4 {
+        let mut col = [0.0f32; 4];
+        dot_bf16_4rows(data, r0, in_dim, vecs[t], &mut col);
+        for r in 0..4 {
+            out4x4[r][t] = col[r];
+        }
+    }
+}
+
 pub(crate) fn dot_bf16_4rows(
     data: &[u8],
     r0: usize,
