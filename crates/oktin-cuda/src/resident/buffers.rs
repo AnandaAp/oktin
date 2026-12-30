@@ -857,6 +857,134 @@ pub struct ResidentConfig {
 #[cfg(feature = "cuda")]
 pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
+/// Returns free VRAM in bytes on the currently active CUDA device.
+#[cfg(feature = "cuda")]
+pub fn cuda_current_device_free_vram_bytes() -> Option<u64> {
+    let mut dev: i32 = 0;
+    let mut free_b: usize = 0;
+    let mut total_b: usize = 0;
+    if unsafe {
+        oktin_cuda_get_device(&mut dev) == 0
+            && oktin_cuda_mem_info_device(dev, &mut free_b, &mut total_b) == 0
+    } {
+        Some(free_b as u64)
+    } else {
+        None
+    }
+}
+
+/// Reusable GPU BF16 -> Q4_G64 quantizer (`sm_60+`) backed by `oktin_quantize_bf16_to_q4_g64_ieee`.
+/// Reuses a single grow-only BF16 staging buffer and synchronizes before returning so the
+/// next layer's H2D upload can never overwrite live input.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub struct GpuQ4Quantizer {
+    d_in_bf16: Option<DeviceBuf>,
+}
+
+#[cfg(feature = "cuda")]
+impl GpuQ4Quantizer {
+    pub fn new() -> Self {
+        Self { d_in_bf16: None }
+    }
+
+    pub fn quantize_bf16_to_device_weight(
+        &mut self,
+        bf16_bytes: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+        mut d2h_for_cache: Option<&mut Q4UploadStaging>,
+    ) -> Result<DeviceWeight, CudaError> {
+        if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(64) {
+            return Err(CudaError::KernelError(-1));
+        }
+        let expected_bytes = out_dim
+            .checked_mul(in_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or(CudaError::KernelError(-1))?;
+        if bf16_bytes.len() != expected_bytes {
+            return Err(CudaError::KernelError(-1));
+        }
+        let total_groups = out_dim
+            .checked_mul(in_dim / 64)
+            .ok_or(CudaError::KernelError(-1))?;
+        let q4_bytes = total_groups
+            .checked_mul(32)
+            .ok_or(CudaError::KernelError(-1))?;
+        let scale_bytes = total_groups
+            .checked_mul(2)
+            .ok_or(CudaError::KernelError(-1))?;
+
+        let need_realloc = self
+            .d_in_bf16
+            .as_ref()
+            .is_none_or(|b| b.bytes() < expected_bytes);
+        if need_realloc {
+            self.d_in_bf16 = None; // free old staging before allocating larger one
+            self.d_in_bf16 = Some(DeviceBuf::alloc(expected_bytes)?);
+        }
+        let d_in = self.d_in_bf16.as_ref().ok_or(CudaError::KernelError(-1))?;
+        let rc_h2d = unsafe {
+            oktin_cuda_memcpy_h2d(
+                d_in.as_ptr(),
+                bf16_bytes.as_ptr() as *const c_void,
+                expected_bytes,
+            )
+        };
+        if rc_h2d != 0 {
+            return Err(CudaError::KernelError(rc_h2d));
+        }
+
+        let d_q4 = DeviceBuf::alloc(q4_bytes)?;
+        let d_scales = DeviceBuf::alloc(scale_bytes)?;
+        let rc_k = unsafe {
+            oktin_quantize_bf16_to_q4_g64_ieee(
+                d_in.as_ptr() as *const c_void,
+                d_q4.as_ptr() as *mut u8,
+                d_scales.as_ptr(),
+                total_groups,
+            )
+        };
+        if rc_k != 0 {
+            return Err(CudaError::KernelError(rc_k));
+        }
+        let rc_sync = unsafe { oktin_cuda_synchronize() };
+        if rc_sync != 0 {
+            return Err(CudaError::KernelError(rc_sync));
+        }
+
+        if let Some(st) = d2h_for_cache.as_deref_mut() {
+            st.packed.resize(q4_bytes, 0);
+            st.scales_bf16.resize(scale_bytes, 0);
+            let rc1 = unsafe {
+                oktin_cuda_memcpy_d2h(
+                    st.packed.as_mut_ptr() as *mut c_void,
+                    d_q4.as_ptr(),
+                    q4_bytes,
+                )
+            };
+            if rc1 != 0 {
+                return Err(CudaError::KernelError(rc1));
+            }
+            let rc2 = unsafe {
+                oktin_cuda_memcpy_d2h(
+                    st.scales_bf16.as_mut_ptr() as *mut c_void,
+                    d_scales.as_ptr(),
+                    scale_bytes,
+                )
+            };
+            if rc2 != 0 {
+                return Err(CudaError::KernelError(rc2));
+            }
+        }
+
+        Ok(DeviceWeight::Q4 {
+            data: d_q4,
+            scales: d_scales,
+        })
+    }
+}
+
 /// Returns exact device scratchpad bytes required for `PrefillScratch::alloc(cfg, chunk)`.
 #[cfg(feature = "cuda")]
 pub fn prefill_scratch_bytes(cfg: &ResidentConfig, chunk: usize) -> usize {
@@ -974,5 +1102,63 @@ mod pr3a_pinned_upload_tests {
             stream_before,
             "PinnedH2DUploader::drop must not clobber active decode stream"
         );
+    }
+
+    #[test]
+    fn test_pr_c_gpu_q4_quantize_bit_exact_vs_cpu() {
+        let sm = super::super::cuda_sm_version()
+            .map(|(maj, min)| maj * 10 + min)
+            .unwrap_or(0);
+        let out_dim = 8usize;
+        let in_dim = 128usize; // 16 groups of 64
+        let mut bf16_u16 = Vec::with_capacity(out_dim * in_dim);
+        for g in 0..(out_dim * (in_dim / 64)) {
+            for j in 0..64 {
+                let v: f32 = match (g, j) {
+                    (0, _) => 0.0,                         // all-zero group
+                    (1, 0) => f32::NAN,                    // NaN sanitize
+                    (1, 1) => f32::INFINITY,               // +Inf sanitize
+                    (1, 2) => f32::NEG_INFINITY,           // -Inf sanitize
+                    (1, k) => ((k as f32) - 32.0) * 0.125, // normal + ties
+                    (2, k) => {
+                        if k % 2 == 0 {
+                            0.5
+                        } else {
+                            -0.5
+                        }
+                    } // exact x.5 ties
+                    (3, k) => ((k as f32) - 31.5) * 1.0e-3, // small values
+                    _ => (((g * 73 + j * 37) % 251) as f32 - 125.0) * 0.03,
+                };
+                bf16_u16.push(super::super::f32_to_bf16_bits(v));
+            }
+        }
+        let bf16_bytes: Vec<u8> = bf16_u16.iter().flat_map(|x| x.to_le_bytes()).collect();
+
+        let mut cpu_st = Q4UploadStaging::default();
+        assert!(super::super::quantize_bf16_to_q4_g64_into(
+            &bf16_bytes,
+            out_dim,
+            in_dim,
+            &mut cpu_st
+        ));
+
+        let mut gpu_q = GpuQ4Quantizer::new();
+        let mut gpu_st = Q4UploadStaging::default();
+        let res =
+            gpu_q.quantize_bf16_to_device_weight(&bf16_bytes, out_dim, in_dim, Some(&mut gpu_st));
+        if sm < 60 {
+            assert!(
+                res.is_err(),
+                "sm_{sm} (< 60) must reject GPU quantizer with NotSupported"
+            );
+            return;
+        }
+        res.expect("GPU Q4 quantize should succeed on sm_60+");
+        assert_eq!(
+            gpu_st.scales_bf16, cpu_st.scales_bf16,
+            "BF16 scales mismatch"
+        );
+        assert_eq!(gpu_st.packed, cpu_st.packed, "packed Q4 nibbles mismatch");
     }
 }

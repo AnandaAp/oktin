@@ -623,7 +623,6 @@ unsafe extern "C" {
     pub fn oktin_cuda_set_device(dev: i32) -> i32;
     pub fn oktin_cuda_get_device(dev: *mut i32) -> i32;
     pub fn oktin_cuda_mem_info_device(dev: i32, free_b: *mut usize, total_b: *mut usize) -> i32;
-    #[allow(dead_code)]
     pub fn oktin_quantize_bf16_to_q4_g64_ieee(
         d_in_bf16: *const c_void,
         d_out_q4: *mut u8,
