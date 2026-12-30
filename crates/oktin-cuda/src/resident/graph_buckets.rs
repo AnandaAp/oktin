@@ -224,6 +224,10 @@ impl BatchedGraphBucketRegistry {
         let Some(entry) = self.entries.iter_mut().find(|e| e.bs == bs) else {
             return false;
         };
+        if entry.graph == graph && entry.exec == exec {
+            entry.captured = !graph.is_null() || !exec.is_null();
+            return true;
+        }
         if !entry.graph.is_null() || !entry.exec.is_null() {
             // SAFETY: Existing handles were attached under this method's ownership contract.
             let _ = unsafe { super::ffi::oktin_cuda_graph_destroy(entry.graph, entry.exec) };

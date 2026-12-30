@@ -169,7 +169,9 @@ impl ContinuousScheduler {
             let Some(front) = self.waiting.front() else {
                 break;
             };
-            let remaining_prefill = front.prompt_tokens.saturating_sub(front.num_cached_tokens);
+            let remaining_prefill = front
+                .prefill_target_tokens()
+                .saturating_sub(front.num_cached_tokens);
             if remaining_prefill == 0 {
                 // Zero-token prompt (or already prefilled): transition directly to running.
                 if let Some(mut seq) = self.waiting.pop_front() {
@@ -709,25 +711,21 @@ mod tests {
         assert_eq!(sched.stats().total_preemptions, 1);
         assert!(sched.postprocess_step(&d1, &[]).is_empty());
 
-        let s2 = sched.waiting.front().expect("preempted seq 2");
-        assert_eq!(s2.seq_id, 2);
-        assert_eq!(s2.prefill_target_tokens(), 4);
-
-        let mut seq = ContinuousSeq {
-            seq_id: 99,
-            prompt_tokens: 4,
-            max_new_tokens: 10,
-            num_cached_tokens: 0,
-            num_scheduled_tokens: 0,
-            generated_tokens: 3,
-            allocated_blocks: 0,
-            status: SequenceStatus::Waiting,
-        };
-        assert_eq!(seq.prefill_target_tokens(), 7);
-        assert_eq!(seq.remaining_prefill_tokens(), 7);
-        seq.num_cached_tokens = 4;
-        assert_eq!(seq.remaining_prefill_tokens(), 3);
-        seq.num_scheduled_tokens = 3;
-        assert_eq!(seq.remaining_prefill_tokens(), 0);
+        // Simulate a preempted sequence that had already generated 3 tokens.
+        let mut live = ContinuousScheduler::new(cfg(2, 32, 4, 2, 4));
+        live.add_sequence(10, 4, 8).expect("add seq 10");
+        live.waiting.front_mut().expect("seq 10").generated_tokens = 3;
+        let reprefill = live.schedule_step().expect("reprefill");
+        assert!(reprefill.is_prefill);
+        assert_eq!(reprefill.seq_ids, vec![10]);
+        assert_eq!(
+            reprefill.scheduled_tokens,
+            vec![7],
+            "must re-prefill prompt_tokens (4) + generated_tokens (3)"
+        );
+        assert!(live.postprocess_step(&reprefill, &[]).is_empty());
+        assert_eq!(live.stats().running, 1);
+        assert_eq!(live.stats().waiting, 0);
+        assert_eq!(live.stats().free_kv_blocks, 0);
     }
 }

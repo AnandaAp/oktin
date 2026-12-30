@@ -607,7 +607,9 @@ impl ResidentCudaEngine {
         let can_pipeline = self.use_cuda_graph
             && self.cpu_layer_count() == 0
             && !self.pinned_tok_out.is_null()
-            && (self.sampling.temperature <= 0.0 || self.ensure_pinned_logits());
+            && (self.sampling.temperature <= 0.0
+                || self.uses_gpu_gumbel_sampling()
+                || self.ensure_pinned_logits());
 
         struct InflightSyncGuard(*mut c_void);
         impl Drop for InflightSyncGuard {

@@ -1327,6 +1327,54 @@ impl ResidentCudaEngine {
         Ok(next_tok)
     }
 
+    #[inline]
+    pub(super) fn uses_gpu_gumbel_sampling(&self) -> bool {
+        self.sampling.temperature > 0.0 && self.sampling.top_k == 0 && self.sampling.top_p >= 1.0
+    }
+
+    /// Launches the fused GPU Gumbel-Max sampling kernel and copies the winning token ID (4 B).
+    unsafe fn launch_gumbel_sample_d2h(&mut self, out_tok: &mut u32) -> Result<(), CudaError> {
+        let chk = |rc: i32| {
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(CudaError::KernelError(rc))
+            }
+        };
+        let seed = self.rng_state;
+        self.rng_state = super::decode::splitmix64_step(self.rng_state);
+        unsafe {
+            chk(oktin_gumbel_argmax_f32(
+                self.d_logits.as_f32_ptr(),
+                self.cfg.vocab as i32,
+                self.sampling.temperature,
+                seed,
+                self.d_argmax_vals.as_f32_ptr(),
+                self.d_argmax_idxs.as_ptr() as *mut u32,
+                self.d_tok_out.as_ptr() as *mut u32,
+            ))?;
+            if !self.pinned_tok_out.is_null() {
+                chk(oktin_cuda_memcpy_d2h_async(
+                    self.pinned_tok_out as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+                *out_tok = *self.pinned_tok_out;
+            } else {
+                chk(oktin_cuda_memcpy_d2h_async(
+                    out_tok as *mut u32 as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                ))?;
+                chk(oktin_cuda_stream_sync(self.decode_stream))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn launch_token_graph_async(
         &mut self,
         token_id: u32,
@@ -1335,7 +1383,8 @@ impl ResidentCudaEngine {
         if self.pinned_tok_out.is_null() {
             return Err(CudaError::KernelError(-1));
         }
-        if self.sampling.temperature > 0.0 && self.pinned_logits.is_null() {
+        let use_gumbel = self.uses_gpu_gumbel_sampling();
+        if self.sampling.temperature > 0.0 && !use_gumbel && self.pinned_logits.is_null() {
             return Err(CudaError::KernelError(-1));
         }
         let chk = |rc: i32| {
@@ -1402,7 +1451,29 @@ impl ResidentCudaEngine {
                 let _ = oktin_cuda_stream_sync(self.decode_stream);
                 return Err(CudaError::KernelError(gl_rc));
             }
-            let d2h_rc = if self.sampling.temperature > 0.0 {
+            let d2h_rc = if use_gumbel {
+                let seed = self.rng_state;
+                self.rng_state = super::decode::splitmix64_step(self.rng_state);
+                let g_rc = oktin_gumbel_argmax_f32(
+                    self.d_logits.as_f32_ptr(),
+                    self.cfg.vocab as i32,
+                    self.sampling.temperature,
+                    seed,
+                    self.d_argmax_vals.as_f32_ptr(),
+                    self.d_argmax_idxs.as_ptr() as *mut u32,
+                    self.d_tok_out.as_ptr() as *mut u32,
+                );
+                if g_rc != 0 {
+                    let _ = oktin_cuda_stream_sync(self.decode_stream);
+                    return Err(CudaError::KernelError(g_rc));
+                }
+                oktin_cuda_memcpy_d2h_async(
+                    self.pinned_tok_out as *mut c_void,
+                    self.d_tok_out.as_ptr(),
+                    4,
+                    self.decode_stream,
+                )
+            } else if self.sampling.temperature > 0.0 {
                 oktin_cuda_memcpy_d2h_async(
                     self.pinned_logits as *mut c_void,
                     self.d_logits.as_ptr(),
@@ -1430,13 +1501,14 @@ impl ResidentCudaEngine {
         if rc != 0 {
             return Err(CudaError::KernelError(rc));
         }
-        if self.sampling.temperature > 0.0 && self.pinned_logits.is_null() {
+        let use_gumbel = self.uses_gpu_gumbel_sampling();
+        if self.sampling.temperature > 0.0 && !use_gumbel && self.pinned_logits.is_null() {
             return Err(CudaError::KernelError(-1));
         }
-        if self.sampling.temperature <= 0.0 && self.pinned_tok_out.is_null() {
+        if (self.sampling.temperature <= 0.0 || use_gumbel) && self.pinned_tok_out.is_null() {
             return Err(CudaError::KernelError(-1));
         }
-        if self.sampling.temperature > 0.0 {
+        if self.sampling.temperature > 0.0 && !use_gumbel {
             // SAFETY: stream sync completed and `pinned_logits` is non-null with `cfg.vocab` f32s.
             let logits = unsafe { std::slice::from_raw_parts(self.pinned_logits, self.cfg.vocab) };
             Ok(sample_logits(logits, &self.sampling, &mut self.rng_state))
@@ -1545,7 +1617,9 @@ impl ResidentCudaEngine {
                 self.cuda_graph_head_exec,
                 self.decode_stream,
             ))?;
-            if self.sampling.temperature > 0.0 {
+            if self.uses_gpu_gumbel_sampling() {
+                self.launch_gumbel_sample_d2h(&mut next_tok)?;
+            } else if self.sampling.temperature > 0.0 {
                 if self.ensure_pinned_logits() {
                     chk(oktin_cuda_memcpy_d2h_async(
                         self.pinned_logits as *mut c_void,

@@ -122,7 +122,7 @@ impl PagedKvAllocator {
             .saturating_add(1)
             .div_ceil(self.block_size);
         if target_blocks > table.block_ids.len() {
-            !self.free_list.is_empty()
+            self.free_list.len() >= target_blocks - table.block_ids.len()
         } else {
             true
         }
@@ -136,6 +136,9 @@ impl PagedKvAllocator {
         let offset = token_idx % self.block_size;
 
         let block_id = if let Some(&existing_id) = table.block_ids.get(block_idx) {
+            if existing_id >= self.blocks.len() || self.blocks[existing_id].ref_count == 0 {
+                return Err("invalid or unallocated block_id in table");
+            }
             existing_id
         } else {
             let new_id = self
@@ -488,5 +491,21 @@ mod tests {
         alloc.deallocate(&mut t2, true);
         assert_eq!(alloc.stats().total_deallocations, 4);
         assert_eq!(alloc.stats().zeroized_blocks, 2);
+    }
+
+    #[test]
+    fn append_token_rejects_invalid_or_freed_block_id() {
+        let mut alloc = PagedKvAllocator::new(2, 4);
+        let mut bad_oob = PagedBlockTable {
+            block_ids: vec![99],
+            total_tokens: 0,
+        };
+        assert!(alloc.append_token(&mut bad_oob).is_err());
+
+        let mut bad_freed = PagedBlockTable {
+            block_ids: vec![0],
+            total_tokens: 0,
+        };
+        assert!(alloc.append_token(&mut bad_freed).is_err());
     }
 }
