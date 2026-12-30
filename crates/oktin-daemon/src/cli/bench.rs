@@ -34,6 +34,35 @@ fn parse_prefix_hit_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "--prefix-hit")
 }
 
+fn parse_kv_quant_flag(args: &[String]) -> Result<Option<String>, String> {
+    let Some(raw) = parse_flag_value(args, "--kv-quant") else {
+        return Ok(None);
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "bf16" | "q8" | "k8v4" | "turbo" => Ok(Some(lower)),
+        _ => Err(format!(
+            "Unsupported --kv-quant value {raw:?}. Valid options: bf16, q8, k8v4, turbo."
+        )),
+    }
+}
+
+fn parse_max_tokens_flag(args: &[String]) -> Result<Option<usize>, String> {
+    let Some(raw) = parse_flag_value(args, "--max-tokens") else {
+        return Ok(None);
+    };
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid --max-tokens value {raw:?}: expected integer in 1..=2048"))?;
+    if !(1..=2048).contains(&n) {
+        return Err(format!(
+            "Invalid --max-tokens value {n}: expected integer in 1..=2048"
+        ));
+    }
+    Ok(Some(n))
+}
+
 fn build_prefix_hit_prompts(shared_prefix: &str) -> (String, String) {
     let base = shared_prefix.trim_end();
     if base.is_empty() {
@@ -246,12 +275,20 @@ pub fn cmd_bench(
             oktin_protocol::LogLevel::Error,
             "oktin-cli",
             "missing_model_arg",
-            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--ctx N] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
+            "--model <name> is required. Usage: oktin bench --model <name> [--device gpu|cpu|hybrid|auto] [--quant q4|bf16] [--kv-quant bf16|q8|k8v4|turbo] [--max-tokens N] [--ctx N] [--runs N] [--soak N] [--prefix-hit] [--prompt \"...\"] [--json]"
         );
         std::process::exit(1);
     };
     let bench_value_flags = [
-        "--model", "--device", "--quant", "--runs", "--soak", "--prompt", "--socket",
+        "--model",
+        "--device",
+        "--quant",
+        "--kv-quant",
+        "--max-tokens",
+        "--runs",
+        "--soak",
+        "--prompt",
+        "--socket",
     ];
     let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &bench_value_flags) {
         Ok(c) => c,
@@ -278,6 +315,38 @@ pub fn cmd_bench(
     let explicit_device = (device_norm != "auto").then_some(device_norm);
     let device = device_raw;
     let quant = parse_flag_value(args, "--quant").unwrap_or_else(|| "q4".to_string());
+    let explicit_kv_quant = match parse_kv_quant_flag(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Error,
+                "oktin-cli",
+                "invalid_kv_quant",
+                "{msg}"
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Some(ref kvq) = explicit_kv_quant {
+        // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+        unsafe { std::env::set_var("OKTIN_KV_QUANT", kvq) };
+    }
+    let explicit_max_tokens = match parse_max_tokens_flag(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Error,
+                "oktin-cli",
+                "invalid_max_tokens",
+                "{msg}"
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Some(n) = explicit_max_tokens {
+        // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+        unsafe { std::env::set_var("OKTIN_MAX_TOKENS", n.to_string()) };
+    }
     let soak = parse_flag_value(args, "--soak").and_then(|s| s.parse::<usize>().ok());
     let runs: usize = soak
         .or_else(|| parse_flag_value(args, "--runs").and_then(|s| s.parse::<usize>().ok()))
@@ -331,7 +400,14 @@ pub fn cmd_bench(
         let matches_ctx = oktin_daemon::daemon_matches_ctx(&socket_path, explicit_ctx);
         let matches_shed_noise =
             oktin_daemon::daemon_matches_shed_noise(&socket_path, requested_shed_noise);
-        if matches_model && matches_device && matches_ctx && matches_shed_noise {
+        let needs_restart_for_overrides =
+            explicit_kv_quant.is_some() || explicit_max_tokens.is_some();
+        if matches_model
+            && matches_device
+            && matches_ctx
+            && matches_shed_noise
+            && !needs_restart_for_overrides
+        {
             existing_client = Some(c);
         } else {
             if show_progress {
@@ -685,5 +761,29 @@ mod tests {
         assert_eq!(bench_read_timeout(4095), Duration::from_secs(120));
         assert_eq!(bench_read_timeout(4096), Duration::from_secs(600));
         assert_eq!(bench_read_timeout(65536), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn bench_kv_quant_and_max_tokens_validation() {
+        let s = |vals: &[&str]| vals.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_kv_quant_flag(&s(&[])).unwrap(), None);
+        assert_eq!(
+            parse_kv_quant_flag(&s(&["--kv-quant", "K8V4"])).unwrap(),
+            Some("k8v4".to_string())
+        );
+        assert_eq!(
+            parse_kv_quant_flag(&s(&["--kv-quant", "bf16"])).unwrap(),
+            Some("bf16".to_string())
+        );
+        assert!(parse_kv_quant_flag(&s(&["--kv-quant", "invalid"])).is_err());
+
+        assert_eq!(parse_max_tokens_flag(&s(&[])).unwrap(), None);
+        assert_eq!(
+            parse_max_tokens_flag(&s(&["--max-tokens", "128"])).unwrap(),
+            Some(128)
+        );
+        assert!(parse_max_tokens_flag(&s(&["--max-tokens", "0"])).is_err());
+        assert!(parse_max_tokens_flag(&s(&["--max-tokens", "2049"])).is_err());
+        assert!(parse_max_tokens_flag(&s(&["--max-tokens", "abc"])).is_err());
     }
 }
