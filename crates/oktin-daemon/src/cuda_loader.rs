@@ -121,6 +121,7 @@ pub fn load_resident_cuda_with_options_and_label(
         default_q4_cache_dir,
     };
 
+    let _quant_policy = crate::cold_load::QuantDevicePolicy::from_env()?;
     let t_load_start = std::time::Instant::now();
     let timings = std::cell::RefCell::new(oktin_core::cpu_engine::LoadPhaseTimings::default());
     let entries = loader.tensor_entries();
