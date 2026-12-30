@@ -81,6 +81,7 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 | `qwen3-14b` | `A100-SXM4-40GB` (`sm_80`, `k8v4`, #100) | — | `161.30 ms` | **`103.42 tok/s`** | `11,915 MiB` VRAM |
 | `qwen2.5-3b-instruct` | `RTX 2080 Ti` (`sm_75`, Win11, #39) | — | `26.54 ms` | **`200.16 tok/s`** | — |
 | `qwen3-1.7b` | `RTX 3050 Laptop` (`sm_86`, 4 GiB) | `380.75 ms` | `53.28 ms` | **`159.93 tok/s`** | `497 MiB` / `1,117 MiB` |
+| `qwen3-4b` | `Tesla T4` (`sm_75`, 15 GiB, Colab 8vCPU) | `576 ms` | `39.3 ms` | **`90.71 tok/s`** | `425 MiB` / `2,701 MiB` |
 | `qwen2.5-0.5b-instruct` | `RX 9070 XT` (`gfx1201`, WSL2 ROCm, #54) | `2,914 ms` | `71.10 ms` | **`117.22 tok/s`** | `2,141 MiB` / `313 MiB` |
 | `qwen2.5-1.5b-instruct` | `Radxa Dragon Q8B` (ARM64 CPU, #95) | `5,681 ms` | `509.68 ms` | **`24.39 tok/s`** | `894 MiB` RSS |
 | `qwen2.5-1.5b-instruct` | `Radxa Cubie A5E` (ARM64 `A55`, #97) | `112.2 s` | `4,646 ms` | **`4.04 tok/s`** | `840 MiB` RSS |
@@ -93,7 +94,7 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 
 | | Oktin | `llama.cpp` | `vLLM` / `SGLang` | `TensorRT-LLM` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Binary / size** | **1.37–1.92 MiB** | Multi-MiB C++ (+ libs) | GB-scale stack | GB-scale stack |
+| **Binary / size** | **1.31–1.80 MiB** | Multi-MiB C++ (+ libs) | GB-scale stack | GB-scale stack |
 | **Dependencies** | **30** crates; no Python/Docker/`cuBLAS` | C/C++ (+ CUDA opt.) | Python + CUDA | TensorRT + CUDA + NCCL |
 | **Model format** | Direct HF `SafeTensors` | `GGUF` conversion | Direct HF `SafeTensors` | TRT engine compile |
 | **Privacy default** | `ZdrMode::Strict`, `0600` socket | Flags vary | Configurable | Host-managed |
