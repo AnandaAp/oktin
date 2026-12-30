@@ -170,7 +170,7 @@ impl Owl {
         let mut ids = self.tok.encode(before, false)?.get_ids().to_vec();
         let first = ids.len();
         ids.extend(std::iter::repeat_n(151655, h * w));
-        ids.extend_from_slice(self.tok.encode(after, false)?.get_ids());
+        ids.extend_from_slice(self.tok.encode(after.as_str(), false)?.get_ids());
         let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
         if ids.len() + limit > self.decoder.cfg.max_seq {
             return Err("context limit exceeded".into());
