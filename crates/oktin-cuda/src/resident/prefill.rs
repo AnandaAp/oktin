@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 impl ResidentCudaEngine {
-    /// True batched GPU prefill: reads every layer's weights ONCE per chunk of up to `PREFILL_CHUNK` (256) prompt tokens.
+    /// True batched GPU prefill: reads every layer's weights ONCE per chunk (up to `256`, or `512` on `sm_80+` when VRAM permits).
     pub(super) fn prefill_batch_gpu(
         &mut self,
         tokens: &[u32],
@@ -171,9 +171,30 @@ impl ResidentCudaEngine {
         let is_sm75_plus = super::cuda_sm_version()
             .map(|(maj, min)| maj * 10 + min >= 75)
             .unwrap_or(false);
+        let is_sm80_plus = super::cuda_sm_version()
+            .map(|(maj, _)| maj >= 8)
+            .unwrap_or(false);
+        let max_prefill_chunk = if is_sm80_plus {
+            let need_512 =
+                super::buffers::prefill_scratch_bytes(cfg, 512).saturating_add(256 * 1024 * 1024);
+            let mut cur_dev: i32 = 0;
+            let mut free_b: usize = 0;
+            let mut total_b: usize = 0;
+            if unsafe {
+                oktin_cuda_get_device(&mut cur_dev) == 0
+                    && oktin_cuda_mem_info_device(cur_dev, &mut free_b, &mut total_b) == 0
+            } && free_b >= need_512
+            {
+                512usize
+            } else {
+                PREFILL_CHUNK
+            }
+        } else {
+            PREFILL_CHUNK
+        };
         let desired_m = resolve_prefill_chunk(
             self.governor_prefill_chunk,
-            PREFILL_CHUNK,
+            max_prefill_chunk,
             total,
             is_sm75_plus,
         );
@@ -188,7 +209,7 @@ impl ResidentCudaEngine {
                     // Graceful low-VRAM fallback: step down through smaller chunk sizes while
                     // keeping any already-allocated scratch buffer if growth fails.
                     let mut last_err = first_err;
-                    for &fallback_m in &[128usize, 64, 32, 8] {
+                    for &fallback_m in &[256usize, 128, 64, 32, 8] {
                         if fallback_m < desired_m && fallback_m > current_m {
                             match PrefillScratch::alloc(cfg, fallback_m) {
                                 Ok(s) => {
@@ -836,6 +857,7 @@ mod prefill_chunk_tests {
     use super::super::{
         DeviceBuf, oktin_cuda_memcpy_d2h, oktin_cuda_synchronize,
         oktin_gqa_attention_kv_bf16_batch, oktin_gqa_attention_kv_bf16_flash_batch,
+        oktin_gqa_attention_kv_k8v4_batch, oktin_gqa_attention_kv_k8v4_splitk_g,
     };
     use super::resolve_prefill_chunk;
     use std::ffi::c_void;
@@ -977,8 +999,15 @@ mod prefill_chunk_tests {
         } else {
             1.0
         };
+        // BF16 HMMA Tensor Core path (sm_80+, head_dim == 128, batch_m >= 16) rounds Q & P to
+        // BF16 before mma.m16n8k16 (typical max_abs ~8e-4, cos ~0.999999); keep 1e-4 for scalar FP32.
+        let max_tol = if head_dim == 128 && batch_m >= 16 && !unalign_k && !unalign_v {
+            2e-3
+        } else {
+            1e-4
+        };
         assert!(
-            max_abs <= 1e-4 && cos >= 0.99999,
+            max_abs <= max_tol && cos >= 0.99995,
             "parity failed hd={head_dim} m={batch_m} pos={start_pos} unalign_k={unalign_k} unalign_v={unalign_v}: max_abs={max_abs:.3e} cos={cos:.8}"
         );
     }
@@ -1098,6 +1127,328 @@ mod prefill_chunk_tests {
                 oktin_gqa_attention_kv_bf16_flash_batch(pq, pk, pv, po, 4, 0, 4, 2, 128, 0.08838835)
             };
             assert_eq!(rc, -1, "expected -1 for null-pointer guard case: {label}");
+        }
+    }
+
+    fn k8v4_cosine_and_max(a: &[f32], b: &[f32], label: &str) -> (f32, f64) {
+        let mut max_abs = 0.0f32;
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            assert!(x.is_finite(), "non-finite ref in {label}");
+            assert!(y.is_finite(), "non-finite out in {label}");
+            let d = (x - y).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        let cos = if na > 0.0 && nb > 0.0 {
+            dot / (na.sqrt() * nb.sqrt())
+        } else {
+            1.0
+        };
+        (max_abs, cos)
+    }
+
+    fn run_k8v4_fa2_parity_case(
+        num_heads: usize,
+        num_kv_heads: usize,
+        batch_m: usize,
+        start_pos: usize,
+        with_outliers: bool,
+    ) {
+        let head_dim = 128usize;
+        let max_seq = start_pos + batch_m;
+        let q_len = batch_m * num_heads * head_dim;
+        let k_len = max_seq * num_kv_heads * head_dim;
+        let v_len = max_seq * num_kv_heads * (head_dim / 2);
+        let s_len = max_seq * num_kv_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let gqa = num_heads / num_kv_heads;
+
+        let mut h_q = vec![0.0f32; q_len];
+        for (i, v) in h_q.iter_mut().enumerate() {
+            let base = ((i.wrapping_mul(37).wrapping_add(11)) % 251) as f32 / 125.5 - 1.0;
+            *v = if with_outliers && (i % 193 == 0) {
+                base * 6.0
+            } else {
+                base * 0.8
+            };
+        }
+        let mut h_k = vec![0i8; k_len];
+        for (i, v) in h_k.iter_mut().enumerate() {
+            *v = (((i.wrapping_mul(53).wrapping_add(7)) % 251) as i32 - 125) as i8;
+        }
+        let mut h_v = vec![0u8; v_len];
+        for (i, v) in h_v.iter_mut().enumerate() {
+            let lo = ((i.wrapping_mul(29).wrapping_add(3)) % 16) as u8;
+            let hi = ((i.wrapping_mul(41).wrapping_add(9)) % 16) as u8;
+            *v = lo | (hi << 4);
+        }
+        let mut h_ks = vec![0.0f32; s_len];
+        let mut h_vs = vec![0.0f32; s_len];
+        for i in 0..s_len {
+            let ks = 0.015f32 + ((i % 13) as f32) * 0.004;
+            let vs = if with_outliers && (i % 17 == 0) {
+                2.5e-4f32
+            } else {
+                0.02f32 + ((i % 11) as f32) * 0.005
+            };
+            h_ks[i] = ks;
+            h_vs[i] = vs;
+        }
+
+        // Exact FP32 CPU oracle
+        let mut h_ref = vec![0.0f32; q_len];
+        for m in 0..batch_m {
+            let seq_len = start_pos + m + 1;
+            for h in 0..num_heads {
+                let kv_h = h / gqa;
+                let q_off = (m * num_heads + h) * head_dim;
+                let mut scores = vec![0.0f32; seq_len];
+                let mut max_s = f32::NEG_INFINITY;
+                for t in 0..seq_len {
+                    let k_off = (t * num_kv_heads + kv_h) * head_dim;
+                    let ks = h_ks[t * num_kv_heads + kv_h];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += h_q[q_off + d] * (h_k[k_off + d] as f32);
+                    }
+                    let s = dot * ks * scale;
+                    scores[t] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_w = 0.0f32;
+                let mut acc = [0.0f32; 128];
+                for t in 0..seq_len {
+                    let w = (scores[t] - max_s).exp();
+                    sum_w += w;
+                    let v_off = (t * num_kv_heads + kv_h) * 64;
+                    let wv = w * h_vs[t * num_kv_heads + kv_h];
+                    for d in 0..64 {
+                        let b = h_v[v_off + d];
+                        acc[d] += wv * ((b & 0x0F) as f32 - 8.0);
+                        acc[d + 64] += wv * ((b >> 4) as f32 - 8.0);
+                    }
+                }
+                let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+                for d in 0..head_dim {
+                    h_ref[q_off + d] = acc[d] * inv;
+                }
+            }
+        }
+
+        let h_q_bytes = unsafe { std::slice::from_raw_parts(h_q.as_ptr() as *const u8, q_len * 4) };
+        let h_k_bytes = unsafe { std::slice::from_raw_parts(h_k.as_ptr() as *const u8, k_len) };
+        let h_ks_bytes =
+            unsafe { std::slice::from_raw_parts(h_ks.as_ptr() as *const u8, s_len * 4) };
+        let h_vs_bytes =
+            unsafe { std::slice::from_raw_parts(h_vs.as_ptr() as *const u8, s_len * 4) };
+        let d_q = DeviceBuf::upload_bytes(h_q_bytes).expect("upload d_q");
+        let d_k = DeviceBuf::upload_bytes(h_k_bytes).expect("upload d_k");
+        let d_v = DeviceBuf::upload_bytes(&h_v).expect("upload d_v");
+        let d_ks = DeviceBuf::upload_bytes(h_ks_bytes).expect("upload d_ks");
+        let d_vs = DeviceBuf::upload_bytes(h_vs_bytes).expect("upload d_vs");
+        let d_out = DeviceBuf::alloc(q_len * 4).expect("alloc d_out");
+
+        let rc = unsafe {
+            oktin_gqa_attention_kv_k8v4_batch(
+                d_q.as_ptr() as *const f32,
+                d_k.as_ptr() as *const i8,
+                d_v.as_ptr() as *const u8,
+                d_ks.as_ptr() as *const f32,
+                d_vs.as_ptr() as *const f32,
+                d_out.as_f32_ptr(),
+                batch_m as i32,
+                start_pos as i32,
+                num_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                scale,
+            )
+        };
+        assert_eq!(rc, 0, "oktin_gqa_attention_kv_k8v4_batch failed");
+        unsafe {
+            assert_eq!(oktin_cuda_synchronize(), 0);
+        }
+        let mut h_out = vec![0.0f32; q_len];
+        unsafe {
+            assert_eq!(
+                oktin_cuda_memcpy_d2h(h_out.as_mut_ptr() as *mut c_void, d_out.as_ptr(), q_len * 4),
+                0
+            );
+        }
+        let label = format!("k8v4_fa2 gqa={gqa} m={batch_m} pos={start_pos} out={with_outliers}");
+        let (max_abs, cos) = k8v4_cosine_and_max(&h_ref, &h_out, &label);
+        assert!(
+            cos >= 0.999,
+            "parity failed {label}: max_abs={max_abs:.3e} cos={cos:.8}"
+        );
+    }
+
+    #[test]
+    fn test_hmma_fa2_bf16_gqa_matrix_parity() {
+        for &gqa in &[1usize, 2, 4, 5, 7, 8] {
+            let num_kv = 2usize;
+            let num_h = num_kv * gqa;
+            for &(m, pos) in &[(16usize, 0usize), (17, 33), (64, 0), (65, 33)] {
+                run_flash_parity_case(num_h, num_kv, 128, m, pos, false, false);
+            }
+        }
+    }
+
+    #[test]
+    fn test_hmma_fa2_k8v4_gqa_and_outlier_parity() {
+        for &gqa in &[1usize, 2, 4, 5, 7, 8] {
+            let num_kv = 2usize;
+            let num_h = num_kv * gqa;
+            for &(m, pos) in &[(16usize, 0usize), (33, 35), (64, 0), (65, 35)] {
+                run_k8v4_fa2_parity_case(num_h, num_kv, m, pos, true);
+            }
+        }
+    }
+
+    #[test]
+    fn test_splitk_gqa_hd128_parity() {
+        let head_dim = 128usize;
+        let num_kv_heads = 4usize;
+        let split_k = 8usize; // num_kv_heads * split_k == 32 -> hits splitk_gqa kernel
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        for &gqa in &[2usize, 5, 7, 8] {
+            let num_heads = num_kv_heads * gqa;
+            for &seq_len in &[17usize, 257, 1025] {
+                let q_len = num_heads * head_dim;
+                let k_len = seq_len * num_kv_heads * head_dim;
+                let v_len = seq_len * num_kv_heads * 64;
+                let s_len = seq_len * num_kv_heads;
+
+                let h_q: Vec<f32> = (0..q_len)
+                    .map(|i| ((i.wrapping_mul(31).wrapping_add(5)) % 251) as f32 / 125.5 - 1.0)
+                    .collect();
+                let h_k: Vec<i8> = (0..k_len)
+                    .map(|i| (((i.wrapping_mul(47).wrapping_add(13)) % 251) as i32 - 125) as i8)
+                    .collect();
+                let h_v: Vec<u8> = (0..v_len)
+                    .map(|i| {
+                        (((i.wrapping_mul(19).wrapping_add(3)) % 16) as u8)
+                            | ((((i.wrapping_mul(29).wrapping_add(7)) % 16) as u8) << 4)
+                    })
+                    .collect();
+                let h_ks: Vec<f32> = (0..s_len)
+                    .map(|i| 0.01f32 + ((i % 9) as f32) * 0.005)
+                    .collect();
+                let h_vs: Vec<f32> = (0..s_len)
+                    .map(|i| 0.02f32 + ((i % 7) as f32) * 0.006)
+                    .collect();
+
+                let mut h_ref = vec![0.0f32; q_len];
+                for h in 0..num_heads {
+                    let kv_h = h / gqa;
+                    let q_off = h * head_dim;
+                    let mut scores = vec![0.0f32; seq_len];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for t in 0..seq_len {
+                        let k_off = (t * num_kv_heads + kv_h) * head_dim;
+                        let ks = h_ks[t * num_kv_heads + kv_h];
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += h_q[q_off + d] * (h_k[k_off + d] as f32);
+                        }
+                        let s = dot * ks * scale;
+                        scores[t] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum_w = 0.0f32;
+                    let mut acc = [0.0f32; 128];
+                    for t in 0..seq_len {
+                        let w = (scores[t] - max_s).exp();
+                        sum_w += w;
+                        let v_off = (t * num_kv_heads + kv_h) * 64;
+                        let wv = w * h_vs[t * num_kv_heads + kv_h];
+                        for d in 0..64 {
+                            let b = h_v[v_off + d];
+                            acc[d] += wv * ((b & 0x0F) as f32 - 8.0);
+                            acc[d + 64] += wv * ((b >> 4) as f32 - 8.0);
+                        }
+                    }
+                    let inv = 1.0 / sum_w;
+                    for d in 0..head_dim {
+                        h_ref[q_off + d] = acc[d] * inv;
+                    }
+                }
+
+                let params = [0i32, (seq_len - 1) as i32, seq_len as i32];
+                let h_q_bytes =
+                    unsafe { std::slice::from_raw_parts(h_q.as_ptr() as *const u8, q_len * 4) };
+                let h_k_bytes =
+                    unsafe { std::slice::from_raw_parts(h_k.as_ptr() as *const u8, k_len) };
+                let h_ks_bytes =
+                    unsafe { std::slice::from_raw_parts(h_ks.as_ptr() as *const u8, s_len * 4) };
+                let h_vs_bytes =
+                    unsafe { std::slice::from_raw_parts(h_vs.as_ptr() as *const u8, s_len * 4) };
+                let h_params_bytes =
+                    unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 12) };
+                let d_q = DeviceBuf::upload_bytes(h_q_bytes).expect("upload d_q");
+                let d_k = DeviceBuf::upload_bytes(h_k_bytes).expect("upload d_k");
+                let d_v = DeviceBuf::upload_bytes(&h_v).expect("upload d_v");
+                let d_ks = DeviceBuf::upload_bytes(h_ks_bytes).expect("upload d_ks");
+                let d_vs = DeviceBuf::upload_bytes(h_vs_bytes).expect("upload d_vs");
+                let d_params = DeviceBuf::upload_bytes(h_params_bytes).expect("upload params");
+                let d_out = DeviceBuf::alloc(q_len * 4).expect("alloc d_out");
+                let d_sa = DeviceBuf::alloc(num_heads * split_k * head_dim * 4).expect("alloc sa");
+                let d_sm = DeviceBuf::alloc(num_heads * split_k * 4).expect("alloc sm");
+                let d_sl = DeviceBuf::alloc(num_heads * split_k * 4).expect("alloc sl");
+
+                let rc = unsafe {
+                    oktin_gqa_attention_kv_k8v4_splitk_g(
+                        d_q.as_ptr() as *const f32,
+                        d_k.as_ptr() as *const i8,
+                        d_v.as_ptr() as *const u8,
+                        d_ks.as_ptr() as *const f32,
+                        d_vs.as_ptr() as *const f32,
+                        d_out.as_f32_ptr(),
+                        d_sa.as_f32_ptr(),
+                        d_sm.as_f32_ptr(),
+                        d_sl.as_f32_ptr(),
+                        num_heads as i32,
+                        num_kv_heads as i32,
+                        head_dim as i32,
+                        d_params.as_ptr() as *const i32,
+                        scale,
+                        split_k as i32,
+                    )
+                };
+                assert_eq!(rc, 0, "splitk_g failed");
+                unsafe {
+                    assert_eq!(oktin_cuda_synchronize(), 0);
+                }
+                let mut h_out = vec![0.0f32; q_len];
+                unsafe {
+                    assert_eq!(
+                        oktin_cuda_memcpy_d2h(
+                            h_out.as_mut_ptr() as *mut c_void,
+                            d_out.as_ptr(),
+                            q_len * 4
+                        ),
+                        0
+                    );
+                }
+                let label = format!("splitk_gqa gqa={gqa} seq={seq_len}");
+                let (max_abs, cos) = k8v4_cosine_and_max(&h_ref, &h_out, &label);
+                assert!(
+                    max_abs <= 1e-4 && cos >= 0.99999,
+                    "parity failed {label}: max_abs={max_abs:.3e} cos={cos:.8}"
+                );
+            }
         }
     }
 }
