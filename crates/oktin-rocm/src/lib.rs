@@ -549,7 +549,7 @@ impl RocmTransformerLayer {
     }
 }
 
-#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+#[cfg(test)]
 fn add_opt_bias(dst: &mut [f32], bias: Option<&[f32]>, name: &str) -> Result<(), RocmError> {
     if let Some(b) = bias {
         if b.len() != dst.len() {
