@@ -427,6 +427,95 @@ impl fmt::Display for CudaError {
 
 impl std::error::Error for CudaError {}
 
+/// Runs a lightweight live CUDA kernel parity suite on the active NVIDIA GPU against scalar CPU references.
+///
+/// Returns per-op `(op_name, max_abs_err)` on success, or an explicit [`CudaError`] if
+/// CUDA is not compiled, no NVIDIA GPU is available, or any kernel exceeds tolerance.
+pub fn run_live_cuda_parity() -> Result<Vec<(&'static str, f32)>, CudaError> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let dev = CudaDevice::new(256)?;
+        let mut results: Vec<(&'static str, f32)> = Vec::new();
+
+        // 1. argmax_sample
+        let logits = vec![0.1f32, -0.5, 4.2, 1.8, 3.9];
+        let got_idx = dev.argmax_sample(&logits)?;
+        if got_idx != 2 {
+            return Err(CudaError::KernelError(-1));
+        }
+        results.push(("cuda_argmax_sample", 0.0));
+
+        // 2. swiglu_silu_mul
+        let gate = vec![0.0f32, 1.0, -1.0, 2.0];
+        let up = vec![2.0f32, 3.0, 4.0, 0.5];
+        let sw_gpu = dev.swiglu_silu_mul(&gate, &up)?;
+        let mut sw_err = 0.0f32;
+        for (i, (&g, &u)) in gate.iter().zip(up.iter()).enumerate() {
+            let expected = (g / (1.0 + (-g).exp())) * u;
+            let got = sw_gpu[i];
+            if !got.is_finite() || !expected.is_finite() {
+                return Err(CudaError::KernelError(-2));
+            }
+            sw_err = sw_err.max((got - expected).abs());
+        }
+        if sw_err > 1e-5 {
+            return Err(CudaError::KernelError(-2));
+        }
+        results.push(("cuda_swiglu_silu_mul", sw_err));
+
+        // 3. bf16_gemv_matmul
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let w_bf16 = vec![
+            f32_to_bf16(1.0),
+            f32_to_bf16(2.0),
+            f32_to_bf16(3.0),
+            f32_to_bf16(4.0),
+            f32_to_bf16(-1.0),
+            f32_to_bf16(0.5),
+            f32_to_bf16(2.0),
+            f32_to_bf16(1.0),
+        ];
+        let x = vec![2.0f32, 1.0, 0.5, 0.25];
+        let gemv_gpu = dev.gemv_bf16(&w_bf16, &x, 1, 2, 4)?;
+        let gemv_ref = [6.5f32, -0.25f32];
+        let mut gemv_err = 0.0f32;
+        for (&got, &expected) in gemv_gpu.iter().zip(gemv_ref.iter()) {
+            if !got.is_finite() || !expected.is_finite() {
+                return Err(CudaError::KernelError(-3));
+            }
+            gemv_err = gemv_err.max((got - expected).abs());
+        }
+        if gemv_err > 1e-3 {
+            return Err(CudaError::KernelError(-3));
+        }
+        results.push(("cuda_gemv_bf16", gemv_err));
+
+        // 4. bf16_rmsnorm
+        let norm_w = vec![f32_to_bf16(1.0); 4];
+        let norm_gpu = dev.rmsnorm_bf16(&x, &norm_w, 4, 1e-5)?;
+        let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / 4.0;
+        let inv_rms = 1.0 / (mean_sq + 1e-5).sqrt();
+        let mut rms_err = 0.0f32;
+        for (i, &got) in norm_gpu.iter().enumerate() {
+            let expected = x[i] * inv_rms;
+            if !got.is_finite() || !expected.is_finite() {
+                return Err(CudaError::KernelError(-4));
+            }
+            rms_err = rms_err.max((got - expected).abs());
+        }
+        if rms_err > 1e-3 {
+            return Err(CudaError::KernelError(-4));
+        }
+        results.push(("cuda_rmsnorm_bf16", rms_err));
+
+        Ok(results)
+    }
+}
+
 pub trait DeviceBackend {
     fn name(&self) -> &str;
     fn rmsnorm_bf16(
@@ -1284,6 +1373,9 @@ mod tests {
         for i in 0..4 {
             assert!((norm_gpu[i] - x[i] * inv_rms).abs() < 1e-3);
         }
+
+        let live = run_live_cuda_parity().expect("run_live_cuda_parity must succeed on CUDA GPU");
+        assert_eq!(live.len(), 4);
     }
 
     #[test]
