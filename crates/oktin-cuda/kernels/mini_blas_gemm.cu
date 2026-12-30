@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstdlib>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
 typedef __nv_bfloat16 mini_bf16_t;
@@ -865,6 +866,196 @@ __global__ void kernel_mini_blas_q4_mma_64x128_prefill(
     mini_blas_q4_mma_body<128>(w_q4, w_scales, x_pairs, x_scales, x_bias, out, M, N, K);
 }
 
+// PR-B: Ampere+ (sm_80+) INT8 m16n8k32 Tensor Core prefill kernel (64x128 tile).
+// Uses explicit s8.s8 signedness into non-saturating s32 accumulators (group-64 max =
+// 64 * 127 * 15 = 121,920 << 2^31). Doubles MMA throughput per instruction vs m8n8k16
+// while reusing the zero-bank-conflict XOR-swizzled double-buffered SMEM layout.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ void mma_m16n8k32_s8(
+    int& d0, int& d1, int& d2, int& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    int c0, int c1, int c2, int c3
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(c0), "r"(c1), "r"(c2), "r"(c3)
+    );
+}
+#endif
+
+__global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
+    const uint8_t* __restrict__ w_q4,
+    const mini_bf16_t* __restrict__ w_scales,
+    const int2* __restrict__ x_pairs,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ x_bias,
+    float* __restrict__ out,
+    int M,
+    int N,
+    int K
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static constexpr int WM = 64;
+    static constexpr int WN = 128;
+    static constexpr int NI = 4; // 4 x n8 = 32 cols/warp
+
+    __shared__ __align__(16) signed char s_a[2][WM][64];
+    __shared__ __align__(16) signed char s_b[2][WN][64];
+    __shared__ float s_xs[2][WM];
+    __shared__ float s_xb[2][WM];
+    __shared__ float s_ws[2][WN];
+
+    const int tid = threadIdx.x;    // 0..255
+    const int warp_id = tid >> 5;   // 0..7
+    const int lane = tid & 31;      // 0..31
+    const int gid = lane >> 2;      // 0..7
+    const int tid4 = lane & 3;      // 0..3
+    const int wm = warp_id >> 2;    // 0..1 (32 rows/warp = 2 x m16)
+    const int wn = warp_id & 3;     // 0..3 (32 cols/warp = 4 x n8)
+
+    const int m0 = blockIdx.y * WM;
+    const int n0 = blockIdx.x * WN;
+    const int packed_u64 = K >> 4;
+    const int groups_k = K >> 6;
+    if (groups_k <= 0) return;
+
+    const uint2* w_u64 = reinterpret_cast<const uint2*>(w_q4);
+    const int4* x_i4 = reinterpret_cast<const int4*>(x_pairs);
+
+    // 2 m16 tiles x 4 n8 tiles x 4 floats (c0, c1 -> row gid; c2, c3 -> row gid+8)
+    float acc[2][NI][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+            acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const int m_base = wm * 32 + gid;
+    const int n_base = wn * 32 + gid;
+    const int k_off = tid4 << 2;
+    const int out_n0 = wn * 32 + (tid4 << 1);
+    const int swz_xor_a0 = ((m_base >> 1) & 3) << 4;
+    const int swz_xor_b0 = ((n_base >> 1) & 3) << 4;
+
+    int cur = 0;
+    load_mma_swz_x_tile(s_a[cur], s_xs[cur], s_xb[cur], x_i4, x_scales, x_bias, m0, 0, M, packed_u64, groups_k, tid);
+    load_mma_swz_w_tile<WN>(s_b[cur], s_ws[cur], w_u64, w_scales, n0, 0, N, packed_u64, groups_k, tid);
+    __syncthreads();
+
+    for (int g = 0; g < groups_k; ++g) {
+        int nxt = cur ^ 1;
+        if (g + 1 < groups_k) {
+            load_mma_swz_x_tile(s_a[nxt], s_xs[nxt], s_xb[nxt], x_i4, x_scales, x_bias, m0, g + 1, M, packed_u64, groups_k, tid);
+            load_mma_swz_w_tile<WN>(s_b[nxt], s_ws[nxt], w_u64, w_scales, n0, g + 1, N, packed_u64, groups_k, tid);
+        }
+
+        int idot[2][NI][4];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                idot[mi][ni][0] = 0; idot[mi][ni][1] = 0;
+                idot[mi][ni][2] = 0; idot[mi][ni][3] = 0;
+            }
+        }
+
+        // 2 x m16n8k32 covers full group_k = 64
+        #pragma unroll
+        for (int ks = 0; ks < 64; ks += 32) {
+            int ka0 = (ks ^ swz_xor_a0) + k_off;
+            int ka1 = ((ks + 16) ^ swz_xor_a0) + k_off;
+            int kb0 = (ks ^ swz_xor_b0) + k_off;
+            int kb1 = ((ks + 16) ^ swz_xor_b0) + k_off;
+
+            uint32_t b_reg[NI][2];
+            #pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                int nc = n_base + ni * 8;
+                b_reg[ni][0] = *reinterpret_cast<const uint32_t*>(&s_b[cur][nc][kb0]);
+                b_reg[ni][1] = *reinterpret_cast<const uint32_t*>(&s_b[cur][nc][kb1]);
+            }
+
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int mr0 = m_base + mi * 16;
+                int mr1 = mr0 + 8;
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_a[cur][mr0][ka0]);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_a[cur][mr1][ka0]);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_a[cur][mr0][ka1]);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_a[cur][mr1][ka1]);
+                #pragma unroll
+                for (int ni = 0; ni < NI; ++ni) {
+                    mma_m16n8k32_s8(
+                        idot[mi][ni][0], idot[mi][ni][1], idot[mi][ni][2], idot[mi][ni][3],
+                        a0, a1, a2, a3,
+                        b_reg[ni][0], b_reg[ni][1],
+                        idot[mi][ni][0], idot[mi][ni][1], idot[mi][ni][2], idot[mi][ni][3]
+                    );
+                }
+            }
+        }
+
+        float ws[NI][2];
+        #pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+            int nc = out_n0 + ni * 8;
+            ws[ni][0] = s_ws[cur][nc];
+            ws[ni][1] = s_ws[cur][nc + 1];
+        }
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            int mr0 = m_base + mi * 16;
+            int mr1 = mr0 + 8;
+            float xs0 = s_xs[cur][mr0], xb0 = s_xb[cur][mr0];
+            float xs1 = s_xs[cur][mr1], xb1 = s_xb[cur][mr1];
+            #pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                acc[mi][ni][0] = fmaf((float)idot[mi][ni][0] * xs0 + xb0, ws[ni][0], acc[mi][ni][0]);
+                acc[mi][ni][1] = fmaf((float)idot[mi][ni][1] * xs0 + xb0, ws[ni][1], acc[mi][ni][1]);
+                acc[mi][ni][2] = fmaf((float)idot[mi][ni][2] * xs1 + xb1, ws[ni][0], acc[mi][ni][2]);
+                acc[mi][ni][3] = fmaf((float)idot[mi][ni][3] * xs1 + xb1, ws[ni][1], acc[mi][ni][3]);
+            }
+        }
+
+        __syncthreads();
+        cur = nxt;
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int mg0 = m0 + m_base + mi * 16;
+        int mg1 = mg0 + 8;
+        if (mg0 < M) {
+            #pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                int ng = n0 + out_n0 + ni * 8;
+                if (ng < N) out[(size_t)mg0 * N + ng] = acc[mi][ni][0];
+                if (ng + 1 < N) out[(size_t)mg0 * N + ng + 1] = acc[mi][ni][1];
+            }
+        }
+        if (mg1 < M) {
+            #pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                int ng = n0 + out_n0 + ni * 8;
+                if (ng < N) out[(size_t)mg1 * N + ng] = acc[mi][ni][2];
+                if (ng + 1 < N) out[(size_t)mg1 * N + ng + 1] = acc[mi][ni][3];
+            }
+        }
+    }
+#else
+    (void)w_q4; (void)w_scales; (void)x_pairs; (void)x_scales; (void)x_bias;
+    (void)out; (void)M; (void)N; (void)K;
+#endif
+}
+
 extern "C" {
 
 int oktin_mini_blas_q4_dp4a_prefill(
@@ -938,6 +1129,49 @@ int oktin_mini_blas_q4_dp4a_prefill(
                 ((unsigned int)N + 127u) / 128u,
                 ((unsigned int)M + 63u) / 64u
             );
+            static std::atomic<int> s_mma_k32_ok[16]{};
+            bool use_k32 = false;
+            if ((((uintptr_t)w_q4 & 15u) == 0u) && (((uintptr_t)x_pairs & 15u) == 0u) && dev >= 0 && dev < 16) {
+                int st32 = s_mma_k32_ok[dev].load(std::memory_order_acquire);
+                if (st32 == 0) {
+                    const char* disable_k32 = std::getenv("OKTIN_CUDA_DISABLE_MMA_K32");
+                    if (disable_k32 != nullptr && disable_k32[0] == '1' && disable_k32[1] == '\0') {
+                        st32 = 1;
+                        s_mma_k32_ok[dev].store(st32, std::memory_order_release);
+                    } else {
+                        cudaFuncAttributes attr32{};
+                        if (cudaFuncGetAttributes(&attr32, kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill) == cudaSuccess) {
+                            st32 = (attr32.binaryVersion >= 80 && attr32.ptxVersion >= 80) ? 2 : 1;
+                            if (st32 == 2) {
+                                (void)cudaFuncSetAttribute(
+                                    kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared
+                                );
+                                (void)cudaGetLastError();
+                            }
+                            s_mma_k32_ok[dev].store(st32, std::memory_order_release);
+                        } else {
+                            (void)cudaGetLastError();
+                        }
+                    }
+                }
+                use_k32 = (st32 == 2);
+            }
+            if (use_k32) {
+                kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<<<grid128, 256, 0, (cudaStream_t)stream>>>(
+                    w_q4,
+                    (const mini_bf16_t*)w_scales_bf16,
+                    (const int2*)x_pairs,
+                    x_scales,
+                    x_bias,
+                    out,
+                    M,
+                    N,
+                    K
+                );
+                return (int)cudaGetLastError();
+            }
             kernel_mini_blas_q4_mma_64x128_prefill<<<grid128, 256, 0, (cudaStream_t)stream>>>(
                 w_q4,
                 (const mini_bf16_t*)w_scales_bf16,
