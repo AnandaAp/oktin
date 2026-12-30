@@ -42,7 +42,7 @@ fn jpeg_after_text_and_system() {
         serde_json::json!({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,abc"}});
     let mut req = serde_json::json!({"messages":[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"text","text":"read"},frame]}]});
     let (before, after, image) = prompt(&req).unwrap();
-    assert_eq!(image, "abc");
+    assert_eq!(image, Some("abc"));
     assert_eq!(
         before,
         "<|im_start|>system\nrules<|im_end|>\n<|im_start|>user\nread<|vision_start|>"
@@ -105,4 +105,25 @@ fn stops_at_the_first_complete_point() {
     assert!(checked_text(Some("point_2d"), "[3,4".into()).is_err());
     assert!(checked_text(Some("point_2d"), "try [2,3]".into()).is_err());
     assert!(checked_text(Some("point_2d"), "[3,4,5]".into()).is_err());
+}
+#[test]
+fn text_only_health_probe_preserves_chat_template() {
+    let body = serde_json::json!({"messages":[{"role":"user","content":"Reply only OK"}]});
+    let (pre, body, frame) = prompt(&body).unwrap();
+    assert!(pre.is_empty());
+    assert!(frame.is_none());
+    assert_eq!(
+        body,
+        "<|im_start|>user\nReply only OK<|im_end|>\n<|im_start|>assistant\n"
+    );
+}
+#[test]
+fn weight_cache_requires_a_pinned_revision() {
+    assert_eq!(cache_tag(None).unwrap(), None);
+    assert!(cache_tag(Some("main")).is_err());
+    let rev = "06d5faecff74840bab2be2425e9c42667a5d04fc";
+    assert_eq!(
+        cache_tag(Some(rev)).unwrap().unwrap(),
+        format!("qwen3-vl:q4-v1:{rev}")
+    );
 }

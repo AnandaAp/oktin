@@ -34,7 +34,7 @@ pub fn patches(img: &image::RgbImage) -> Vec<u8> {
     }
     data
 }
-pub fn prompt(req: &Value) -> Result<(String, String, &str)> {
+pub fn prompt(req: &Value) -> Result<(String, String, Option<&str>)> {
     let mut frame = None;
     let mut pre = String::new();
     let mut text = String::new();
@@ -47,8 +47,11 @@ pub fn prompt(req: &Value) -> Result<(String, String, &str)> {
         append_content(msg, &mut text, &mut pre, &mut frame)?;
         text.push_str("<|im_end|>\n");
     }
+    if text.is_empty() {
+        return Err("empty conversation".into());
+    }
     text.push_str("<|im_start|>assistant\n");
-    Ok((pre, text, frame.ok_or("missing screenshot")?))
+    Ok((pre, text, frame))
 }
 #[cfg(test)]
 mod tests;
@@ -117,4 +120,14 @@ fn append_content<'a>(
         }
     }
     Ok(())
+}
+
+pub fn cache_tag(revision: Option<&str>) -> Result<Option<String>> {
+    match revision {
+        None => Ok(None),
+        Some(rev) if rev.len() == 40 && rev.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            Ok(Some(format!("qwen3-vl:q4-v1:{rev}")))
+        }
+        _ => Err("OKTIN_OWL_REVISION must pin the exact checkpoint revision".into()),
+    }
 }

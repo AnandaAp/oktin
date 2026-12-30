@@ -134,6 +134,8 @@ impl Owl {
         {
             return Err("expected Qwen3-VL-8B".into());
         }
+        let revision = std::env::var("OKTIN_OWL_REVISION").ok();
+        let cache = oktin_owl::cache_tag(revision.as_deref())?;
         let tower = Tower::load(&loader)?;
         let mut decoder = oktin_daemon::cuda_loader::load_resident_cuda_with_options(
             &loader,
@@ -141,7 +143,7 @@ impl Owl {
             true,
             None,
             oktin_protocol::KvMode::Bf16,
-            None,
+            cache.as_deref(),
         )?;
         decoder.set_sampling(SamplingConfig {
             repeat_penalty: 1.,
@@ -155,9 +157,13 @@ impl Owl {
             frame: None,
         })
     }
-    fn complete(&mut self, req: &Value) -> Result<Value> {
-        let (before, after, raw) = prompt(req)?;
-        let start = Instant::now();
+    fn prefill_image(
+        &mut self,
+        before: String,
+        after: &str,
+        raw: &str,
+        limit: usize,
+    ) -> Result<(u32, usize, usize, bool)> {
         let image = STANDARD.decode(raw)?;
         let cached = self.frame.as_ref().is_some_and(|(v, ..)| v == &image);
         if !cached {
@@ -170,18 +176,81 @@ impl Owl {
         let mut ids = self.tok.encode(before, false)?.get_ids().to_vec();
         let first = ids.len();
         ids.extend(std::iter::repeat_n(151655, h * w));
-        ids.extend_from_slice(self.tok.encode(after.as_str(), false)?.get_ids());
-        let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
+        ids.extend_from_slice(self.tok.encode(after, false)?.get_ids());
         if ids.len() + limit > self.decoder.cfg.max_seq {
             return Err("context limit exceeded".into());
         }
-        let visual = start.elapsed().as_secs_f64() * 1000.;
+
         let reuse = self.prefix.take().is_some_and(|p| p == ids[..first]) && cached;
         let cache_n = if reuse { first + h * w } else { 0 };
-        let mut next = self
+        let next = self
             .decoder
             .prefill_qwen3_vl(&ids, first, *h, *w, features, reuse)?;
         self.prefix = Some(ids[..first].to_vec());
+
+        Ok((next, ids.len(), cache_n, cached))
+    }
+    fn complete(&mut self, req: &Value) -> Result<Value> {
+        let (before, after, raw) = prompt(req)?;
+        let start = Instant::now();
+        let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
+
+        let (answer, prompt_tokens, completion_tokens, cache_n, cached, end, ms) =
+            if let Some(raw) = raw {
+                let (next, count, cache_n, cached) =
+                    self.prefill_image(before, &after, raw, limit)?;
+                let (text, generated, end, ms) =
+                    self.decode_image(req, &after, limit, next, count)?;
+                (text, count, generated, cache_n, cached, end, ms)
+            } else {
+                self.prefix = None;
+                self.decoder.clear_kv();
+                let tokens = self.tok.encode(after, false)?;
+                if tokens.len() + limit > self.decoder.cfg.max_seq {
+                    return Err("context limit exceeded".into());
+                }
+                let mut decode = None;
+                let mut answer = Vec::new();
+                self.decoder
+                    .generate_stream(tokens.get_ids(), limit, Some(151645), |id| {
+                        decode.get_or_insert_with(Instant::now);
+                        if id == 151643 {
+                            return false;
+                        }
+                        answer.push(id);
+                        true
+                    })?;
+                let end = if answer.len() == limit {
+                    "length"
+                } else {
+                    "stop"
+                };
+                (
+                    self.tok.decode(&answer, true)?,
+                    tokens.len(),
+                    answer.len(),
+                    0,
+                    false,
+                    end,
+                    decode.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.),
+                )
+            };
+        let prefill_ms = start.elapsed().as_secs_f64() * 1000. - ms;
+        Ok(json!({
+            "id":"chatcmpl-owl","object":"chat.completion","model":MODEL,
+            "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":end}],
+            "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens},
+            "timings":{"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_cached":cached,"cache_n":cache_n}
+        }))
+    }
+    fn decode_image(
+        &mut self,
+        req: &Value,
+        after: &str,
+        limit: usize,
+        mut next: u32,
+        count: usize,
+    ) -> Result<(String, usize, &'static str, f64)> {
         let decode = Instant::now();
         let mut answer = Vec::new();
         let grammar = req["grammar"].as_str().or_else(|| {
@@ -200,9 +269,7 @@ impl Owl {
                 }
             }
             if answer.len() < limit {
-                next = self
-                    .decoder
-                    .forward_token(next, ids.len() + answer.len() - 1)?;
+                next = self.decoder.forward_token(next, count + answer.len() - 1)?;
             }
         }
         let end = if checked.is_none() && answer.len() == limit {
@@ -215,12 +282,7 @@ impl Owl {
             None => oktin_owl::checked_text(grammar, self.tok.decode(&answer, true)?)?,
         };
         let ms = decode.elapsed().as_secs_f64() * 1000.;
-        Ok(
-            json!({"id":"chatcmpl-owl","object":"chat.completion","model":MODEL,
- "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":end}],
- "usage":{"prompt_tokens":ids.len(),"completion_tokens":answer.len(),"total_tokens":ids.len()+answer.len()},
- "timings":{"predicted_ms":ms,"vision_ms":visual,"vision_cached":cached,"cache_n":cache_n}}),
-        )
+        Ok((text, answer.len(), end, ms))
     }
     fn handle(&mut self, r: &mut Request) -> Result<Value> {
         match (r.method().as_str(), r.url()) {
