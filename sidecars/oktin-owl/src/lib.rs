@@ -13,27 +13,6 @@ pub fn grid(width: u32, height: u32) -> Result<(usize, usize)> {
     let w = (2048. * ratio).sqrt().round() as usize;
     Ok((h, w))
 }
-pub fn patches(img: &image::RgbImage) -> Vec<u8> {
-    let mut data = Vec::with_capacity(img.as_raw().len() * 2);
-    for y in (0..img.height()).step_by(32) {
-        for x in (0..img.width()).step_by(32) {
-            for dy in [0, 16] {
-                for dx in [0, 16] {
-                    for c in 0..3 {
-                        for _ in 0..2 {
-                            for py in 0..16 {
-                                for px in 0..16 {
-                                    data.push(img.get_pixel(x + dx + px, y + dy + py)[c]);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    data
-}
 pub fn prompt(req: &Value) -> Result<(String, String, Option<&str>)> {
     let mut frame = None;
     let mut pre = String::new();

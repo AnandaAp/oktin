@@ -8,22 +8,6 @@ fn merged_grid_is_bounded_and_matches_aspect() {
     assert!(grid(65535, 65535).is_err());
 }
 #[test]
-fn qwen_patch_order_and_temporal_duplication() {
-    let img = image::RgbImage::from_fn(64, 32, |x, y| image::Rgb([x as u8, y as u8, 255]));
-    let p = patches(&img);
-    assert_eq!(p.len(), 8 * 1536);
-    for (i, (x, y)) in [(0, 0), (16, 0), (0, 16), (16, 16), (32, 0)]
-        .into_iter()
-        .enumerate()
-    {
-        let row = &p[i * 1536..][..1536];
-        assert_eq!(row[0], x as u8);
-        assert_eq!(row[512], y as u8);
-        assert_eq!(row[1024], 255);
-        assert_eq!(row[..256], row[256..512]);
-    }
-}
-#[test]
 fn preserves_chat_order_and_validates_frames() {
     let body = serde_json::json!({"messages":[{"role":"user","content":[
         {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
@@ -208,10 +192,53 @@ fn selects_shapes_and_deepstack_from_checkpoint() {
         let shapes = spec.weights();
         assert_eq!(shapes.len(), 3 + depth * 12 + 4 * 6);
         assert_eq!(shapes.last().unwrap().1, [output]);
+        assert_eq!(shapes[3].1, [width]);
+        assert_eq!(shapes[5].1, [3 * width, width]);
+        assert_eq!(shapes[9].1, [width]);
+        let merger = 3 + 12 * depth;
+        assert_eq!(shapes[merger].1, [width]);
+        assert_eq!(shapes[merger + 2].1, [4 * width, 4 * width]);
+        assert_eq!(shapes[merger + 4].1, [output, 4 * width]);
+        assert_eq!(shapes[merger + 6].0, "deepstack_merger_list.0.norm.weight");
+        assert_eq!(shapes[merger + 6].1, [4 * width]);
+        for invalid in [0, 17, 16385] {
+            cfg["out_hidden_size"] = serde_json::json!(invalid);
+            assert!(VisionSpec::parse(&cfg).is_err());
+        }
+        cfg["out_hidden_size"] = serde_json::json!(output);
+        for bad in [[1, 1, 7], [1, 2, 2], [9, 8, 7]] {
+            cfg["deepstack_visual_indexes"] = serde_json::json!(bad);
+            assert!(VisionSpec::parse(&cfg).is_err());
+        }
+        cfg["deepstack_visual_indexes"] = serde_json::json!(taps);
+        cfg["depth"] = serde_json::json!(128);
+        assert!(VisionSpec::parse(&cfg).is_ok());
+        cfg["depth"] = serde_json::json!(129);
+        assert!(VisionSpec::parse(&cfg).is_err());
+        cfg["depth"] = serde_json::json!(depth);
         cfg["num_heads"] = serde_json::json!(0);
         assert!(VisionSpec::parse(&cfg).is_err());
         cfg["num_heads"] = serde_json::json!(16);
         cfg["deepstack_visual_indexes"] = serde_json::json!([8, 15, depth]);
         assert!(VisionSpec::parse(&cfg).is_err());
     }
+}
+
+#[test]
+fn fallback_ignores_invalid_scores_and_breaks_ties_stably() {
+    let choices = vec![
+        (0, "1".into()),
+        (1, "2".into()),
+        (2, " ".into()),
+        (3, "9".into()),
+        (4, "8".into()),
+    ];
+    assert_eq!(
+        best_point_token("[", &choices, &[5., 5., 8., f32::INFINITY]),
+        Some(0)
+    );
+    assert_eq!(
+        best_point_token("[", &choices, &[3., 2., 9., f32::NAN]),
+        Some(0)
+    );
 }
