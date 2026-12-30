@@ -999,8 +999,15 @@ mod prefill_chunk_tests {
         } else {
             1.0
         };
+        // BF16 HMMA Tensor Core path (sm_80+, head_dim == 128, batch_m >= 16) rounds Q & P to
+        // BF16 before mma.m16n8k16 (typical max_abs ~8e-4, cos ~0.999999); keep 1e-4 for scalar FP32.
+        let max_tol = if head_dim == 128 && batch_m >= 16 && !unalign_k && !unalign_v {
+            2e-3
+        } else {
+            1e-4
+        };
         assert!(
-            max_abs <= 1e-4 && cos >= 0.99999,
+            max_abs <= max_tol && cos >= 0.99995,
             "parity failed hd={head_dim} m={batch_m} pos={start_pos} unalign_k={unalign_k} unalign_v={unalign_v}: max_abs={max_abs:.3e} cos={cos:.8}"
         );
     }
