@@ -38,7 +38,7 @@ pub fn print_usage() {
          Flags:\n\
            -v, --version Show version for oktin\n\
            -h, --help    Show help (use 'oktin <command> --help' for command details)",
-        env!("CARGO_PKG_VERSION")
+        oktin_daemon::DISPLAY_VERSION
     );
 }
 

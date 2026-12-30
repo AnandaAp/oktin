@@ -108,6 +108,24 @@ pub fn cmd_parity(args: &[String]) {
         println!("[{tag}] {name:<22} max_abs={err:.2e}");
     }
     if all_backends {
+        let mut cuda_failed = false;
+        let cuda_status = if cfg!(feature = "cuda") {
+            match oktin_cuda::run_live_cuda_parity() {
+                Ok(ops) => {
+                    for (name, err) in &ops {
+                        println!("[CUDA-PASS] {name:<22} max_abs={err:.2e}");
+                    }
+                    format!("PASS (live CUDA: {}/{} ops)", ops.len(), ops.len())
+                }
+                Err(oktin_cuda::CudaError::DeviceUnavailable) => "no-device".to_string(),
+                Err(e) => {
+                    cuda_failed = true;
+                    format!("FAIL ({e})")
+                }
+            }
+        } else {
+            "not-compiled".to_string()
+        };
         let mut rocm_failed = false;
         let rocm_status = if cfg!(feature = "rocm") {
             match oktin_rocm::run_live_hip_parity() {
@@ -133,11 +151,7 @@ pub fn cmd_parity(args: &[String]) {
             } else {
                 format!("FAIL (live SIMD: {cpu_simd_passed}/{})", cpu_simd.len())
             },
-            if cfg!(feature = "cuda") {
-                "compiled"
-            } else {
-                "not-compiled"
-            },
+            cuda_status,
             rocm_status,
             if cfg!(feature = "metal") {
                 "compiled"
@@ -150,9 +164,11 @@ pub fn cmd_parity(args: &[String]) {
                 "not-compiled"
             }
         );
-        if rocm_failed {
+        if cuda_failed || rocm_failed {
+            let gpu_fail_count = usize::from(cuda_failed) + usize::from(rocm_failed);
+            let total_failed = failed + gpu_fail_count;
             println!(
-                "SUMMARY: passed={passed}/{} failed=1 (ROCm live HIP parity failed)",
+                "SUMMARY: passed={passed}/{} failed={total_failed} (GPU live parity failed)",
                 reports.len()
             );
             process::exit(1);

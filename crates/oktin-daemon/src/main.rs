@@ -1104,10 +1104,7 @@ fn daemon_start_timeout_secs(
 }
 
 fn ensure_daemon_running_timeout_secs() -> u64 {
-    #[cfg(target_os = "linux")]
-    let storage = oktin_hw::profile::detect_storage_class_linux().0;
-    #[cfg(not(target_os = "linux"))]
-    let storage = oktin_hw::profile::StorageClass::Nvme;
+    let storage = oktin_hw::profile::detect_storage_class().0;
     let override_val = env::var("OKTIN_DAEMON_START_TIMEOUT_SECS").ok();
     daemon_start_timeout_secs(storage, override_val.as_deref())
 }
@@ -1585,7 +1582,7 @@ fn cmd_run(args: &[String]) {
                     "oktin-cli",
                     "run_banner",
                     "v{} {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM | mode={:?}",
-                    env!("CARGO_PKG_VERSION"),
+                    oktin_daemon::DISPLAY_VERSION,
                     gpu_name,
                     effective_device.to_uppercase(),
                     chosen_quant.to_uppercase(),
@@ -1598,7 +1595,7 @@ fn cmd_run(args: &[String]) {
                     "oktin-cli",
                     "run_banner",
                     "v{} {model} | CPU | {} | ctx={ctx_len} | mode={:?}",
-                    env!("CARGO_PKG_VERSION"),
+                    oktin_daemon::DISPLAY_VERSION,
                     chosen_quant.to_uppercase(),
                     profile.governor_mode
                 );
@@ -2007,7 +2004,7 @@ fn main() {
         "cache" => cmd_cache(&args[1..]),
         "schema" => cmd_schema(),
         "version" | "--version" | "-v" => {
-            println!("oktin version is {}", env!("CARGO_PKG_VERSION"));
+            println!("oktin version is {}", oktin_daemon::DISPLAY_VERSION);
         }
         other => {
             if !io::stdin().is_terminal()

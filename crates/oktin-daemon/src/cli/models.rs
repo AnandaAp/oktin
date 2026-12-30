@@ -1009,12 +1009,34 @@ pub(crate) fn cmd_pull(args: &[String]) {
         }
     };
 
+    let remote_file_exists = |file: &str| -> bool {
+        let url = format!("{endpoint}/{repo}/resolve/main/{file}");
+        Command::new("curl")
+            .args([
+                "-fsIL",
+                "--connect-timeout",
+                "15",
+                "--proto",
+                proto,
+                "--max-redirs",
+                "5",
+                "--",
+            ])
+            .arg(&url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
     download_file("config.json", false);
     download_file("tokenizer.json", false);
-    let has_index = dest_dir.join("model.safetensors.index.json").exists();
+    let has_index = dest_dir.join("model.safetensors.index.json").exists()
+        || remote_file_exists("model.safetensors.index.json");
     if has_index || !download_file("model.safetensors", true) {
         // Large models (3B/7B/8B+) use sharded SafeTensors via model.safetensors.index.json
-        if !download_file("model.safetensors.index.json", true) {
+        if !download_file("model.safetensors.index.json", !has_index) {
             oktin_log!(
                 LogLevel::Error,
                 "oktin-cli",

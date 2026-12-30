@@ -319,6 +319,96 @@ pub fn detect_storage_class_linux() -> (StorageClass, usize) {
     (StorageClass::Unknown, 4096)
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_windows_physical_disk_csv(csv: &str) -> (StorageClass, usize) {
+    let rank = |class: StorageClass| match class {
+        StorageClass::Nvme => 4,
+        StorageClass::SataSsd => 3,
+        StorageClass::Ufs => 2,
+        StorageClass::EmmcSd => 1,
+        StorageClass::Unknown => 0,
+    };
+
+    let mut best = (StorageClass::Unknown, 4096usize);
+    for raw_line in csv.lines().skip(1) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line
+            .split(',')
+            .map(|c| c.trim().trim_matches('"'))
+            .collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let bus = cols[0].to_ascii_lowercase();
+        let media = cols[1].to_ascii_lowercase();
+        let sector = cols[2]
+            .parse::<usize>()
+            .ok()
+            .filter(|&v| v >= 512)
+            .unwrap_or(4096);
+
+        let class = if bus.contains("nvme") {
+            StorageClass::Nvme
+        } else if bus.contains("ufs") {
+            StorageClass::Ufs
+        } else if bus.contains("sd") || bus.contains("mmc") {
+            StorageClass::EmmcSd
+        } else if media.contains("ssd") {
+            StorageClass::SataSsd
+        } else {
+            StorageClass::Unknown
+        };
+
+        if rank(class) > rank(best.0) {
+            best = (class, sector);
+        }
+    }
+    best
+}
+
+pub fn detect_storage_class() -> (StorageClass, usize) {
+    #[cfg(target_os = "linux")]
+    {
+        detect_storage_class_linux()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-PhysicalDisk | Select-Object -First 8 BusType,MediaType,PhysicalSectorSize | ConvertTo-Csv -NoTypeInformation",
+            ])
+            .output();
+        if let Ok(output) = out
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let parsed = parse_windows_physical_disk_csv(&text);
+            if parsed.0 != StorageClass::Unknown {
+                return parsed;
+            }
+        }
+        (StorageClass::Unknown, 4096)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if cfg!(target_arch = "aarch64") {
+            (StorageClass::Nvme, 4096)
+        } else {
+            (StorageClass::SataSsd, 4096)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        (StorageClass::Unknown, 4096)
+    }
+}
+
 fn detect_kernel_caps(os: OsKind) -> KernelCaps {
     match os {
         OsKind::Linux | OsKind::Android => {
@@ -364,7 +454,7 @@ impl OktinDeviceProfile {
         let os = OsKind::detect();
         let hw = HardwareProfile::detect();
         let page_size = detect_page_size();
-        let (storage_class, fs_sector_size) = detect_storage_class_linux();
+        let (storage_class, fs_sector_size) = detect_storage_class();
         let kernel_features = detect_kernel_caps(os);
         let cpu_isa = CpuIsaFlags::from_features(&hw.simd_features);
         let cpu_topology = detect_core_topology(hw.logical_cores);
@@ -534,5 +624,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_parse_windows_physical_disk_csv() {
+        let nvme_csv = "\"BusType\",\"MediaType\",\"PhysicalSectorSize\"\n\"SATA\",\"SSD\",\"512\"\n\"NVMe\",\"SSD\",\"4096\"\n";
+        assert_eq!(
+            parse_windows_physical_disk_csv(nvme_csv),
+            (StorageClass::Nvme, 4096)
+        );
+
+        let sata_csv =
+            "\"BusType\",\"MediaType\",\"PhysicalSectorSize\"\n\"SATA\",\"SSD\",\"512\"\n";
+        assert_eq!(
+            parse_windows_physical_disk_csv(sata_csv),
+            (StorageClass::SataSsd, 512)
+        );
+
+        let mmc_csv =
+            "\"BusType\",\"MediaType\",\"PhysicalSectorSize\"\n\"SD\",\"Unspecified\",\"4096\"\n";
+        assert_eq!(
+            parse_windows_physical_disk_csv(mmc_csv),
+            (StorageClass::EmmcSd, 4096)
+        );
+
+        assert_eq!(
+            parse_windows_physical_disk_csv(""),
+            (StorageClass::Unknown, 4096)
+        );
+        assert_eq!(
+            parse_windows_physical_disk_csv("bad,row\n"),
+            (StorageClass::Unknown, 4096)
+        );
     }
 }
