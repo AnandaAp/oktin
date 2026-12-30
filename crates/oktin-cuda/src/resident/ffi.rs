@@ -204,6 +204,20 @@ unsafe extern "C" {
         inter_dim: i32,
         in_dim: i32,
     ) -> i32;
+    pub(super) fn oktin_q4_gemv_swiglu_q8_dp4a(
+        gate_w: *const u8,
+        gate_s: *const c_void,
+        up_w: *const u8,
+        up_s: *const c_void,
+        d_x_pairs: *const c_void,
+        d_x_scales: *const f32,
+        d_x_bias: *const f32,
+        d_out_pairs: *mut c_void,
+        d_out_scales: *mut f32,
+        d_out_bias: *mut f32,
+        inter_dim: i32,
+        in_dim: i32,
+    ) -> i32;
     pub(super) fn oktin_residual_add_rmsnorm(
         d_hidden: *mut f32,
         d_proj: *const f32,

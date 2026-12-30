@@ -193,6 +193,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/oktin_kernels.cu");
     println!("cargo:rerun-if-changed=kernels/mini_blas_gemm.cu");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=OKTIN_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
@@ -298,8 +299,17 @@ fn main() {
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");
         }
+        let embed_ptx = env::var("OKTIN_CUDA_EMBED_PTX")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         if arch_list.len() == 1 {
-            cmd.arg(format!("-arch={}", arch_list[0]));
+            // Single-arch builds emit SASS-only (`code=sm_XX`) by default to reclaim
+            // ~150-300 KiB of redundant PTX; opt into forward-compat PTX via
+            // `OKTIN_CUDA_EMBED_PTX=1` or multi-arch `OKTIN_CUDA_ARCH=sm_XX,sm_YY`.
+            cmd.arg(arch_to_gencode(&arch_list[0]));
+            if embed_ptx {
+                cmd.arg(arch_to_ptx_gencode(&arch_list[0]));
+            }
         } else {
             for arch in &arch_list {
                 cmd.arg(arch_to_gencode(arch));
