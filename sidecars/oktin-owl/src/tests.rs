@@ -187,3 +187,31 @@ fn legal_logits_close_the_object_instead_of_stopping_early() {
     assert_eq!(best_point_token("[10,", &choices, &logits), Some(2));
     assert_eq!(best_point_token("bad", &choices, &logits), None);
 }
+
+#[test]
+fn selects_shapes_and_deepstack_from_checkpoint() {
+    for (width, ff, depth, taps, output) in [
+        (1024, 4096, 24, [5, 11, 17], 2048),
+        (1024, 4096, 24, [5, 11, 17], 2560),
+        (1152, 4304, 27, [8, 16, 24], 4096),
+        (1152, 4304, 27, [8, 16, 24], 5120),
+        (1152, 4304, 27, [8, 16, 24], 2048),
+    ] {
+        let mut cfg = serde_json::json!({"hidden_size":width,"intermediate_size":ff,"num_heads":16,
+            "depth":depth,"deepstack_visual_indexes":taps,"out_hidden_size":output,
+            "in_channels":3,"num_position_embeddings":2304,"patch_size":16,"temporal_patch_size":2,
+            "spatial_merge_size":2,"hidden_act":"gelu_pytorch_tanh"});
+        let spec = VisionSpec::parse(&cfg).unwrap();
+        assert_eq!(spec.head_dim(), width / 16);
+        assert_eq!(spec.taps, taps);
+        assert_eq!(spec.projection, output);
+        let shapes = spec.weights();
+        assert_eq!(shapes.len(), 3 + depth * 12 + 4 * 6);
+        assert_eq!(shapes.last().unwrap().1, [output]);
+        cfg["num_heads"] = serde_json::json!(0);
+        assert!(VisionSpec::parse(&cfg).is_err());
+        cfg["num_heads"] = serde_json::json!(16);
+        cfg["deepstack_visual_indexes"] = serde_json::json!([8, 15, depth]);
+        assert!(VisionSpec::parse(&cfg).is_err());
+    }
+}

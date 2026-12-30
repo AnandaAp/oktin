@@ -134,3 +134,6 @@ pub fn cache_tag(revision: Option<&str>) -> Result<Option<String>> {
 
 mod point;
 pub use point::{PointStatus, best_point_token, point_status};
+
+mod spec;
+pub use spec::VisionSpec;
