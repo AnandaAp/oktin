@@ -126,13 +126,15 @@ cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets --
 
 ---
 
-## Contributors
+## Sponsors
 
-<a href="https://github.com/oktin-labs/oktin/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=oktin-labs/oktin&max=20&columns=10" alt="Oktin Contributors" />
+Oktin is built and maintained independently as a 100% open-source Apache-2.0 project with no paywalled features. Sponsorships go directly toward cloud GPU testing (T4, L4, A100, ROCm), real hardware test devices (ARM64 SBCs, low-VRAM GPUs, Intel Arc), and cross-platform validation.
+
+<a href="https://github.com/sponsors/alifakbxr">
+  <img src="https://img.shields.io/badge/Sponsor%20on%20GitHub-alifakbxr-black?style=for-the-badge&logo=githubsponsors" alt="Sponsor alifakbxr on GitHub" />
 </a>
 
-See the full live list on [GitHub Contributors](https://github.com/oktin-labs/oktin/graphs/contributors) *(if a recent contributor's avatar isn't visible yet, the CDN cache refreshes automatically within ~72 hours)*.
+[Become a sponsor on GitHub Sponsors](https://github.com/sponsors/alifakbxr) (monthly tiers from $5/mo and one-time tiers available).
 
 ---
 
