@@ -983,7 +983,9 @@ int oktin_bf16_gemv_fast(
 // Packing: 2 weights per byte, lo = (q0 + 8), hi = (q1 + 8) << 4
 // Scale: 1 BF16 scale per 64 weights (0.53125 bytes/weight â€” tighter than GGUF Q4_K_M!)
 static inline bool oktin_q4_use_u128(int in_dim) {
-    return ((in_dim & 1023) == 0 && in_dim >= 1024) || ((in_dim & 63) == 0 && in_dim >= 4096);
+    // 16B uint4 = 32 Q4 weights; 256-elem alignment guarantees an even number of uint4 loads
+    // (complete 2-lane Q4_G64 groups), unlocking 128-bit coalesced loads on 1536/2560/3584 dims.
+    return (in_dim & 255) == 0 && in_dim >= 256;
 }
 
 // Per-device cached hardware __dp4a capability (sm_61+).
@@ -2371,20 +2373,26 @@ __global__ void kernel_q4_gemv_dp4a_u128(
     float sum1 = 0.0f;
     bool is_group_leader = ((lane & 1) == 0);
 
-    int full_u128 = packed_u128 & ~31;
-    for (int col16 = lane; col16 < full_u128; col16 += 32) {
-        int col8_a = col16 * 2;
-        int g = col16 >> 1; // 2 lanes share one 64-weight group
-        int4 xva = __ldg(&x_i4[col8_a]);
-        int4 xvb = __ldg(&x_i4[col8_a + 1]);
-        int dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
-        dot0 += __shfl_down_sync(0xffffffff, dot0, 1);
+    for (int base = 0; base < packed_u128; base += 32) {
+        int col16 = base + lane;
+        bool active = (col16 < packed_u128);
+        int dot0 = 0;
         int dot1 = 0;
+        if (active) {
+            int col8_a = col16 * 2;
+            int4 xva = __ldg(&x_i4[col8_a]);
+            int4 xvb = __ldg(&x_i4[col8_a + 1]);
+            dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
+            if (has_row1) {
+                dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
+            }
+        }
+        dot0 += __shfl_down_sync(0xffffffff, dot0, 1);
         if (has_row1) {
-            dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
             dot1 += __shfl_down_sync(0xffffffff, dot1, 1);
         }
-        if (is_group_leader) {
+        if (active && is_group_leader) {
+            int g = col16 >> 1; // 2 lanes share one 64-weight group
             float xs = __ldg(&x_scales[g]);
             float xb = __ldg(&x_bias[g]);
             float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
@@ -2393,22 +2401,6 @@ __global__ void kernel_q4_gemv_dp4a_u128(
                 float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
                 sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
             }
-        }
-    }
-    for (int col16 = full_u128 + lane; col16 < packed_u128; col16 += 32) {
-        int col8_a = col16 * 2;
-        int g = col16 >> 1;
-        int4 xva = __ldg(&x_i4[col8_a]);
-        int4 xvb = __ldg(&x_i4[col8_a + 1]);
-        float xs = __ldg(&x_scales[g]);
-        float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
-        int dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
-        float sw0 = oktin_bf16_to_f32(__ldg(&s0[g]));
-        sum0 = fmaf((float)dot0 * xs + xb, sw0, sum0);
-        if (has_row1) {
-            int dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
-            float sw1 = oktin_bf16_to_f32(__ldg(&s1[g]));
-            sum1 = fmaf((float)dot1 * xs + xb, sw1, sum1);
         }
     }
 
@@ -2479,19 +2471,34 @@ __global__ void kernel_q4_gemv_dp4a_lmhead_smem(
     }
 
     bool is_group_leader = ((lane & 1) == 0);
-    for (int col16 = lane; col16 < packed_u128; col16 += 32) {
-        int col8_a = col16 * 2;
-        int g = col16 >> 1;
-        int4 xva = s_x[col8_a];
-        int4 xvb = s_x[col8_a + 1];
-        float xs = s_xs[g];
-        float xb = is_group_leader ? s_xb[g] : 0.0f;
-
+    for (int base = 0; base < packed_u128; base += 32) {
+        int col16 = base + lane;
+        bool active = (col16 < packed_u128);
+        int d[4] = {0, 0, 0, 0};
+        if (active) {
+            int col8_a = col16 * 2;
+            int4 xva = s_x[col8_a];
+            int4 xvb = s_x[col8_a + 1];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r == 0 || has_r[r]) {
+                    d[r] = oktin_dp4a_q4_u128(__ldg(&w_ptr[r][col16]), xva, xvb);
+                }
+            }
+        }
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            if (r == 0 || has_r[r]) {
-                int d = oktin_dp4a_q4_u128(__ldg(&w_ptr[r][col16]), xva, xvb);
-                sum[r] = fmaf((float)d * xs + xb, oktin_bf16_to_f32(__ldg(&s_ptr[r][g])), sum[r]);
+            d[r] += __shfl_down_sync(0xffffffff, d[r], 1);
+        }
+        if (active && is_group_leader) {
+            int g = col16 >> 1;
+            float xs = s_xs[g];
+            float xb = s_xb[g];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r == 0 || has_r[r]) {
+                    sum[r] = fmaf((float)d[r] * xs + xb, oktin_bf16_to_f32(__ldg(&s_ptr[r][g])), sum[r]);
+                }
             }
         }
     }
@@ -2644,19 +2651,32 @@ __global__ void kernel_q4_gemv_qkv_dp4a_impl(
         const uint4* w0 = (const uint4*)w0_bytes;
         const uint4* w1 = (const uint4*)w1_bytes;
         bool is_group_leader = ((lane & 1) == 0);
-        for (int col16 = lane; col16 < packed_u128; col16 += 32) {
-            int col8_a = col16 * 2;
-            int g = col16 >> 1;
-            int4 xva = __ldg(&x_i4[col8_a]);
-            int4 xvb = __ldg(&x_i4[col8_a + 1]);
-            float xs = __ldg(&x_scales[g]);
-            float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
-
-            int dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
-            sum0 = fmaf((float)dot0 * xs + xb, oktin_bf16_to_f32(__ldg(&s0[g])), sum0);
+        for (int base = 0; base < packed_u128; base += 32) {
+            int col16 = base + lane;
+            bool active = (col16 < packed_u128);
+            int dot0 = 0;
+            int dot1 = 0;
+            if (active) {
+                int col8_a = col16 * 2;
+                int4 xva = __ldg(&x_i4[col8_a]);
+                int4 xvb = __ldg(&x_i4[col8_a + 1]);
+                dot0 = oktin_dp4a_q4_u128(__ldg(&w0[col16]), xva, xvb);
+                if (has_row1) {
+                    dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
+                }
+            }
+            dot0 += __shfl_down_sync(0xffffffff, dot0, 1);
             if (has_row1) {
-                int dot1 = oktin_dp4a_q4_u128(__ldg(&w1[col16]), xva, xvb);
-                sum1 = fmaf((float)dot1 * xs + xb, oktin_bf16_to_f32(__ldg(&s1[g])), sum1);
+                dot1 += __shfl_down_sync(0xffffffff, dot1, 1);
+            }
+            if (active && is_group_leader) {
+                int g = col16 >> 1;
+                float xs = __ldg(&x_scales[g]);
+                float xb = __ldg(&x_bias[g]);
+                sum0 = fmaf((float)dot0 * xs + xb, oktin_bf16_to_f32(__ldg(&s0[g])), sum0);
+                if (has_row1) {
+                    sum1 = fmaf((float)dot1 * xs + xb, oktin_bf16_to_f32(__ldg(&s1[g])), sum1);
+                }
             }
         }
 #endif
@@ -2786,23 +2806,37 @@ __global__ void kernel_q4_gemv_swiglu_dp4a_impl(
         const uint4* wg1 = (const uint4*)wg1_b;
         const uint4* wu1 = (const uint4*)wu1_b;
         bool is_group_leader = ((lane & 1) == 0);
-        for (int col16 = lane; col16 < packed_u128; col16 += 32) {
-            int col8_a = col16 * 2;
-            int g = col16 >> 1;
-            int4 xva = __ldg(&x_i4[col8_a]);
-            int4 xvb = __ldg(&x_i4[col8_a + 1]);
-            float xs = __ldg(&x_scales[g]);
-            float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
-
-            int dg0 = oktin_dp4a_q4_u128(__ldg(&wg0[col16]), xva, xvb);
-            sum_g0 = fmaf((float)dg0 * xs + xb, oktin_bf16_to_f32(__ldg(&sg0[g])), sum_g0);
-            int du0 = oktin_dp4a_q4_u128(__ldg(&wu0[col16]), xva, xvb);
-            sum_u0 = fmaf((float)du0 * xs + xb, oktin_bf16_to_f32(__ldg(&su0[g])), sum_u0);
+        for (int base = 0; base < packed_u128; base += 32) {
+            int col16 = base + lane;
+            bool active = (col16 < packed_u128);
+            int dg0 = 0, du0 = 0, dg1 = 0, du1 = 0;
+            if (active) {
+                int col8_a = col16 * 2;
+                int4 xva = __ldg(&x_i4[col8_a]);
+                int4 xvb = __ldg(&x_i4[col8_a + 1]);
+                dg0 = oktin_dp4a_q4_u128(__ldg(&wg0[col16]), xva, xvb);
+                du0 = oktin_dp4a_q4_u128(__ldg(&wu0[col16]), xva, xvb);
+                if (has_row1) {
+                    dg1 = oktin_dp4a_q4_u128(__ldg(&wg1[col16]), xva, xvb);
+                    du1 = oktin_dp4a_q4_u128(__ldg(&wu1[col16]), xva, xvb);
+                }
+            }
+            dg0 += __shfl_down_sync(0xffffffff, dg0, 1);
+            du0 += __shfl_down_sync(0xffffffff, du0, 1);
             if (has_row1) {
-                int dg1 = oktin_dp4a_q4_u128(__ldg(&wg1[col16]), xva, xvb);
-                sum_g1 = fmaf((float)dg1 * xs + xb, oktin_bf16_to_f32(__ldg(&sg1[g])), sum_g1);
-                int du1 = oktin_dp4a_q4_u128(__ldg(&wu1[col16]), xva, xvb);
-                sum_u1 = fmaf((float)du1 * xs + xb, oktin_bf16_to_f32(__ldg(&su1[g])), sum_u1);
+                dg1 += __shfl_down_sync(0xffffffff, dg1, 1);
+                du1 += __shfl_down_sync(0xffffffff, du1, 1);
+            }
+            if (active && is_group_leader) {
+                int g = col16 >> 1;
+                float xs = __ldg(&x_scales[g]);
+                float xb = __ldg(&x_bias[g]);
+                sum_g0 = fmaf((float)dg0 * xs + xb, oktin_bf16_to_f32(__ldg(&sg0[g])), sum_g0);
+                sum_u0 = fmaf((float)du0 * xs + xb, oktin_bf16_to_f32(__ldg(&su0[g])), sum_u0);
+                if (has_row1) {
+                    sum_g1 = fmaf((float)dg1 * xs + xb, oktin_bf16_to_f32(__ldg(&sg1[g])), sum_g1);
+                    sum_u1 = fmaf((float)du1 * xs + xb, oktin_bf16_to_f32(__ldg(&su1[g])), sum_u1);
+                }
             }
         }
 #endif
@@ -2880,6 +2914,211 @@ int oktin_q4_gemv_swiglu_dp4a(
             up_w, (const __nv_bfloat16*)up_s,
             (const int2*)d_x_pairs, d_x_scales, d_x_bias,
             d_out, inter_dim, in_dim
+        );
+    }
+    return (int)cudaGetLastError();
+}
+
+} // extern "C"
+
+// 16b. Fused gate_proj + up_proj + SiLU(gate)*up -> Q8_G64 output quantization in ONE kernel!
+// 1 block (256 threads = 8 warps) computes 1 exact Q8_G64 group (64 consecutive inter_dim rows),
+// eliminating both the intermediate FP32 d_gate round-trip and separate oktin_quantize_q8_g64 launch.
+template <bool USE_U128>
+__global__ void kernel_q4_gemv_swiglu_q8_dp4a_impl(
+    const uint8_t* __restrict__ gate_w,
+    const __nv_bfloat16* __restrict__ gate_s,
+    const uint8_t* __restrict__ up_w,
+    const __nv_bfloat16* __restrict__ up_s,
+    const int2* __restrict__ x_pairs,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ x_bias,
+    int2* __restrict__ out_pairs,
+    float* __restrict__ out_scales,
+    float* __restrict__ out_bias,
+    int inter_dim,
+    int in_dim
+) {
+    int g_out = blockIdx.x;
+    int base_row = g_out * 64;
+    if (base_row >= inter_dim) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;   // 0..7
+    int lane = tid & 31;  // 0..31
+
+    __shared__ float s_y[64];
+    int groups_per_row = in_dim >> 6;
+    size_t row_bytes = (size_t)(in_dim >> 1);
+    const int4* x_i4 = (const int4*)x_pairs;
+
+    for (int it = 0; it < 4; ++it) {
+        int local0 = wid * 8 + it * 2;
+        int row0 = base_row + local0;
+        int row1 = row0 + 1;
+        const uint8_t* wg0_b = gate_w + (size_t)row0 * row_bytes;
+        const __nv_bfloat16* sg0 = gate_s + (size_t)row0 * groups_per_row;
+        const uint8_t* wu0_b = up_w + (size_t)row0 * row_bytes;
+        const __nv_bfloat16* su0 = up_s + (size_t)row0 * groups_per_row;
+        const uint8_t* wg1_b = gate_w + (size_t)row1 * row_bytes;
+        const __nv_bfloat16* sg1 = gate_s + (size_t)row1 * groups_per_row;
+        const uint8_t* wu1_b = up_w + (size_t)row1 * row_bytes;
+        const __nv_bfloat16* su1 = up_s + (size_t)row1 * groups_per_row;
+
+        float sum_g0 = 0.0f, sum_u0 = 0.0f, sum_g1 = 0.0f, sum_u1 = 0.0f;
+        if constexpr (USE_U128) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610
+            int packed_u128 = in_dim >> 5;
+            const uint4* wg0 = (const uint4*)wg0_b;
+            const uint4* wu0 = (const uint4*)wu0_b;
+            const uint4* wg1 = (const uint4*)wg1_b;
+            const uint4* wu1 = (const uint4*)wu1_b;
+            bool is_group_leader = ((lane & 1) == 0);
+            for (int base = 0; base < packed_u128; base += 32) {
+                int col16 = base + lane;
+                bool active = (col16 < packed_u128);
+                int dg0 = 0, du0 = 0, dg1 = 0, du1 = 0;
+                if (active) {
+                    int col8_a = col16 * 2;
+                    int4 xva = __ldg(&x_i4[col8_a]);
+                    int4 xvb = __ldg(&x_i4[col8_a + 1]);
+                    dg0 = oktin_dp4a_q4_u128(__ldg(&wg0[col16]), xva, xvb);
+                    du0 = oktin_dp4a_q4_u128(__ldg(&wu0[col16]), xva, xvb);
+                    dg1 = oktin_dp4a_q4_u128(__ldg(&wg1[col16]), xva, xvb);
+                    du1 = oktin_dp4a_q4_u128(__ldg(&wu1[col16]), xva, xvb);
+                }
+                dg0 += __shfl_down_sync(0xffffffff, dg0, 1);
+                du0 += __shfl_down_sync(0xffffffff, du0, 1);
+                dg1 += __shfl_down_sync(0xffffffff, dg1, 1);
+                du1 += __shfl_down_sync(0xffffffff, du1, 1);
+                if (active && is_group_leader) {
+                    int g = col16 >> 1;
+                    float xs = __ldg(&x_scales[g]);
+                    float xb = __ldg(&x_bias[g]);
+                    sum_g0 = fmaf((float)dg0 * xs + xb, oktin_bf16_to_f32(__ldg(&sg0[g])), sum_g0);
+                    sum_u0 = fmaf((float)du0 * xs + xb, oktin_bf16_to_f32(__ldg(&su0[g])), sum_u0);
+                    sum_g1 = fmaf((float)dg1 * xs + xb, oktin_bf16_to_f32(__ldg(&sg1[g])), sum_g1);
+                    sum_u1 = fmaf((float)du1 * xs + xb, oktin_bf16_to_f32(__ldg(&su1[g])), sum_u1);
+                }
+            }
+#endif
+        } else {
+            int packed_u64 = in_dim >> 4;
+            const uint2* wg0 = (const uint2*)wg0_b;
+            const uint2* wu0 = (const uint2*)wu0_b;
+            const uint2* wg1 = (const uint2*)wg1_b;
+            const uint2* wu1 = (const uint2*)wu1_b;
+            bool is_group_leader = ((lane & 3) == 0);
+            for (int col8 = lane; col8 < packed_u64; col8 += 32) {
+                int g = col8 >> 2;
+                int4 xv = __ldg(&x_i4[col8]);
+                float xs = __ldg(&x_scales[g]);
+                float xb = is_group_leader ? __ldg(&x_bias[g]) : 0.0f;
+                int dg0 = oktin_dp4a_q4_u64(__ldg(&wg0[col8]), xv);
+                sum_g0 = fmaf((float)dg0 * xs + xb, oktin_bf16_to_f32(__ldg(&sg0[g])), sum_g0);
+                int du0 = oktin_dp4a_q4_u64(__ldg(&wu0[col8]), xv);
+                sum_u0 = fmaf((float)du0 * xs + xb, oktin_bf16_to_f32(__ldg(&su0[g])), sum_u0);
+                int dg1 = oktin_dp4a_q4_u64(__ldg(&wg1[col8]), xv);
+                sum_g1 = fmaf((float)dg1 * xs + xb, oktin_bf16_to_f32(__ldg(&sg1[g])), sum_g1);
+                int du1 = oktin_dp4a_q4_u64(__ldg(&wu1[col8]), xv);
+                sum_u1 = fmaf((float)du1 * xs + xb, oktin_bf16_to_f32(__ldg(&su1[g])), sum_u1);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_g0 += __shfl_down_sync(0xffffffff, sum_g0, off);
+            sum_u0 += __shfl_down_sync(0xffffffff, sum_u0, off);
+            sum_g1 += __shfl_down_sync(0xffffffff, sum_g1, off);
+            sum_u1 += __shfl_down_sync(0xffffffff, sum_u1, off);
+        }
+        if (lane == 0) {
+            s_y[local0]     = (sum_g0 / (1.0f + __expf(-sum_g0))) * sum_u0;
+            s_y[local0 + 1] = (sum_g1 / (1.0f + __expf(-sum_g1))) * sum_u1;
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_max[2];
+    __shared__ int s_sum[2];
+    __shared__ int8_t s_q[64];
+    if (tid < 64) {
+        float v = s_y[tid];
+        float a = fabsf(v);
+        for (int off = 16; off > 0; off >>= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
+        }
+        if (lane == 0) s_max[wid] = a;
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        float max_abs = fmaxf(s_max[0], s_max[1]);
+        float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+        int q = __float2int_rn(s_y[tid] * inv_scale);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        s_q[tid] = (int8_t)q;
+        int qsum = q;
+        for (int off = 16; off > 0; off >>= 1) {
+            qsum += __shfl_xor_sync(0xffffffff, qsum, off);
+        }
+        if (lane == 0) s_sum[wid] = qsum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float max_abs = fmaxf(s_max[0], s_max[1]);
+        float scale = max_abs * (1.0f / 127.0f);
+        out_scales[g_out] = scale;
+        out_bias[g_out] = -8.0f * (float)(s_sum[0] + s_sum[1]) * scale;
+    }
+    if (tid < 8) {
+        int b = tid * 8;
+        uint32_t xe = ((uint32_t)(uint8_t)s_q[b + 0])
+                    | ((uint32_t)(uint8_t)s_q[b + 2] << 8)
+                    | ((uint32_t)(uint8_t)s_q[b + 4] << 16)
+                    | ((uint32_t)(uint8_t)s_q[b + 6] << 24);
+        uint32_t xo = ((uint32_t)(uint8_t)s_q[b + 1])
+                    | ((uint32_t)(uint8_t)s_q[b + 3] << 8)
+                    | ((uint32_t)(uint8_t)s_q[b + 5] << 16)
+                    | ((uint32_t)(uint8_t)s_q[b + 7] << 24);
+        out_pairs[(size_t)g_out * 8 + tid] = make_int2((int)xe, (int)xo);
+    }
+}
+
+extern "C" {
+
+int oktin_q4_gemv_swiglu_q8_dp4a(
+    const uint8_t* gate_w, const void* gate_s,
+    const uint8_t* up_w, const void* up_s,
+    const void* d_x_pairs, const float* d_x_scales, const float* d_x_bias,
+    void* d_out_pairs, float* d_out_scales, float* d_out_bias,
+    int inter_dim, int in_dim
+) {
+    if (inter_dim <= 0 || in_dim == 0) return 0;
+    if (in_dim < 0 || (in_dim & 63) != 0 || (inter_dim & 63) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((((uintptr_t)d_x_pairs) & 15u) != 0u
+        || (((uintptr_t)d_out_pairs) & 15u) != 0u
+        || ((((uintptr_t)gate_w) | ((uintptr_t)up_w)) & 7u) != 0u) {
+        return (int)cudaErrorInvalidValue;
+    }
+    int blocks = inter_dim >> 6;
+    bool w_aligned16 = ((((uintptr_t)gate_w) | ((uintptr_t)up_w)) & 15u) == 0u;
+    if (oktin_device_has_dp4a() && w_aligned16 && oktin_q4_use_u128(in_dim)) {
+        kernel_q4_gemv_swiglu_q8_dp4a_impl<true><<<blocks, 256, 0, decode_stream()>>>(
+            gate_w, (const __nv_bfloat16*)gate_s,
+            up_w, (const __nv_bfloat16*)up_s,
+            (const int2*)d_x_pairs, d_x_scales, d_x_bias,
+            (int2*)d_out_pairs, d_out_scales, d_out_bias,
+            inter_dim, in_dim
+        );
+    } else {
+        kernel_q4_gemv_swiglu_q8_dp4a_impl<false><<<blocks, 256, 0, decode_stream()>>>(
+            gate_w, (const __nv_bfloat16*)gate_s,
+            up_w, (const __nv_bfloat16*)up_s,
+            (const int2*)d_x_pairs, d_x_scales, d_x_bias,
+            (int2*)d_out_pairs, d_out_scales, d_out_bias,
+            inter_dim, in_dim
         );
     }
     return (int)cudaGetLastError();

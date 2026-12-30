@@ -482,11 +482,12 @@ impl ResidentCudaEngine {
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
         let penalty_changed = (self.repetition_penalty - cfg.repeat_penalty).abs() > 1e-6;
+        let greedy_changed = !(self.sampling.temperature > 0.0) != !(cfg.temperature > 0.0);
         self.sampling = cfg;
         self.repetition_penalty = cfg.repeat_penalty;
         self.rng_state = cfg.seed;
-        if penalty_changed {
-            // Repetition penalty is baked into captured CUDA graph kernel args; rebuild lazily.
+        if penalty_changed || greedy_changed {
+            // Repetition penalty and greedy argmax node are baked into captured CUDA graphs; rebuild lazily.
             unsafe {
                 if !self.cuda_graph_exec.is_null() || !self.cuda_graph.is_null() {
                     let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
@@ -850,6 +851,121 @@ mod pr_c_tests {
                         "swiglu in_dim={in_dim} inter={inter_dim} r={r}: got={gv} ref={rv}"
                     );
                 }
+            }
+
+            // 5. oktin_q4_gemv_swiglu_q8_dp4a: bit-exact parity vs swiglu_dp4a + quantize_q8_g64
+            {
+                let inter_dim = 128usize;
+                let inter_groups = inter_dim / 64;
+                let (gw, gs) = make_q4_host(inter_dim, in_dim, 7);
+                let (uw, us) = make_q4_host(inter_dim, in_dim, 8);
+                let d_gw = DeviceBuf::upload_bytes(&gw).unwrap();
+                let d_gs = DeviceBuf::upload_bytes(u16_bytes(&gs)).unwrap();
+                let d_uw = DeviceBuf::upload_bytes(&uw).unwrap();
+                let d_us = DeviceBuf::upload_bytes(u16_bytes(&us)).unwrap();
+                let d_ref_y = DeviceBuf::alloc(inter_dim * 4).unwrap();
+                let d_ref_pairs = DeviceBuf::alloc(inter_dim).unwrap();
+                let d_ref_scales = DeviceBuf::alloc(inter_groups * 4).unwrap();
+                let d_ref_bias = DeviceBuf::alloc(inter_groups * 4).unwrap();
+                let d_fused_pairs = DeviceBuf::alloc(inter_dim).unwrap();
+                let d_fused_scales = DeviceBuf::alloc(inter_groups * 4).unwrap();
+                let d_fused_bias = DeviceBuf::alloc(inter_groups * 4).unwrap();
+
+                chk(unsafe {
+                    oktin_q4_gemv_swiglu_dp4a(
+                        d_gw.as_ptr() as *const u8,
+                        d_gs.as_ptr(),
+                        d_uw.as_ptr() as *const u8,
+                        d_us.as_ptr(),
+                        d_x_pairs.as_ptr(),
+                        d_x_scales.as_f32_ptr(),
+                        d_x_bias.as_f32_ptr(),
+                        d_ref_y.as_f32_ptr(),
+                        inter_dim as i32,
+                        in_dim as i32,
+                    )
+                });
+                chk(unsafe {
+                    oktin_quantize_q8_g64(
+                        d_ref_y.as_f32_ptr(),
+                        d_ref_pairs.as_ptr(),
+                        d_ref_scales.as_f32_ptr(),
+                        d_ref_bias.as_f32_ptr(),
+                        inter_dim as i32,
+                    )
+                });
+                chk(unsafe {
+                    oktin_q4_gemv_swiglu_q8_dp4a(
+                        d_gw.as_ptr() as *const u8,
+                        d_gs.as_ptr(),
+                        d_uw.as_ptr() as *const u8,
+                        d_us.as_ptr(),
+                        d_x_pairs.as_ptr(),
+                        d_x_scales.as_f32_ptr(),
+                        d_x_bias.as_f32_ptr(),
+                        d_fused_pairs.as_ptr(),
+                        d_fused_scales.as_f32_ptr(),
+                        d_fused_bias.as_f32_ptr(),
+                        inter_dim as i32,
+                        in_dim as i32,
+                    )
+                });
+                chk(unsafe { oktin_cuda_synchronize() });
+
+                let mut ref_p = vec![0u8; inter_dim];
+                let mut fused_p = vec![0u8; inter_dim];
+                let mut ref_s = vec![0.0f32; inter_groups];
+                let mut fused_s = vec![0.0f32; inter_groups];
+                let mut ref_b = vec![0.0f32; inter_groups];
+                let mut fused_b = vec![0.0f32; inter_groups];
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        ref_p.as_mut_ptr() as *mut c_void,
+                        d_ref_pairs.as_ptr(),
+                        inter_dim,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        fused_p.as_mut_ptr() as *mut c_void,
+                        d_fused_pairs.as_ptr(),
+                        inter_dim,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        ref_s.as_mut_ptr() as *mut c_void,
+                        d_ref_scales.as_ptr(),
+                        inter_groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        fused_s.as_mut_ptr() as *mut c_void,
+                        d_fused_scales.as_ptr(),
+                        inter_groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        ref_b.as_mut_ptr() as *mut c_void,
+                        d_ref_bias.as_ptr(),
+                        inter_groups * 4,
+                    )
+                });
+                chk(unsafe {
+                    oktin_cuda_memcpy_d2h(
+                        fused_b.as_mut_ptr() as *mut c_void,
+                        d_fused_bias.as_ptr(),
+                        inter_groups * 4,
+                    )
+                });
+                assert_eq!(fused_p, ref_p, "swiglu_q8 pairs mismatch (in_dim={in_dim})");
+                assert_eq!(
+                    fused_s, ref_s,
+                    "swiglu_q8 scales mismatch (in_dim={in_dim})"
+                );
+                assert_eq!(fused_b, ref_b, "swiglu_q8 bias mismatch (in_dim={in_dim})");
             }
         }
 

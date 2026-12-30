@@ -821,6 +821,7 @@ impl ResidentCudaEngine {
                     }
                 }
 
+                let mut fused_swiglu_q8 = false;
                 if can_dp4a_hidden {
                     if let (Some((gw, gs)), Some((uw, us))) =
                         (layer.gate_w.q4_ptrs(), layer.up_w.q4_ptrs())
@@ -830,18 +831,41 @@ impl ResidentCudaEngine {
                             layer.post_norm.as_ptr(),
                             can_fused_norm_q8,
                         )?;
-                        chk(oktin_q4_gemv_swiglu_dp4a(
-                            gw,
-                            gs,
-                            uw,
-                            us,
-                            self.d_x_pairs.as_ptr(),
-                            self.d_x_scales.as_f32_ptr(),
-                            self.d_x_bias.as_f32_ptr(),
-                            self.d_gate.as_f32_ptr(),
-                            cfg.inter_dim as i32,
-                            cfg.hidden as i32,
-                        ))?;
+                        if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
+                            // Reuse d_gate (Q8 pairs, 16B-aligned) and d_up (scales + bias) so
+                            // input d_x_pairs/scales/bias never aliases with fused Q8 output.
+                            let inter_groups = cfg.inter_dim / 64;
+                            let d_up_scales = self.d_up.as_f32_ptr();
+                            let d_up_bias = d_up_scales.add(inter_groups);
+                            chk(oktin_q4_gemv_swiglu_q8_dp4a(
+                                gw,
+                                gs,
+                                uw,
+                                us,
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                self.d_gate.as_ptr(),
+                                d_up_scales,
+                                d_up_bias,
+                                cfg.inter_dim as i32,
+                                cfg.hidden as i32,
+                            ))?;
+                            fused_swiglu_q8 = true;
+                        } else {
+                            chk(oktin_q4_gemv_swiglu_dp4a(
+                                gw,
+                                gs,
+                                uw,
+                                us,
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                self.d_gate.as_f32_ptr(),
+                                cfg.inter_dim as i32,
+                                cfg.hidden as i32,
+                            ))?;
+                        }
                     } else {
                         chk(oktin_residual_add_rmsnorm(
                             self.d_hidden.as_f32_ptr(),
@@ -903,24 +927,41 @@ impl ResidentCudaEngine {
 
                 if can_dp4a_inter {
                     if let Some((dw, ds)) = layer.down_w.q4_ptrs() {
-                        chk(oktin_quantize_q8_g64(
-                            self.d_gate.as_f32_ptr(),
-                            self.d_x_pairs.as_ptr(),
-                            self.d_x_scales.as_f32_ptr(),
-                            self.d_x_bias.as_f32_ptr(),
-                            cfg.inter_dim as i32,
-                        ))?;
-                        chk(oktin_q4_gemv_dp4a(
-                            dw,
-                            ds,
-                            std::ptr::null(),
-                            self.d_x_pairs.as_ptr(),
-                            self.d_x_scales.as_f32_ptr(),
-                            self.d_x_bias.as_f32_ptr(),
-                            self.d_proj.as_f32_ptr(),
-                            cfg.hidden as i32,
-                            cfg.inter_dim as i32,
-                        ))?;
+                        if fused_swiglu_q8 {
+                            let inter_groups = cfg.inter_dim / 64;
+                            let d_up_scales = self.d_up.as_f32_ptr();
+                            let d_up_bias = d_up_scales.add(inter_groups);
+                            chk(oktin_q4_gemv_dp4a(
+                                dw,
+                                ds,
+                                std::ptr::null(),
+                                self.d_gate.as_ptr(),
+                                d_up_scales,
+                                d_up_bias,
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.inter_dim as i32,
+                            ))?;
+                        } else {
+                            chk(oktin_quantize_q8_g64(
+                                self.d_gate.as_f32_ptr(),
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                cfg.inter_dim as i32,
+                            ))?;
+                            chk(oktin_q4_gemv_dp4a(
+                                dw,
+                                ds,
+                                std::ptr::null(),
+                                self.d_x_pairs.as_ptr(),
+                                self.d_x_scales.as_f32_ptr(),
+                                self.d_x_bias.as_f32_ptr(),
+                                self.d_proj.as_f32_ptr(),
+                                cfg.hidden as i32,
+                                cfg.inter_dim as i32,
+                            ))?;
+                        }
                     } else {
                         chk(layer.down_w.gemv(
                             self.d_gate.as_f32_ptr(),
@@ -1007,13 +1048,15 @@ impl ResidentCudaEngine {
                         self.repetition_penalty,
                     ))?;
                 }
-                chk(oktin_argmax_fast(
-                    self.d_logits.as_f32_ptr(),
-                    cfg.vocab as i32,
-                    self.d_argmax_vals.as_f32_ptr(),
-                    self.d_argmax_idxs.as_ptr() as *mut u32,
-                    self.d_tok_out.as_ptr() as *mut u32,
-                ))?;
+                if !(self.sampling.temperature > 0.0) {
+                    chk(oktin_argmax_fast(
+                        self.d_logits.as_f32_ptr(),
+                        cfg.vocab as i32,
+                        self.d_argmax_vals.as_f32_ptr(),
+                        self.d_argmax_idxs.as_ptr() as *mut u32,
+                        self.d_tok_out.as_ptr() as *mut u32,
+                    ))?;
+                }
                 capture_guard.disarm();
                 let (graph_slot, exec_slot) = if use_splitk {
                     (&mut self.cuda_graph_long, &mut self.cuda_graph_long_exec)
@@ -1141,13 +1184,15 @@ impl ResidentCudaEngine {
                     self.repetition_penalty,
                 ))?;
             }
-            chk(oktin_argmax_fast(
-                self.d_logits.as_f32_ptr(),
-                cfg.vocab as i32,
-                self.d_argmax_vals.as_f32_ptr(),
-                self.d_argmax_idxs.as_ptr() as *mut u32,
-                self.d_tok_out.as_ptr() as *mut u32,
-            ))?;
+            if !(self.sampling.temperature > 0.0) {
+                chk(oktin_argmax_fast(
+                    self.d_logits.as_f32_ptr(),
+                    cfg.vocab as i32,
+                    self.d_argmax_vals.as_f32_ptr(),
+                    self.d_argmax_idxs.as_ptr() as *mut u32,
+                    self.d_tok_out.as_ptr() as *mut u32,
+                ))?;
+            }
             capture_guard.disarm();
             chk(oktin_cuda_graph_end_and_instantiate(
                 self.decode_stream,
