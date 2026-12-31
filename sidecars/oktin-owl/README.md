@@ -27,11 +27,17 @@ docker run --rm --gpus all -p 127.0.0.1:8004:8080 \
 
 The API exposes GET /health, GET /v1/models and non-streaming POST /v1/chat/completions. The decoder uses greedy sampling. It accepts text or one PNG or JPEG data URI. For the point contract it checks each proposed token against the JSON prefix grammar and consults the logits when a token would break the schema or terminate an incomplete response. It returns a validated point or null. The yes/no contract has output validation. Arbitrary grammars and video are unsupported. Bind only on a trusted network. There is no authentication in this runner.
 
+## Execution
+
+The CPU decodes PNG or JPEG to RGB8. The GPU resamples it with two separable Catmull-Rom passes. A captured CUDA graph then normalizes pixels, builds temporal patches, runs the complete visual tower and produces the four output planes. The decoder and visual tower share these planes on device. Input storage, the workspace and the planes stay allocated across requests. Each model instance keeps up to six graphs keyed by both grid dimensions. The resized frame is replaced before replay, including when a new source image maps to an existing grid.
+
+The vision GEMM uses pipelined 128×128 tiles with FP32 accumulators for large projections. Small matrices keep the WMMA path. During uncached visual prefill the decoder can select batches of up to 1152 rows when the GPU memory budget permits. It avoids leaving a small tail below the large tensor-core dispatch threshold.
+
 ## Tuning
 
 - OKTIN_VL_FLASH_FROM selects the first layer using fused attention. The default 0 applies it to every block. Set the value to the tower depth for the dense reference path or to 17 for a partial comparison. The fused path processes all heads in one launch and avoids the quadratic score buffer. Accumulation uses FP32, inputs and outputs use BF16.
 - An optional persistent Q4 weight cache needs a writable directory mounted at /cache for UID 10001, XDG_CACHE_HOME=/cache and OKTIN_OWL_REVISION set to the exact 40-character checkpoint commit. Use a new revision for changed weights. The first launch prepares the cache. Set RAYON_NUM_THREADS to bound CPU quantization parallelism.
-- The most recent frame, its visual features and reusable prefix remain in memory. A different image invalidates the prefix. Text-only inference also invalidates the visual KV prefix. Request timings include vision_ms, prefill_ms, predicted_ms and cache_n.
+- The most recent frame, its visual features and reusable prefix remain in memory. A different image invalidates the prefix. Text-only inference also invalidates the visual KV prefix. Request timings include vision_ms, prefill_ms, predicted_ms and cache_n. graph_replay is true for a CUDA graph hit, false on first capture and null when the visual tower was skipped.
 
 ## Tests
 
@@ -39,10 +45,13 @@ From this directory, run the CPU contract tests and the small CUDA numerical tes
 
 ```sh
 cargo test --locked --lib
-nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math tests/attention.cu -o /tmp/oktin-attn
-/tmp/oktin-attn
-nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math tests/tower.cu -o /tmp/oktin-tower
-/tmp/oktin-tower
+for test in attention tower resize linear; do
+    nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math "tests/$test.cu" -o "/tmp/oktin-$test" &&
+        "/tmp/oktin-$test" || exit 1
+done
+nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math ../../crates/oktin-cuda/tests/packed_prefill.cu -o /tmp/oktin-packed
+/tmp/oktin-packed
+OKTIN_CUDA_DISABLE_MMA_K32=1 /tmp/oktin-packed
 ```
 
-The attention test compares sampled rows to an independent CPU calculation and checks all outputs for finiteness. The tower test compares fused and reference paths on a small irregular grid with synthetic weights. Neither measures checkpoint accuracy.
+The attention test compares sampled rows to an independent CPU calculation and checks all outputs for finiteness. The tower test compares fused and reference paths on a small irregular grid with synthetic weights. It also compares graph replay with direct execution after switching grids and changing frame contents. The resize, linear and packed tests check RGB bytes, BF16 results and integer dot products respectively. Model accuracy requires a separate end-to-end evaluation.
