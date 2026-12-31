@@ -313,7 +313,7 @@ fn detect_config_capabilities(cfg: &JsonValue) -> Result<DetectedCapabilities, L
 
 #[derive(Debug)]
 pub struct SafeTensorsLoader {
-    shards: Vec<ShardMap>,
+    shards: Vec<WeightMap>,
     metadata: ModelMetadata,
     entries: Vec<TensorEntry>,
     /// Maps tensor name -> (shard_idx, entry_idx)
@@ -540,7 +540,7 @@ impl SafeTensorsLoader {
                 }
             }
 
-            shards.push(ShardMap { mmap });
+            shards.push(WeightMap::new(mmap, file));
         }
 
         let mut metadata = ModelMetadata {
@@ -713,6 +713,15 @@ impl SafeTensorsLoader {
             entry_index,
         })
     }
+    fn tensor_location(&self, name: &str) -> Result<(&WeightMap, &TensorEntry), LoaderError> {
+        let &(shard_idx, entry_idx) = self
+            .entry_index
+            .get(name)
+            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+        let shard = &self.shards[shard_idx];
+        let entry = &self.entries[entry_idx];
+        Ok((shard, entry))
+    }
 }
 
 impl ModelFormatLoader for SafeTensorsLoader {
@@ -729,30 +738,20 @@ impl ModelFormatLoader for SafeTensorsLoader {
     }
 
     fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
-        let &(shard_idx, entry_idx) = self
-            .entry_index
-            .get(name)
-            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
-        let shard = &self.shards[shard_idx];
-        let entry = &self.entries[entry_idx];
+        let (shard, entry) = self.tensor_location(name)?;
         let start = entry.data_offset as usize;
         let end = start + entry.byte_len;
         Ok(&shard.mmap[start..end])
     }
 
     fn advise_tensor(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
-        let &(shard_idx, entry_idx) = self
-            .entry_index
-            .get(name)
-            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
-        let shard = &self.shards[shard_idx];
-        let entry = &self.entries[entry_idx];
-        apply_mmap_advice(
-            &shard.mmap,
-            entry.data_offset as usize,
-            entry.byte_len,
-            hint,
-        )?;
+        let (shard, entry) = self.tensor_location(name)?;
+        shard.advise(entry.data_offset as usize, entry.byte_len, hint)?;
+        Ok(())
+    }
+    fn advise_streaming(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
+        let (shard, entry) = self.tensor_location(name)?;
+        shard.advise_mapping(entry.data_offset as usize, entry.byte_len, hint)?;
         Ok(())
     }
 }
@@ -1318,6 +1317,48 @@ mod tests {
             .expect("advise");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn release_consumed_ranges_across_native_and_sharded_models() {
+        let dir = temp_model_dir("advice");
+        let bytes = vec![0x21; 256 * 1024];
+        let path = dir.join("weights.oktin");
+        let specs = [TensorSpec {
+            name: "w".into(),
+            dtype: TensorDtype::BF16,
+            shape: vec![bytes.len() / 2],
+            data: bytes.clone(),
+            quant_meta: None,
+        }];
+        fs::write(&path, build_oktin_file(2, 1, 16, &specs)).unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        fs::write(
+            &index,
+            r#"{"weight_map":{"w":"a.safetensors","v":"b.safetensors"}}"#,
+        )
+        .unwrap();
+        for (file, key, n) in [("a.safetensors", "w", 0x21), ("b.safetensors", "v", 0x42)] {
+            let header = format!(
+                r#"{{"{key}":{{"dtype":"BF16","shape":[131072],"data_offsets":[0,262144]}}}}"#
+            );
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.resize(out.len() + bytes.len(), n);
+            fs::write(dir.join(file), out).unwrap();
+        }
+        for file in [path, index] {
+            let model = open_model_auto(&file).unwrap();
+            assert_eq!(model.weights_slice("w").unwrap(), bytes);
+            model.advise_streaming("w", AdviceHint::DontNeed).unwrap();
+            assert_eq!(model.weights_slice("w").unwrap(), bytes);
+            model.advise_tensor("w", AdviceHint::DontNeed).unwrap();
+            assert_eq!(model.weights_slice("w").unwrap(), bytes);
+            if model.format() == ModelFormat::SafeTensorsSharded {
+                assert!(model.weights_slice("v").unwrap().iter().all(|&b| b == 0x42));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,16 +1,17 @@
 pub mod arch;
 pub mod json_min;
 pub mod q4_cache;
+mod weight_map;
 
 use json_min::{JsonValue, parse_json};
-#[cfg(unix)]
-use memmap2::{Advice, UncheckedAdvice};
-use memmap2::{Mmap, MmapOptions};
+use memmap2::MmapOptions;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use weight_map::WeightMap;
+pub use weight_map::release_weights_enabled;
 
 pub const MAGIC: [u8; 8] = *b"OKTIN0\0\0";
 pub const DIR_MAGIC: [u8; 8] = *b"OKTDIR0\0";
@@ -203,52 +204,8 @@ impl Default for ModelMetadata {
 pub enum AdviceHint {
     Sequential,
     WillNeed,
+    /// Consumed by a resident copy or upload. Clean file pages may be released.
     DontNeed,
-}
-
-pub(crate) fn apply_mmap_advice(
-    mmap: &Mmap,
-    offset: usize,
-    len: usize,
-    hint: AdviceHint,
-) -> io::Result<()> {
-    if offset >= mmap.len() || len == 0 {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        let clamped_len = len.min(mmap.len() - offset);
-        match hint {
-            AdviceHint::Sequential => mmap.advise_range(Advice::Sequential, offset, clamped_len),
-            AdviceHint::WillNeed => mmap.advise_range(Advice::WillNeed, offset, clamped_len),
-            AdviceHint::DontNeed => {
-                // Linux madvise(MADV_DONTNEED) requires a page-aligned address; align start UP
-                // and end DOWN so we only drop pages strictly contained within this tensor slice
-                // (never silently failing with EINVAL or dropping adjacent tensor bytes).
-                const PAGE_SIZE: usize = 4096;
-                let end = offset.saturating_add(clamped_len);
-                let aligned_start = offset.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
-                let aligned_end = (end / PAGE_SIZE).saturating_mul(PAGE_SIZE);
-                if aligned_end <= aligned_start {
-                    return Ok(());
-                }
-                // SAFETY: The mapping is strictly read-only and file-backed; MADV_DONTNEED only hints
-                // the kernel to reclaim page cache pages for already-processed layers.
-                unsafe {
-                    mmap.unchecked_advise_range(
-                        UncheckedAdvice::DontNeed,
-                        aligned_start,
-                        aligned_end - aligned_start,
-                    )
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = hint;
-        Ok(())
-    }
 }
 
 pub trait ModelFormatLoader: Send + Sync {
@@ -257,6 +214,12 @@ pub trait ModelFormatLoader: Send + Sync {
     fn tensor_entries(&self) -> &[TensorEntry];
     fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError>;
     fn advise_tensor(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError>;
+
+    /// Give an access hint for weights that may be reread on the next token.
+    /// File-backed loaders keep the clean file cache for these reads.
+    fn advise_streaming(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
+        self.advise_tensor(name, hint)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -516,7 +479,7 @@ impl From<io::Error> for LoaderError {
 
 #[derive(Debug)]
 pub struct MappedModel {
-    mmap: Mmap,
+    weights: WeightMap,
     header: ModelHeader,
     metadata: ModelMetadata,
     entries: Vec<TensorEntry>,
@@ -554,7 +517,7 @@ impl MappedModel {
         };
 
         Ok(Self {
-            mmap,
+            weights: WeightMap::new(mmap, file),
             header,
             metadata,
             entries,
@@ -567,7 +530,8 @@ impl MappedModel {
     }
 
     pub fn data_len(&self) -> usize {
-        self.mmap
+        self.weights
+            .mmap
             .len()
             .saturating_sub(self.header.data_offset as usize)
     }
@@ -590,11 +554,20 @@ impl MappedModel {
         }
         let start = base + offset;
         let end = base + end_rel;
-        Ok(&self.mmap[start..end])
+        Ok(&self.weights.mmap[start..end])
+    }
+
+    fn entry(&self, name: &str) -> Result<&TensorEntry, LoaderError> {
+        let &idx = self
+            .entry_index
+            .get(name)
+            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+        let entry = &self.entries[idx];
+        Ok(entry)
     }
 
     pub fn advise_range(&self, offset: usize, len: usize, hint: AdviceHint) -> io::Result<()> {
-        apply_mmap_advice(&self.mmap, offset, len, hint)
+        self.weights.advise(offset, len, hint)
     }
 }
 
@@ -612,36 +585,34 @@ impl ModelFormatLoader for MappedModel {
     }
 
     fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
-        let &idx = self
-            .entry_index
-            .get(name)
-            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
-        let entry = &self.entries[idx];
+        let entry = self.entry(name)?;
         let start = entry.data_offset as usize;
         let end = start
             .checked_add(entry.byte_len)
             .ok_or(LoaderError::OutOfBounds {
                 offset: start,
                 len: entry.byte_len,
-                available: self.mmap.len(),
+                available: self.weights.mmap.len(),
             })?;
-        if end > self.mmap.len() {
+        if end > self.weights.mmap.len() {
             return Err(LoaderError::OutOfBounds {
                 offset: start,
                 len: entry.byte_len,
-                available: self.mmap.len(),
+                available: self.weights.mmap.len(),
             });
         }
-        Ok(&self.mmap[start..end])
+        Ok(&self.weights.mmap[start..end])
     }
 
     fn advise_tensor(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
-        let &idx = self
-            .entry_index
-            .get(name)
-            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
-        let entry = &self.entries[idx];
+        let entry = self.entry(name)?;
         self.advise_range(entry.data_offset as usize, entry.byte_len, hint)?;
+        Ok(())
+    }
+    fn advise_streaming(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
+        let entry = self.entry(name)?;
+        self.weights
+            .advise_mapping(entry.data_offset as usize, entry.byte_len, hint)?;
         Ok(())
     }
 }
@@ -818,11 +789,6 @@ fn parse_oktin_directory(
     }
 
     Ok(entries)
-}
-
-#[derive(Debug)]
-struct ShardMap {
-    mmap: Mmap,
 }
 
 mod safetensors;
