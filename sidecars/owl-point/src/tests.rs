@@ -170,3 +170,15 @@ fn no_refinement_on_non_unique_or_distant_control() {
         );
     }
 }
+
+#[test]
+fn target_limit_applies_to_characters_after_trimming() {
+    let image = png(&[], 255, 0);
+    for n in [512, 513] {
+        let request = json!({"png":image,"target":format!(" {} ","я".repeat(n))});
+        assert_eq!(
+            Job::parse(&serde_json::to_vec(&request).unwrap()).is_ok(),
+            n == 512
+        );
+    }
+}

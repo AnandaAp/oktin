@@ -239,3 +239,7 @@ fn square(mask: &mut [bool; 45 * 45], i: usize) -> Option<(f64, f64, f64)> {
         w.min(h) as f64,
     ))
 }
+
+#[cfg(test)]
+#[path = "geometry_tests.rs"]
+mod tests;
