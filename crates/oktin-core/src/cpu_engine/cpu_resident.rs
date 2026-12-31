@@ -13,6 +13,7 @@ pub struct CpuResidentEngine {
     rope: Rope,
     cached_tokens: Vec<u32>,
     logits_scratch: Vec<f32>,
+    decode_tuner: DecodeTuner,
     decode_scratch: CpuDecodeScratch,
     pub repetition_penalty: f32,
     pub repetition_window: usize,
@@ -380,6 +381,7 @@ impl CpuResidentEngine {
             rope,
             cached_tokens: Vec::new(),
             logits_scratch: Vec::new(),
+            decode_tuner: DecodeTuner::default(),
             decode_scratch: CpuDecodeScratch::default(),
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
             repetition_window: DEFAULT_REPETITION_WINDOW,
@@ -831,16 +833,29 @@ impl CpuResidentEngine {
         logits
     }
 
+    // A final single-token prompt chunk must not train the decode tuner.
+    fn forward_prompt(&mut self, tokens: &[u32], pos: usize, logits: bool) -> u32 {
+        if tokens.len() == 1 && logits && automatic_decode() {
+            return run_in_cpu_pool(|| self.forward_tokens_inner(tokens, pos, true));
+        }
+        self.forward_tokens(tokens, pos, logits)
+    }
+
     /// Feeds `tokens` at positions `start_pos..` and optionally computes next token logits.
     fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize, compute_logits: bool) -> u32 {
         if tokens.is_empty() {
             return 0;
         }
-        let forward = || self.forward_tokens_inner(tokens, start_pos, compute_logits);
         if tokens.len() == 1 && compute_logits {
-            run_decode(forward)
+            if !automatic_decode() {
+                return run_decode(|| self.forward_tokens_inner(tokens, start_pos, true));
+            }
+            let mut tuner = std::mem::take(&mut self.decode_tuner);
+            let result = tuner.run(|| self.forward_tokens_inner(tokens, start_pos, true));
+            self.decode_tuner = tuner;
+            result
         } else {
-            run_in_cpu_pool(forward)
+            run_in_cpu_pool(|| self.forward_tokens_inner(tokens, start_pos, compute_logits))
         }
     }
 
@@ -1074,7 +1089,7 @@ impl CpuResidentEngine {
             let end = (pos + chunk_sz).min(prompt.len());
             let is_last = end == prompt.len();
             self.cached_tokens.extend_from_slice(&prompt[pos..end]);
-            prev_tok = self.forward_tokens(&prompt[pos..end], pos, is_last);
+            prev_tok = self.forward_prompt(&prompt[pos..end], pos, is_last);
             pos = end;
             if !is_last && self.yield_ms > 0 {
                 if self.yield_ms == 1 {
@@ -1251,7 +1266,7 @@ impl CpuResidentEngine {
             let end = (pos + chunk_sz).min(prompt.len());
             let is_last_chunk = end == prompt.len();
             self.cached_tokens.extend_from_slice(&prompt[pos..end]);
-            next = self.forward_tokens(&prompt[pos..end], pos, is_last_chunk);
+            next = self.forward_prompt(&prompt[pos..end], pos, is_last_chunk);
             pos = end;
             if !is_last_chunk && self.yield_ms > 0 {
                 if self.yield_ms == 1 {
@@ -1647,6 +1662,7 @@ mod tests {
                 repetition_penalty: 1.15,
                 repetition_window: 8,
                 cached_tokens: Vec::new(),
+                decode_tuner: DecodeTuner::default(),
                 decode_scratch: CpuDecodeScratch::default(),
                 logits_scratch: Vec::new(),
                 prefill_chunk: 8,
@@ -1659,6 +1675,16 @@ mod tests {
                 has_linear_attention: false,
             }
         }
+    }
+
+    #[test]
+    fn prompt_tail_does_not_train_decode_tuner() {
+        let mut e = decode_fixture()();
+        e.prefill_chunk = 2;
+        e.generate_stream(&[2, 3, 4], 1, None, |_| true);
+        assert_eq!(e.decode_tuner.step, 0);
+        e.generate_stream(&[2, 3, 4], 2, None, |_| true);
+        assert_eq!(e.decode_tuner.step, usize::from(automatic_decode()));
     }
 
     #[test]

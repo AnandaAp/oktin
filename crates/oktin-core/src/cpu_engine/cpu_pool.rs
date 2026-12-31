@@ -134,27 +134,94 @@ pub fn cpu_threads() -> usize {
 static DECODE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
+    if value == Some("auto") && main_threads >= 2 {
+        return Some(main_threads / 2);
+    }
     value?
         .parse::<usize>()
         .ok()
         .filter(|&n| n > 0 && n < main_threads)
 }
 
-/// An explicit smaller pool can reduce synchronization and bandwidth contention.
-/// Stay in the active Oktin pool for nested work.
+static AUTO: OnceLock<bool> = OnceLock::new();
+
+fn decode_pool() -> Option<&'static rayon::ThreadPool> {
+    DECODE_POOL
+        .get_or_init(|| {
+            let value = std::env::var("OKTIN_DECODE_THREADS").ok();
+            AUTO.get_or_init(|| value.as_deref() == Some("auto"));
+            let n = decode_width(value.as_deref(), main_pool()?.current_num_threads())?;
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .thread_name(|i| format!("oktin-decode-{i}"))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+pub(super) fn automatic_decode() -> bool {
+    decode_pool().is_some() && AUTO.get() == Some(&true)
+}
+
+// Sample each width once for warmup, then alternate the order of three pairs.
+// Keep timing local to one model and stop reading the clock after calibration.
+#[derive(Default)]
+pub(crate) struct DecodeTuner {
+    pub(super) step: usize,
+    times: [[std::time::Duration; 3]; 2],
+    smaller: bool,
+}
+
+impl DecodeTuner {
+    const ORDER: [bool; 8] = [false, true, false, true, true, false, false, true];
+
+    fn record(&mut self, elapsed: std::time::Duration) {
+        if self.step >= 2 {
+            self.times[Self::ORDER[self.step] as usize][(self.step - 2) / 2] = elapsed;
+        }
+        self.step += 1;
+        if self.step == Self::ORDER.len() {
+            for row in &mut self.times {
+                row.sort_unstable();
+            }
+            self.smaller = self.times[1][1] < self.times[0][1];
+        }
+    }
+
+    pub(crate) fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+        if !automatic_decode() || rayon::current_thread_index().is_some() {
+            return run_decode(f);
+        }
+        let sample = Self::ORDER.get(self.step);
+        let start = sample.map(|_| std::time::Instant::now());
+        let result = if sample.copied().unwrap_or(self.smaller) {
+            run_decode(f)
+        } else {
+            run_in_cpu_pool(f)
+        };
+        if let Some(t) = start {
+            self.record(t.elapsed());
+        }
+        result
+    }
+}
+
+#[test]
+fn auto_uses_medians_and_keeps_main_on_ties() {
+    assert_eq!(decode_width(Some("auto"), 1), None);
+    assert_eq!(decode_width(Some("auto"), 5), Some(2));
+    for (small, expected) in [(9, true), (10, false), (11, false)] {
+        let mut tuner = DecodeTuner::default();
+        for ms in [0, 100, 10, small, 1000, 10, 1, small] {
+            tuner.record(std::time::Duration::from_millis(ms));
+        }
+        assert_eq!(tuner.smaller, expected);
+    }
+}
+
 pub(crate) fn run_decode<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    let pool = DECODE_POOL.get_or_init(|| {
-        let n = decode_width(
-            std::env::var("OKTIN_DECODE_THREADS").ok().as_deref(),
-            main_pool()?.current_num_threads(),
-        )?;
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .thread_name(|i| format!("oktin-decode-{i}"))
-            .build()
-            .ok()
-    });
-    if let Some(pool) = pool
+    if let Some(pool) = decode_pool()
         && rayon::current_thread_index().is_none()
     {
         return pool.install(f);
@@ -186,6 +253,35 @@ fn decode_width_only_accepts_a_smaller_positive_pool() {
     }
     assert_eq!(decode_width(Some("2"), 4), Some(2));
     assert_eq!(decode_width(Some("1"), 1), None);
+}
+
+#[test]
+fn auto_calibration_is_bounded_and_skips_nested_work() {
+    const CHILD: &str = "OKTIN_TEST_AUTO_POOLS";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("auto_calibration_is_bounded_and_skips_nested_work")
+                .env(CHILD, "1")
+                .env("OKTIN_THREADS", "4")
+                .env("OKTIN_DECODE_THREADS", "auto")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let mut t = DecodeTuner::default();
+    assert_eq!(run_in_cpu_pool(|| t.run(cpu_threads)), 4);
+    assert_eq!(t.step, 0);
+    for width in [4, 2, 4, 2, 2, 4, 4, 2] {
+        assert_eq!(t.run(|| run_in_cpu_pool(cpu_threads)), width);
+    }
+    let selected = if t.smaller { 2 } else { 4 };
+    for _ in 0..10 {
+        assert_eq!(t.run(cpu_threads), selected);
+    }
+    assert_eq!(t.step, 8);
 }
 
 #[test]

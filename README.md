@@ -85,6 +85,14 @@ separate pool of two workers for single-token forwards that produce logits.
 The pools are shared across requests, so concurrent requests can use both pools
 at once. Benchmark on the target machine before enabling the second pool.
 
+Experimental `OKTIN_DECODE_THREADS=auto` compares the main pool with half its
+worker count (rounded down) on each resident engine. The first eight eligible
+single-token forwards include one warmup per width and three timed pairs.
+The lower median wins for the engine lifetime, with ties favoring the main
+pool. No tokens are replayed. A single worker or pool creation failure keeps
+the main path. Short requests pay calibration costs and changes in CPU load
+or context length can make the initial choice suboptimal.
+
 Both settings are read once per process as the pools initialize. Leave
 `OKTIN_DECODE_THREADS` unset to use the main pool for all stages. Invalid values,
 zero, counts at least as large as the main pool, and worker creation failures
