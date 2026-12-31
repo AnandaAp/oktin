@@ -51,7 +51,7 @@ fn invalid_inputs() {
     assert!(grid(15, 100).is_err());
     assert!(grid(4096, 4096).is_ok());
     assert!(grid(4096, 4097).is_err());
-    assert_eq!(grid(768, 1024).unwrap(), (52, 39));
+    assert_eq!(grid(768, 1024).unwrap(), (53, 40));
 }
 #[test]
 fn owl_point_output_contract() {
@@ -241,4 +241,15 @@ fn fallback_ignores_invalid_scores_and_breaks_ties_stably() {
         best_point_token("[", &choices, &[3., 2., 9., f32::NAN]),
         Some(0)
     );
+}
+
+#[test]
+fn respect_minimum_vision_budget_on_both_axes() {
+    assert_eq!(grid(1024, 768).unwrap(), (40, 53));
+    assert_eq!(grid(1920, 1080).unwrap(), (34, 61));
+    for w in 16..=8192 {
+        let (h, x) = grid(w, 256).unwrap();
+        assert!((2048..=2304).contains(&(x * h)), "{w} -> {x}x{h}");
+        assert_eq!(grid(256, w).unwrap(), (x, h));
+    }
 }

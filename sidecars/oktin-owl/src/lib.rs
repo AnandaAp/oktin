@@ -8,9 +8,10 @@ pub fn grid(width: u32, height: u32) -> Result<(usize, usize)> {
     {
         return Err("invalid image dimensions".into());
     }
-    let ratio = width as f64 / height as f64;
-    let h = (2048. / ratio).sqrt().round() as usize;
-    let w = (2048. * ratio).sqrt().round() as usize;
+    // Round up the two 32-pixel axes independently. Nearest rounding
+    // underfills the 2048-token minimum on common 4:3 and 16:9 screens.
+    let axis = |a: u32, b: u32| (2048. * f64::from(a) / f64::from(b)).sqrt().ceil() as usize;
+    let (h, w) = (axis(height, width), axis(width, height));
     Ok((h, w))
 }
 pub fn prompt(req: &Value) -> Result<(String, String, Option<&str>)> {
