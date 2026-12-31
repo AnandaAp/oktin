@@ -700,11 +700,12 @@ impl DeviceWeight {
         unsafe {
             match self {
                 Self::Bf16(b) => {
-                    if batch_m > 64 && out_dim > 0 && in_dim > 0 {
+                    if batch_m >= 16 && out_dim > 0 && in_dim > 0 {
                         // SAFETY: Caller guarantees `d_x` holds at least `batch_m * in_dim` valid f32
                         // elements, `d_out` holds at least `batch_m * out_dim` writable f32 elements,
                         // and `b` holds the BF16 weight matrix `[out_dim, in_dim]`.
-                        // Benchmarked 1.45x-1.73x faster than `oktin_bf16_gemv_matmul` on RTX 3050 for M > 64.
+                        // Route M >= 16 directly through `select_regime` -> `PrefillTiled` (WMMA Tensor Core)
+                        // so short prompts (e.g. M=30 on A100/L4) avoid falling back to GEMV.
                         crate::mini_blas::bf16_gemm_device(
                             b.as_ptr(),
                             d_x,

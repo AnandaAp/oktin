@@ -5724,7 +5724,7 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
 // FlashDecoding Split-K single-token decode attention (head_dim == 128, k8v4 & q8)
 // ============================================================================
 
-static constexpr int OKTIN_SPLITK_MAX = 16;
+static constexpr int OKTIN_SPLITK_MAX = 64;
 
 // Stage 1: Each CTA (blockIdx.x = head h, blockIdx.y = split s) scans a tile-aligned
 // KV slice [t_begin, t_end) using 8 warps and writes partial (acc, m, l).
