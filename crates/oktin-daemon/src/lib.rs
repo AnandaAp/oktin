@@ -1539,14 +1539,11 @@ pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle
         Some(p) => {
             let loader = open_model_auto(&p)
                 .map_err(|e| format!("failed to load model at {}: {e}", p.display()))?;
-            let tokenizer = p.parent().and_then(|dir| {
-                let tok_path = dir.join("tokenizer.json");
-                if tok_path.is_file() {
-                    BpeTokenizer::from_file(&tok_path).ok()
-                } else {
-                    None
-                }
-            });
+            let tok_path = p.with_file_name("tokenizer.json");
+            let tokenizer = tok_path
+                .is_file()
+                .then(|| BpeTokenizer::from_file(tok_path))
+                .transpose()?;
             let name = p
                 .parent()
                 .and_then(|d| d.file_name())
@@ -1568,6 +1565,26 @@ pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle
 mod pid_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn model_load_propagates_tokenizer_errors_but_allows_absent_file() {
+        let dir = std::env::temp_dir().join(format!("oktin_tok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[0; 4]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(load_optional_model_auto(Some(&path)).unwrap().1.is_none());
+        std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+        let err = load_optional_model_auto(Some(&path)).err();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            err.expect("invalid tokenizer should fail")
+                .contains("tokenizer.json")
+        );
+    }
 
     #[test]
     fn test_daemon_pid_path_appends_pid_extension() {
