@@ -242,3 +242,16 @@ fn fallback_ignores_invalid_scores_and_breaks_ties_stably() {
         Some(0)
     );
 }
+#[test]
+fn point_seed_is_only_used_for_coordinate_requests() {
+    let g = Some("point_2d");
+    assert_eq!(point_seed(g, 36, &[1, 2, 3]), &[1, 2, 3]);
+    assert!(point_seed(g, 3, &[1, 2, 3]).is_empty());
+    assert!(point_seed(None, 512, &[1]).is_empty());
+    assert!(point_seed(Some(r#"root ::= "yes" | "no""#), 12, &[1]).is_empty());
+    assert_eq!(point_status(POINT_START), PointStatus::Prefix);
+    for value in ["null}", "[0,1000]}"] {
+        let full = format!("{POINT_START}{value}");
+        assert_eq!(checked_text(g, full.clone()).unwrap(), full);
+    }
+}

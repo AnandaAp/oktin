@@ -140,6 +140,7 @@ struct Owl {
     model_id: String,
     tok: Tokenizer,
     pieces: Vec<(u32, String)>,
+    point_prefix: Vec<u32>,
     tower: Tower,
     decoder: ResidentCudaEngine,
     prefix: Option<Vec<u32>>,
@@ -203,7 +204,17 @@ impl Owl {
             .filter_map(|(_, id)| tok.decode(&[id], true).ok().map(|text| (id, text)))
             .collect();
         pieces.sort_unstable_by_key(|(id, _)| *id);
+        let mut point_prefix = tok
+            .encode(oktin_owl::POINT_START, false)?
+            .get_ids()
+            .to_vec();
+        if std::env::var("OKTIN_VL_POINT_PREFIX").as_deref() == Ok("0")
+            || tok.decode(&point_prefix, true)? != oktin_owl::POINT_START
+        {
+            point_prefix.clear();
+        }
         Ok(Self {
+            point_prefix,
             model_id: std::env::var("OKTIN_MODEL_ID").unwrap_or_else(|_| MODEL.into()),
             pieces,
             tok,
@@ -220,6 +231,7 @@ impl Owl {
         after: &str,
         raw: &str,
         limit: usize,
+        seed: &[u32],
     ) -> Result<(u32, usize, usize, bool, f64)> {
         let visual = Instant::now();
         let image = STANDARD.decode(raw)?;
@@ -241,6 +253,8 @@ impl Owl {
             return Err("context limit exceeded".into());
         }
 
+        let count = ids.len();
+        ids.extend_from_slice(seed);
         let reuse = self.prefix.take().is_some_and(|p| p == ids[..first]) && cached;
         let cache_n = if reuse { first + h * w } else { 0 };
         let next = self
@@ -248,7 +262,7 @@ impl Owl {
             .prefill_qwen3_vl(&ids, first, *h, *w, &self.tower.planes, reuse)?;
         self.prefix = Some(ids[..first].to_vec());
 
-        Ok((next, ids.len(), cache_n, cached, vision_ms))
+        Ok((next, count, cache_n, cached, vision_ms))
     }
     fn complete(&mut self, req: &Value) -> Result<Value> {
         self.graph_hit = None;
@@ -256,12 +270,20 @@ impl Owl {
         let start = Instant::now();
         let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
 
+        let mut forced = 0;
         let (answer, prompt_tokens, completion_tokens, cache_n, cached, end, ms, vision_ms) =
             if let Some(raw) = raw {
+                let grammar = req["grammar"].as_str().or_else(|| {
+                    after
+                        .contains("Output only JSON {\"point_2d\"")
+                        .then_some("point_2d")
+                });
+                let seed = oktin_owl::point_seed(grammar, limit, &self.point_prefix).to_vec();
+                forced = seed.len();
                 let (next, count, cache_n, cached, vision_ms) =
-                    self.prefill_image(before, &after, raw, limit)?;
+                    self.prefill_image(before, &after, raw, limit, &seed)?;
                 let (text, generated, end, ms) =
-                    self.decode_image(req, &after, limit, next, count)?;
+                    self.decode_image(grammar, seed, limit, next, count)?;
                 (text, count, generated, cache_n, cached, end, ms, vision_ms)
             } else {
                 self.prefix = None;
@@ -302,24 +324,18 @@ impl Owl {
             "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":end}],
             "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens},
-            "timings":{"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"graph_replay":self.graph_hit,"vision_cached":cached,"cache_n":cache_n}
+            "timings":{"seed_tokens":forced,"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"graph_replay":self.graph_hit,"vision_cached":cached,"cache_n":cache_n}
         }))
     }
     fn decode_image(
         &mut self,
-        req: &Value,
-        after: &str,
+        grammar: Option<&str>,
+        mut answer: Vec<u32>,
         limit: usize,
         mut next: u32,
         count: usize,
     ) -> Result<(String, usize, &'static str, f64)> {
         let decode = Instant::now();
-        let mut answer = Vec::new();
-        let grammar = req["grammar"].as_str().or_else(|| {
-            after
-                .contains("Output only JSON {\"point_2d\"")
-                .then_some("point_2d")
-        });
         let mut checked = None;
         let point = grammar.is_some_and(|g| g.contains("point_2d"));
         while answer.len() < limit {

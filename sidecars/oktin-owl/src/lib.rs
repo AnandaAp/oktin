@@ -116,3 +116,13 @@ pub use point::{PointStatus, best_point_token, point_status};
 
 mod spec;
 pub use spec::VisionSpec;
+
+pub const POINT_START: &str = r#"{"point_2d":"#;
+/// The model still chooses a coordinate pair or null. Budget covers the entire answer.
+pub fn point_seed<'a>(grammar: Option<&str>, limit: usize, ids: &'a [u32]) -> &'a [u32] {
+    if limit > ids.len() && grammar.is_some_and(|g| g.contains("point_2d")) {
+        ids
+    } else {
+        &[]
+    }
+}
