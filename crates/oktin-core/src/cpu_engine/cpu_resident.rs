@@ -824,6 +824,22 @@ impl CpuResidentEngine {
         if tokens.is_empty() {
             return 0;
         }
+        // Enter the CPU pool once for decode. Nested projections and attention
+        // reuse the current worker instead of handing each stage back to the caller.
+        if tokens.len() == 1 {
+            return run_in_cpu_pool(|| {
+                self.forward_tokens_inner(tokens, start_pos, compute_logits)
+            });
+        }
+        self.forward_tokens_inner(tokens, start_pos, compute_logits)
+    }
+
+    fn forward_tokens_inner(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+    ) -> u32 {
         let h = self.cfg.hidden;
         let embed_scale = if self.cfg.scale_embeddings {
             (h as f32).sqrt()
@@ -1534,8 +1550,7 @@ mod tests {
         assert!((y[0] - 3.0).abs() < 1e-6);
     }
 
-    #[test]
-    fn test_ngram_speculative_cpu_exact_greedy_parity() {
+    fn decode_fixture() -> impl Fn() -> CpuResidentEngine {
         let (hidden, q_dim, kv_dim, inter_dim, vocab) = (16usize, 16, 8, 8, 16);
         let (n_h, n_kv, hd) = (4usize, 2, 4);
         let cfg = CpuModelConfig {
@@ -1568,7 +1583,7 @@ mod tests {
                 .collect();
             HostWeight::from_bf16_with_tier(&bytes, rows, cols, None).expect("make_w")
         };
-        let make_engine = || {
+        move || {
             let layer = CpuLayer {
                 in_norm: vec![1.0f32; hidden],
                 in_norm_b: None,
@@ -1633,7 +1648,46 @@ mod tests {
                 cold_stream_plan: None,
                 has_linear_attention: false,
             }
-        };
+        }
+    }
+
+    #[test]
+    fn pooled_decode_preserves_logits_rng_and_kv() {
+        let make_engine = decode_fixture();
+        for temp in [0.0, 0.8] {
+            let mut reference = make_engine();
+            let mut pooled = make_engine();
+            reference.sampling.temperature = temp;
+            pooled.sampling.temperature = temp;
+            let mut token = 3;
+            assert_eq!(pooled.forward_tokens(&[], 0, true), 0);
+            for pos in 0..16 {
+                let logits = pos != 0;
+                let expected = reference.forward_tokens_inner(&[token], pos, logits);
+                let actual = if pos % 2 == 0 {
+                    pooled.forward_tokens(&[token], pos, logits)
+                } else {
+                    run_in_cpu_pool(|| pooled.forward_tokens(&[token], pos, logits))
+                };
+                assert_eq!(actual, expected);
+                assert_eq!(pooled.rng_state, reference.rng_state);
+                let bits = |e: &CpuResidentEngine| {
+                    e.logits_scratch
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(&pooled), bits(&reference));
+                assert_eq!(pooled.layers[0].kv.k, reference.layers[0].kv.k);
+                assert_eq!(pooled.layers[0].kv.v, reference.layers[0].kv.v);
+                token = actual;
+            }
+        }
+    }
+
+    #[test]
+    fn test_ngram_speculative_cpu_exact_greedy_parity() {
+        let make_engine = decode_fixture();
         // Repeating prompt forces n-gram proposals to trigger immediately.
         let prompt = [1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
         let mut eng_ref = make_engine();
@@ -1704,7 +1758,7 @@ mod tests {
             true
         });
         assert_eq!(spec_b, ref_b, "max_seq boundary bonus parity mismatch");
-        assert!(long_prompt.len() + spec_b.len() <= cfg.max_seq);
+        assert!(long_prompt.len() + spec_b.len() <= eng_spec_b.cfg.max_seq);
     }
 
     #[test]
