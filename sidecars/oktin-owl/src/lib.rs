@@ -126,3 +126,6 @@ pub fn point_seed<'a>(grammar: Option<&str>, limit: usize, ids: &'a [u32]) -> &'
         &[]
     }
 }
+
+mod frame_cache;
+pub use frame_cache::FrameCache;

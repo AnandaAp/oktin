@@ -39,6 +39,12 @@ unsafe extern "C" {
     #[cfg(test)]
     pub(super) fn oktin_cuda_get_active_stream() -> *mut c_void;
     pub(super) fn oktin_cuda_set_active_stream(stream: *mut c_void);
+    pub(super) fn oktin_cuda_copy_kv(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
     pub(super) fn oktin_cuda_memcpy_h2d_async(
         dst: *mut c_void,
         src: *const c_void,

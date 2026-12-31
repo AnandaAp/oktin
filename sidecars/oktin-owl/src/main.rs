@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_cuda::resident::{DeviceBuf, ResidentCudaEngine, SamplingConfig};
 use oktin_loader::{ModelFormatLoader, SafeTensorsLoader, TensorDtype};
-use oktin_owl::{Result, VisionSpec, grid, prompt};
+use oktin_owl::{FrameCache, Result, VisionSpec, grid, prompt};
 use serde_json::{Value, json};
 use std::{
     ffi::c_void,
@@ -143,8 +143,9 @@ struct Owl {
     point_prefix: Vec<u32>,
     tower: Tower,
     decoder: ResidentCudaEngine,
-    prefix: Option<Vec<u32>>,
-    frame: Option<(Vec<u8>, usize, usize)>,
+    frames: FrameCache,
+    active: Option<usize>,
+    cache_enabled: bool,
     graph_hit: Option<bool>,
 }
 impl Owl {
@@ -220,8 +221,9 @@ impl Owl {
             tok,
             tower,
             decoder,
-            prefix: None,
-            frame: None,
+            frames: FrameCache::default(),
+            active: None,
+            cache_enabled: false,
             graph_hit: None,
         })
     }
@@ -235,37 +237,78 @@ impl Owl {
     ) -> Result<(u32, usize, usize, bool, f64)> {
         let visual = Instant::now();
         let image = STANDARD.decode(raw)?;
-        let cached = self.frame.as_ref().is_some_and(|(v, ..)| v == &image);
-        if !cached {
-            self.prefix = None;
-            self.frame = None;
-            let (h, w, hit) = self.tower.encode(&image)?;
-            self.graph_hit = Some(hit);
-            self.frame = Some((image, h, w));
-        }
-        let vision_ms = visual.elapsed().as_secs_f64() * 1000.;
-        let (_, h, w) = self.frame.as_ref().unwrap();
         let mut ids = self.tok.encode(before, false)?.get_ids().to_vec();
         let first = ids.len();
-        ids.extend(std::iter::repeat_n(151655, h * w));
-        ids.extend_from_slice(self.tok.encode(after, false)?.get_ids());
-        if ids.len() + limit > self.decoder.cfg.max_seq {
+        let tail = self.tok.encode(after, false)?;
+        let cached = self.frames.lookup(&image, &ids);
+        let (h, w) = if let Some((_, dims)) = cached {
+            dims
+        } else {
+            let (h, w, hit) = self.tower.encode(&image)?;
+            self.graph_hit = Some(hit);
+            (h, w)
+        };
+        let vision_ms = visual.elapsed().as_secs_f64() * 1000.;
+        let prefix = first + h * w;
+        let count = prefix + tail.len();
+        let max = self.decoder.cfg.max_seq;
+        if count + limit > max {
             return Err("context limit exceeded".into());
         }
-
-        let count = ids.len();
+        let retain = self.cache_enabled && FrameCache::fits(max, count + limit, prefix);
+        let previous = self.active.take();
+        if let Some((slot, _)) = cached
+            && previous != Some(slot)
+        {
+            self.decoder
+                .copy_bf16_kv(FrameCache::offset(max, slot), 0, prefix)?;
+        }
+        // A long request may first restore its prefix, then consume the tail.
+        if !retain {
+            self.frames.clear()
+        }
+        ids.extend(std::iter::repeat_n(151655, h * w));
+        ids.extend_from_slice(tail.get_ids());
         ids.extend_from_slice(seed);
-        let reuse = self.prefix.take().is_some_and(|p| p == ids[..first]) && cached;
-        let cache_n = if reuse { first + h * w } else { 0 };
+        let reuse = cached.is_some();
         let next = self
             .decoder
-            .prefill_qwen3_vl(&ids, first, *h, *w, &self.tower.planes, reuse)?;
-        self.prefix = Some(ids[..first].to_vec());
-
-        Ok((next, count, cache_n, cached, vision_ms))
+            .prefill_qwen3_vl(&ids, first, h, w, &self.tower.planes, reuse)?;
+        if retain {
+            let slot = if let Some((slot, _)) = cached {
+                slot
+            } else {
+                let slot = self.frames.insert(image, &ids[..first], (h, w));
+                self.decoder
+                    .copy_bf16_kv(0, FrameCache::offset(max, slot), prefix)?;
+                slot
+            };
+            self.active = Some(slot);
+        }
+        Ok((
+            next,
+            count,
+            if reuse { prefix } else { 0 },
+            reuse,
+            vision_ms,
+        ))
+    }
+    fn invalidate(&mut self) {
+        self.active = None;
+        self.frames.clear();
+        self.decoder.clear_kv();
     }
     fn complete(&mut self, req: &Value) -> Result<Value> {
         self.graph_hit = None;
+        self.cache_enabled = req["cache_prompt"] != false
+            && std::env::var("OKTIN_VL_FRAME_CACHE").as_deref() != Ok("0");
+        if !self.cache_enabled || self.decoder.k_caches.len() != self.decoder.layers.len() {
+            self.invalidate()
+        }
+        self.frames.select_scope(
+            req["user"].as_str().unwrap_or_default(),
+            req["session_id"].as_str().unwrap_or_default(),
+        );
         let (before, after, raw) = prompt(req)?;
         let start = Instant::now();
         let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
@@ -286,8 +329,7 @@ impl Owl {
                     self.decode_image(grammar, seed, limit, next, count)?;
                 (text, count, generated, cache_n, cached, end, ms, vision_ms)
             } else {
-                self.prefix = None;
-                self.decoder.clear_kv();
+                self.invalidate();
                 let tokens = self.tok.encode(after, false)?;
                 if tokens.len() + limit > self.decoder.cfg.max_seq {
                     return Err("context limit exceeded".into());
@@ -397,7 +439,11 @@ impl Owl {
                 if req["stream"] == true {
                     return Err("streaming is unsupported".into());
                 }
-                self.complete(&req)
+                let result = self.complete(&req);
+                if result.is_err() {
+                    self.invalidate()
+                }
+                result
             }
             _ => Err("unknown endpoint".into()),
         }

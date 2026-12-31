@@ -255,3 +255,46 @@ fn point_seed_is_only_used_for_coordinate_requests() {
         assert_eq!(checked_text(g, full.clone()).unwrap(), full);
     }
 }
+
+#[test]
+fn frame_slots_require_exact_bytes_and_prefix_and_evict_lru() {
+    let mut store = FrameCache::default();
+    let prefix = &[91, 1];
+    let mut slots = vec![];
+    for frame in 0..4 {
+        let slot = store.insert(vec![frame], prefix, (39, 52));
+        slots.push(slot);
+    }
+    assert_eq!(slots, [0, 1, 2, 3]);
+    assert!(store.lookup(&[0], &[91, 2]).is_none());
+    assert!(store.lookup(&[0, 1], prefix).is_none());
+    let a = store.lookup(&[0], prefix).unwrap();
+    assert_eq!(a, (0, (39, 52)));
+    assert_eq!(store.insert(vec![4], prefix, (34, 60)), 1);
+    assert!(store.lookup(&[1], prefix).is_none());
+    assert!(store.lookup(&[0], prefix).is_some());
+    store.clear();
+    assert!(store.lookup(&[0], prefix).is_none());
+}
+#[test]
+fn kv_tail_never_overlaps_the_live_sequence() {
+    assert!(FrameCache::fits(16384, 7168, 2304));
+    assert!(!FrameCache::fits(16384, 7169, 2304));
+    assert!(!FrameCache::fits(16384, 5000, 2305));
+    assert!(!FrameCache::fits(4096, 1000, 512));
+    assert_eq!(FrameCache::offset(16384, 0), 7168);
+    assert_eq!(FrameCache::offset(16384, 3) + 2304, 16384);
+}
+#[test]
+fn changes_of_user_or_session_cannot_reuse_kv() {
+    let mut store = FrameCache::default();
+    store.select_scope("a", "s1");
+    store.insert(vec![9], &[1], (1, 1));
+    store.select_scope("a", "s1");
+    assert!(store.lookup(&[9], &[1]).is_some());
+    store.select_scope("a", "s2");
+    assert!(store.lookup(&[9], &[1]).is_none());
+    store.insert(vec![9], &[1], (1, 1));
+    store.select_scope("b", "s2");
+    assert!(store.lookup(&[9], &[1]).is_none());
+}

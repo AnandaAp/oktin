@@ -166,6 +166,10 @@ int oktin_cuda_stream_sync(void* stream) {
     return (int)cudaStreamSynchronize((cudaStream_t)stream);
 }
 
+int oktin_cuda_copy_kv(void* dst, const void* src, size_t bytes, void* stream) {
+    return (int)cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
+}
+
 int oktin_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
     return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream);
 }
