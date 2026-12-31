@@ -131,7 +131,117 @@ pub fn cpu_threads() -> usize {
         .unwrap_or_else(rayon::current_num_threads)
 }
 
+static DECODE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
+    value?
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0 && n < main_threads)
+}
+
+/// An explicit smaller pool can reduce synchronization and bandwidth contention.
+/// Stay in the active Oktin pool for nested work.
+pub(crate) fn run_decode<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let pool = DECODE_POOL.get_or_init(|| {
+        let n = decode_width(
+            std::env::var("OKTIN_DECODE_THREADS").ok().as_deref(),
+            main_pool()?.current_num_threads(),
+        )?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("oktin-decode-{i}"))
+            .build()
+            .ok()
+    });
+    if let Some(pool) = pool
+        && rayon::current_thread_index().is_none()
+    {
+        return pool.install(f);
+    }
+    run_in_cpu_pool(f)
+}
+
 pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
+    if let Some(Some(pool)) = DECODE_POOL.get()
+        && pool.current_thread_index().is_some()
+    {
+        return Some(pool);
+    }
+    main_pool()
+}
+
+#[test]
+fn decode_width_only_accepts_a_smaller_positive_pool() {
+    for value in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("4"),
+        Some("5"),
+        Some("-1"),
+        Some("bad"),
+    ] {
+        assert_eq!(decode_width(value, 4), None);
+    }
+    assert_eq!(decode_width(Some("2"), 4), Some(2));
+    assert_eq!(decode_width(Some("1"), 1), None);
+}
+
+#[test]
+fn concurrent_pools_keep_their_widths() {
+    // Pool widths are process-global. Exercise the opt-in path independently
+    // of test order without modifying the environment of other tests.
+    const CHILD: &str = "OKTIN_TEST_CONCURRENT_POOLS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("concurrent_pools_keep_their_widths")
+            .env(CHILD, "1")
+            .env("OKTIN_THREADS", "4")
+            .env("OKTIN_DECODE_THREADS", "2")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let (started, ready) = channel();
+    let (done, finish) = channel();
+    let prefill = std::thread::spawn(move || {
+        run_in_cpu_pool(move || {
+            assert_eq!(cpu_threads(), 4);
+            started.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(run_decode(cpu_threads), 4);
+        });
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    run_decode(|| {
+        assert_eq!(cpu_threads(), 2);
+        assert_eq!(run_in_cpu_pool(rayon::current_num_threads), 2);
+        assert_eq!(run_decode(cpu_threads), 2);
+    });
+    done.send(()).unwrap();
+    prefill.join().unwrap();
+}
+
+#[test]
+fn nested_decode_respects_the_active_pool() {
+    let main = cpu_threads();
+    run_in_cpu_pool(|| run_decode(|| assert_eq!(cpu_threads(), main)));
+    run_decode(|| {
+        let active = cpu_threads();
+        let requested = std::env::var("OKTIN_DECODE_THREADS").ok();
+        let expected = decode_width(requested.as_deref(), main).unwrap_or(main);
+        assert_eq!(active, expected);
+        assert_eq!(active, rayon::current_num_threads());
+        run_in_cpu_pool(|| assert_eq!(cpu_threads(), active));
+    });
+}
+
+fn main_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let n = std::env::var("OKTIN_THREADS")

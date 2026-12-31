@@ -836,9 +836,12 @@ impl CpuResidentEngine {
         if tokens.is_empty() {
             return 0;
         }
-        // Reuse the same pool worker across projections, attention and layers
-        // for both prefill chunks and single-token decode.
-        run_in_cpu_pool(|| self.forward_tokens_inner(tokens, start_pos, compute_logits))
+        let forward = || self.forward_tokens_inner(tokens, start_pos, compute_logits);
+        if tokens.len() == 1 && compute_logits {
+            run_decode(forward)
+        } else {
+            run_in_cpu_pool(forward)
+        }
     }
 
     fn forward_tokens_inner(

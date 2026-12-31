@@ -76,6 +76,20 @@ The daemon supports `off`, greedy suffix `ngram`, and `draft` with a supplied dr
 
 Edge passes the chosen mode to its child as `OKTIN_SPECULATIVE`. The worker determines which modes it implements, including `mtp` and `dflash2`. The standard daemon rejects those two modes at startup.
 
+### CPU worker counts
+
+Set `OKTIN_THREADS` to choose the main CPU pool size. For a single resident CPU
+stream, try `OKTIN_THREADS=4 OKTIN_DECODE_THREADS=2` on the process that runs
+inference. This keeps four workers available for prompt batches and creates a
+separate pool of two workers for single-token forwards that produce logits.
+The pools are shared across requests, so concurrent requests can use both pools
+at once. Benchmark on the target machine before enabling the second pool.
+
+Both settings are read once per process as the pools initialize. Leave
+`OKTIN_DECODE_THREADS` unset to use the main pool for all stages. Invalid values,
+zero, counts at least as large as the main pool, and worker creation failures
+also use the main pool. Work already running in an Oktin pool stays there.
+
 ### Local OpenAI / Anthropic Gateway (`oktin-edge`)
 
 ```bash
