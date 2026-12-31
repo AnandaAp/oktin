@@ -6687,7 +6687,7 @@ mod v014_arch_tests {
         let w_nonempty = HostWeight::from_bf16(&vec![0u8; 8 * 128 * 2], 8, 128, true);
         let mut empty_out: Vec<f32> = Vec::new();
         w_nonempty.matmul(&[], &mut empty_out);
-        let mut sentinel = vec![123.456f32; 8];
+        let mut sentinel = [123.456f32; 8];
         w_nonempty.matmul(&[], &mut sentinel[..0]);
         assert!(
             sentinel.iter().all(|&v| v == 123.456f32),
@@ -6723,7 +6723,7 @@ mod v014_arch_tests {
         let w_row = HostWeight::from_bf16(&bf16, out_dim, in_dim, true);
         let mut w_tiled = HostWeight::from_bf16(&bf16, out_dim, in_dim, true);
         w_tiled.repack_q4_4row_tiles();
-        let (HostWeight::Q4(ref m_row), HostWeight::Q4(ref m_tiled)) = (&w_row, &w_tiled) else {
+        let (HostWeight::Q4(m_row), HostWeight::Q4(m_tiled)) = (&w_row, &w_tiled) else {
             panic!("expected Q4Matrix");
         };
         assert!(m_tiled.tiled_4row);
@@ -6804,7 +6804,9 @@ mod v014_arch_tests {
             samples.push(-1.0);
         }
         let mut max_rel_err = 0.0f32;
-        for chunk in samples.chunks_exact(8) {
+        let (chunks, remainder) = samples.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        for chunk in chunks {
             let mut got = [0.0f32; 8];
             unsafe {
                 let vx = _mm256_loadu_ps(chunk.as_ptr());
