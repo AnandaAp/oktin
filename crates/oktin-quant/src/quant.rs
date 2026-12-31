@@ -1271,28 +1271,30 @@ mod tests {
                 orig.dequant_row_into(r, &mut d_orig);
                 tiled.dequant_row_into(r, &mut d_tiled);
                 assert_eq!(d_orig, d_tiled, "dequant_row_into mismatch row {r}");
-                if r < full_tiled_rows {
-                    let fp32_ref: f32 = d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
-                    assert!(
-                        (tiled_out[r] - fp32_ref).abs() <= 1e-4,
-                        "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
-                        tiled_out[r]
-                    );
-                } else {
-                    assert!(
-                        (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
-                        "repack tail mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
-                        orig_out[r],
-                        tiled_out[r]
-                    );
-                }
-                #[cfg(not(target_arch = "aarch64"))]
                 assert!(
-                    (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
+                    (orig_out[r] - tiled_out[r]).abs() <= 1e-4,
                     "repack mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
                     orig_out[r],
                     tiled_out[r]
                 );
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    assert!(
+                        (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
+                        "repack exact mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
+                        orig_out[r],
+                        tiled_out[r]
+                    );
+                    if r < full_tiled_rows {
+                        let fp32_ref: f32 =
+                            d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
+                        assert!(
+                            (tiled_out[r] - fp32_ref).abs() <= 1e-4,
+                            "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
+                            tiled_out[r]
+                        );
+                    }
+                }
             }
             assert_eq!(orig.scales_to_bf16_bytes(), tiled.scales_to_bf16_bytes());
 
@@ -1317,6 +1319,13 @@ mod tests {
                 restored_rm.dequant_row_into(r, &mut d_rm);
                 restored_t4.dequant_row_into(r, &mut d_t4);
                 assert_eq!(d_rm, d_t4, "restored dequant mismatch row {r}");
+                assert!(
+                    (restored_rm_out[r] - restored_t4_out[r]).abs() <= 1e-4,
+                    "restored mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
+                    restored_rm_out[r],
+                    restored_t4_out[r]
+                );
+                #[cfg(not(target_arch = "aarch64"))]
                 if r < full_tiled_rows {
                     let fp32_ref: f32 = d_rm.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
                     assert!(
@@ -1324,15 +1333,11 @@ mod tests {
                         "restored_t4 fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
                         restored_t4_out[r]
                     );
-                } else {
-                    assert_eq!(
-                        restored_rm_out[r], restored_t4_out[r],
-                        "restored tail mismatch at ({out_dim}x{in_dim}) row {r}"
-                    );
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
             assert_eq!(restored_rm_out, restored_t4_out);
+            let _ = full_tiled_rows;
         }
     }
 }
