@@ -354,41 +354,55 @@ impl Drop for ZeroizeBuf {
     }
 }
 
-fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let target = format!("\"{key}\"");
-    let bytes = json.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
+pub(super) fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    top_level_field(json, key).map(|(_, value)| value)
+}
+
+// Restrict selection to the outer object, then reuse the IPC string decoder
+// for escaped slashes, Unicode escapes and surrogate pairs.
+pub(super) fn top_level_string(json: &str, key: &str) -> Option<String> {
+    let (field, value) = top_level_field(json, key)?;
+    value.strip_prefix('"')?;
+    extract_json_string(field, key)
+}
+
+// Yield opening quotes and unquoted delimiters with their original byte offsets.
+fn json_structure(json: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut quoted = false;
+    let mut escaped = false;
+    json.bytes().enumerate().filter(move |&(_, b)| {
+        if quoted {
+            if escaped {
+                escaped = false;
             } else if b == b'\\' {
-                esc = true;
+                escaped = true;
             } else if b == b'"' {
-                in_str = false;
+                quoted = false;
             }
-            i += 1;
-            continue;
+            return false;
         }
+        quoted = b == b'"';
+        matches!(b, b'"' | b'{' | b'}' | b'[' | b']')
+    })
+}
+
+fn top_level_field<'a>(json: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
+    let target = format!("\"{key}\"");
+    let mut depth = 0usize;
+    for (i, b) in json_structure(json) {
         match b {
-            b'"' => {
-                if depth == 1 && json[i..].starts_with(&target) {
-                    let after = json[i + target.len()..].trim_start();
-                    if let Some(rest) = after.strip_prefix(':') {
-                        return Some(rest.trim_start());
-                    }
+            b'"' if depth == 1 => {
+                let field = &json[i..];
+                if let Some(after) = field.strip_prefix(&target)
+                    && let Some(value) = after.trim_start().strip_prefix(':')
+                {
+                    return Some((field, value.trim_start()));
                 }
-                in_str = true;
             }
             b'{' | b'[' => depth += 1,
             b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        i += 1;
     }
     None
 }
@@ -402,29 +416,16 @@ fn is_json_bool_prefix(rest: &str, keyword: &str) -> bool {
     })
 }
 
-fn slice_balanced_object(s: &str) -> Option<&str> {
+pub(super) fn slice_balanced_object(s: &str) -> Option<&str> {
     if !s.starts_with('{') {
         return None;
     }
     let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for (idx, ch) in s.char_indices() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
+    for (idx, b) in json_structure(s) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
                 if depth == 0 {
                     return Some(&s[..=idx]);
                 }
@@ -519,62 +520,12 @@ pub(crate) fn parse_tool_choice_directive(json: &str) -> Option<String> {
 }
 
 pub(crate) fn extract_model_context_window(models_json: &str, model_id: &str) -> u64 {
-    if let Some(arr_rest) = find_top_level_key(models_json, "models")
-        && arr_rest.starts_with('[')
-    {
-        let rest = arr_rest;
-        let mut depth = 0usize;
-        let mut in_str = false;
-        let mut esc = false;
-        let mut obj_start: Option<usize> = None;
-        for (i, ch) in rest.char_indices() {
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_str = true,
-                '{' => {
-                    if depth == 1 {
-                        obj_start = Some(i);
-                    }
-                    depth += 1;
-                }
-                '}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 1
-                        && let Some(start) = obj_start.take()
-                    {
-                        let obj = &rest[start..=i];
-                        if extract_json_string(obj, "id").as_deref() == Some(model_id)
-                            && let Some(ctx) = parse_u64_field(obj, "context_window")
-                                .or_else(|| parse_u64_field(obj, "max_model_len"))
-                                .or_else(|| parse_u64_field(obj, "context_len"))
-                        {
-                            return ctx;
-                        }
-                    }
-                }
-                '[' => depth += 1,
-                ']' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    parse_u64_field(models_json, "context_window")
-        .or_else(|| parse_u64_field(models_json, "max_model_len"))
-        .unwrap_or(2048)
+    crate::models::entries(models_json)
+        .and_then(|entries| entries.into_iter().find(|e| e.id == model_id))
+        .map_or_else(
+            || crate::models::context(models_json).unwrap_or(2048),
+            |e| e.context,
+        )
 }
 
 pub(crate) fn parse_u64_field(json: &str, key: &str) -> Option<u64> {

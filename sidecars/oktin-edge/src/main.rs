@@ -11,13 +11,14 @@ fn print_usage() {
     println!(
         "Oktin Edge v{} — Commercial IaaS API Gateway Sidecar\n\n\
          USAGE:\n\
-           oktin-edge [--bind <ip:port>] [--socket <path>] [--worker | --worker-bin <program>] [--key <token:tenant_id:rps:price>] [--max-connections <N>] [--no-auth-loopback]\n\n\
+           oktin-edge [--bind <ip:port>] [--socket <path>] [--worker | --worker-bin <program>] [--model-alias <alias=target>] [--key <token:tenant_id:rps:price>] [--max-connections <N>] [--no-auth-loopback]\n\n\
          OPTIONS:\n\
            --bind              HTTP listen address (default: 127.0.0.1:8080)\n\
            --socket            Path to Oktin Unix Domain Socket (default: $XDG_RUNTIME_DIR/oktin/oktin.sock)\n\
            --worker            Serve a dedicated JSON worker using --socket (including POST /v1/point)\n\
            --worker-bin        Start the worker executable and pass --socket via OKTIN_WORKER_SOCKET\n\
            --check             Check the health of the local listener at --bind and exit\n\
+           --model-alias       Map a public name to a daemon model ID (alias=target, repeatable)\n\
            --key               Register API key in format 'TOKEN:TENANT_ID:RPS:PRICE_PER_1M'\n\
                                Example: --key sk-demo-123:tenant-demo:20:1.50\n\
            --max-connections   Maximum concurrent active HTTP connections (default: {})\n\
@@ -29,6 +30,27 @@ fn print_usage() {
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn configure_aliases(
+    gateway: &mut CommercialGateway,
+    args: &[String],
+    worker: bool,
+) -> Result<(), &'static str> {
+    for (i, flag) in args.iter().enumerate() {
+        if flag != "--model-alias" {
+            continue;
+        }
+        if worker {
+            return Err("requires daemon mode");
+        }
+        let (alias, target) = args
+            .get(i + 1)
+            .and_then(|s| s.split_once('='))
+            .ok_or("expected alias=target")?;
+        gateway.register_model_alias(alias, target)?;
+    }
+    Ok(())
 }
 
 fn check(addr: SocketAddr) -> std::io::Result<()> {
@@ -110,6 +132,10 @@ fn main() {
     }
     let mut gateway = CommercialGateway::new(&socket_path);
     gateway.set_worker(worker);
+    if let Err(message) = configure_aliases(&mut gateway, &args, worker) {
+        eprintln!("Invalid --model-alias argument ({message})");
+        process::exit(1);
+    }
     let no_auth_loopback = args.iter().any(|a| a == "--no-auth-loopback");
     if no_auth_loopback {
         gateway.set_loopback_no_auth(true);
@@ -205,5 +231,30 @@ fn main() {
             "Edge server stopped: {err}"
         );
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_require_daemon_mode_and_explicit_targets() {
+        let mut gw = CommercialGateway::new("unused");
+        let args = [
+            "--model-alias",
+            "org/name=local",
+            "--model-alias",
+            "legacy=local",
+        ]
+        .map(String::from);
+        assert!(configure_aliases(&mut gw, &args, true).is_err());
+        assert!(configure_aliases(&mut gw, &args[..1], false).is_err());
+        assert!(
+            configure_aliases(&mut gw, &["--model-alias".into(), "bad".into()], false).is_err()
+        );
+        configure_aliases(&mut gw, &args, false).unwrap();
+        assert!(gw.register_model_alias("org/name", "other").is_err());
+        assert!(gw.register_model_alias("legacy", "other").is_err());
     }
 }
