@@ -1058,6 +1058,9 @@ pub fn inspect_model_headers<P: AsRef<Path>>(
     }
 
     let arch = crate::arch::ModelArch::from_model_type(&model_type);
+    if !model_type.is_empty() && !arch.is_supported() {
+        reasons.push(format!("unsupported model_type '{model_type}'"));
+    }
     let has_fused_qkv = tensor_names.iter().any(|n| n.ends_with(".qkv_proj.weight"));
     let has_fused_gate_up = tensor_names
         .iter()
@@ -1588,6 +1591,29 @@ mod tests {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(&payload);
         fs::write(path, &buf).expect("write safetensors");
+    }
+
+    #[test]
+    fn inspect_rejects_unknown_arch_even_with_language_model_projections() {
+        let dir = temp_model_dir("inspect_unknown_vl");
+        let path = dir.join("model.safetensors");
+        write_named_safetensors(
+            &path,
+            &[
+                ("language_model.layers.0.self_attn.q_proj.weight", &[0; 4]),
+                ("language_model.layers.0.mlp.gate_proj.weight", &[0; 4]),
+            ],
+        );
+        let cfg = dir.join("config.json");
+        fs::write(&cfg, r#"{"model_type":"qwen3_vl","vision_config":{}}"#).unwrap();
+        assert_unsupported(&path, &["qwen3_vl"]);
+        let info = inspect_model_headers(&path, 2048).unwrap();
+        assert!(!info.supported);
+        assert!(info.reasons.iter().any(|r| r.contains("qwen3_vl")));
+
+        fs::write(&cfg, r#"{"model_type":"qwen3"}"#).unwrap();
+        assert!(inspect_model_headers(&path, 2048).unwrap().supported);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn assert_invalid_config(config: &str, fragments: &[&str]) {
