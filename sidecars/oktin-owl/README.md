@@ -35,9 +35,6 @@ The vision GEMM uses pipelined 128×128 tiles with FP32 accumulators for large p
 
 ## Tuning
 
-- The image grid rounds each axis up to meet the 2048 visual token minimum. For example, a 4:3 screenshot uses 53 by 40 visual tokens.
-- OKTIN_CUDA_BF16_EMBED=1 keeps the input lookup table in BF16 for Q4 models with a separate output head. This requires about 872 MiB of additional VRAM for a 151936 by 4096 table. It defaults to off and uses a separate weight-cache key.
-
 - OKTIN_VL_FLASH_FROM selects the first layer using fused attention. The default 0 applies it to every block. Set the value to the tower depth for the dense reference path or to 17 for a partial comparison. The fused path processes all heads in one launch and avoids the quadratic score buffer. Accumulation uses FP32, inputs and outputs use BF16.
 - An optional persistent Q4 weight cache needs a writable directory mounted at /cache for UID 10001, XDG_CACHE_HOME=/cache and OKTIN_OWL_REVISION set to the exact 40-character checkpoint commit. Use a new revision for changed weights. The first launch prepares the cache. Set RAYON_NUM_THREADS to bound CPU quantization parallelism.
 - The most recent frame, its visual features and reusable prefix remain in memory. A different image invalidates the prefix. Text-only inference also invalidates the visual KV prefix. Request timings include vision_ms, prefill_ms, predicted_ms and cache_n. graph_replay is true for a CUDA graph hit, false on first capture and null when the visual tower was skipped.
