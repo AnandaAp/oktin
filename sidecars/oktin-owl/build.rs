@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=vision.cu");
     println!("cargo:rerun-if-changed=flash.cuh");
     println!("cargo:rerun-if-changed=tiled.cuh");
+    println!("cargo:rerun-if-changed=resize.cuh");
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }

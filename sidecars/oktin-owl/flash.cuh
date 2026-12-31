@@ -161,11 +161,12 @@ __global__ void __launch_bounds__(32 * W)
 }
 #undef DI
 
-template <int D> void launch(const BF *packed, BF *out, int n, int heads) {
+template <int D>
+void launch(const BF *packed, BF *out, int n, int heads, cudaStream_t stream = nullptr) {
     constexpr int warps = 8;
     constexpr int queries = warps * 16;
     const int plane = n * heads * D;
-    attend<D, 64, warps><<<dim3((n + queries - 1) / queries, heads), 32 * warps>>>(
+    attend<D, 64, warps><<<dim3((n + queries - 1) / queries, heads), 32 * warps, 0, stream>>>(
         packed, packed + plane, packed + 2 * plane, out, n, 1.f / sqrtf(float(D)));
 }
 } // namespace qwen_vl

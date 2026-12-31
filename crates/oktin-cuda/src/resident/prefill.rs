@@ -165,7 +165,7 @@ impl ResidentCudaEngine {
             || gh * gw > 4096
             || image_start > tokens.len()
             || image_start + gh * gw >= tokens.len()
-            || planes.bytes() != 4 * gh * gw * self.cfg.hidden * 4
+            || planes.bytes() < 4 * gh * gw * self.cfg.hidden * 4
         {
             return Err(CudaError::KernelError(-1));
         }

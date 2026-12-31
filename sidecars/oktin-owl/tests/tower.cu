@@ -97,6 +97,36 @@ static void test(VisionConfig cfg, B *matrix, B *norm, B *zeros) {
         }
         puts("");
     }
+    // The test grid has the same number of patches when transposed.
+    // Keying by token count alone would reuse the wrong RoPE coordinates.
+    cfg.flash_from = 0;
+    float *planes;
+    size_t plane_bytes = 4 * plane * sizeof(float);
+    check(cudaMalloc(&planes, plane_bytes));
+    VisionSession *runner = nullptr;
+    check(owl_create(&runner, weights.data(), &cfg, planes));
+    auto render = [&](int h, int w, int expected) {
+        int hit = -1;
+        check(owl_render(runner, img.data(), w * 32, h * 32, h, w, &hit));
+        if (hit != expected)
+            std::exit(6);
+        std::vector<float> output(4 * plane);
+        check(cudaMemcpy(output.data(), planes, plane_bytes, cudaMemcpyDeviceToHost));
+        return output;
+    };
+    auto first = render(gh, gw, 0);
+    if (first != run(0))
+        std::exit(7);
+    render(gw, gh, 0);
+    for (auto &c : img)
+        c = 255 - c;
+    check(cudaMemcpy(input, img.data(), img.size(), cudaMemcpyHostToDevice));
+    auto replay = render(gh, gw, 1);
+    if (replay == first || replay != run(0))
+        std::exit(8);
+    owl_destroy(runner);
+    check(cudaFree(planes));
+    puts("capture, grid switch and changed-frame replay exact");
     check(cudaFree(input));
 }
 int main() {

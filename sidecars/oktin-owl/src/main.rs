@@ -24,23 +24,36 @@ struct VisionConfig {
     taps: [i32; 3],
     flash_from: i32,
 }
+const MAX_IMAGE_TOKENS: usize = 2304;
 unsafe extern "C" {
-    fn owl_workspace(cfg: *const VisionConfig, h: i32, w: i32) -> usize;
-    fn owl_vision(
+    fn owl_create(
+        session: *mut *mut c_void,
         weights: *const *mut c_void,
-        pixels: *mut c_void,
-        h: i32,
-        w: i32,
-        scratch: *mut c_void,
-        out: *mut f32,
         cfg: *const VisionConfig,
+        planes: *mut f32,
+    ) -> i32;
+    fn owl_destroy(session: *mut c_void);
+    fn owl_render(
+        session: *mut c_void,
+        rgb: *const u8,
+        w: i32,
+        h: i32,
+        gh: i32,
+        gw: i32,
+        hit: *mut i32,
     ) -> i32;
 }
-
 struct Tower {
-    weights: Vec<DeviceBuf>,
-    cfg: VisionConfig,
-    work: Option<DeviceBuf>,
+    session: std::ptr::NonNull<c_void>,
+    // Captured graphs refer to these allocations until owl_destroy.
+    _weights: Vec<DeviceBuf>,
+    planes: DeviceBuf,
+}
+impl Drop for Tower {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner and all device buffers still live.
+        unsafe { owl_destroy(self.session.as_ptr()) }
+    }
 }
 impl Tower {
     fn load(loader: &SafeTensorsLoader, spec: VisionSpec) -> Result<Self> {
@@ -76,50 +89,51 @@ impl Tower {
             spec.depth,
             flash_from
         );
+        let planes = DeviceBuf::alloc(MAX_IMAGE_TOKENS * spec.projection * 4 * size_of::<f32>())?;
+        let pointers: Vec<_> = weights.iter().map(DeviceBuf::as_ptr).collect();
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: all checkpoint tensor shapes were validated above. The
+        // session copies the pointer table and owns its stream and workspace.
+        let rc = unsafe { owl_create(&mut raw, pointers.as_ptr(), &cfg, planes.as_f32_ptr()) };
+        if rc != 0 {
+            return Err(format!("vision setup CUDA error {rc}").into());
+        }
+        let session = std::ptr::NonNull::new(raw).ok_or("missing CUDA session")?;
         Ok(Self {
-            weights,
-            cfg,
-            work: None,
+            session,
+            _weights: weights,
+            planes,
         })
     }
-    fn encode(&mut self, bytes: &[u8]) -> Result<(DeviceBuf, usize, usize)> {
+    fn encode(&mut self, bytes: &[u8]) -> Result<(usize, usize, bool)> {
         let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let (width, height) = reader.into_dimensions()?;
         let (h, w) = grid(width, height)?;
-        let rgb = image::load_from_memory(bytes)?.into_rgb8();
-        let rgb = image::imageops::resize(
-            &rgb,
-            (w * 32) as u32,
-            (h * 32) as u32,
-            image::imageops::FilterType::CatmullRom,
-        );
-        let px = DeviceBuf::upload_bytes(rgb.as_raw())?;
-        // Workspace sizing and slicing share the same CUDA layout.
-        let bytes = unsafe { owl_workspace(&self.cfg, h as i32, w as i32) };
-        if self.work.as_ref().is_none_or(|b| b.bytes() < bytes) {
-            self.work = None;
-            self.work = Some(DeviceBuf::alloc(bytes)?);
+        if h * w > MAX_IMAGE_TOKENS {
+            return Err("image grid exceeds workspace".into());
         }
-        let work = self.work.as_ref().ok_or("missing visual workspace")?;
-        let out = DeviceBuf::alloc(4 * 4 * h * w * self.cfg.projection as usize)?;
-        let pointers: Vec<_> = self.weights.iter().map(DeviceBuf::as_ptr).collect();
-        // Dtypes and shapes were checked before upload. All allocations
-        // remain alive until owl_vision synchronizes the device.
+        let rgb = image::load_from_memory(bytes)?.into_rgb8();
+        if rgb.dimensions() != (width, height) {
+            return Err("unexpected decoded dimensions".into());
+        }
+        let mut hit = 0;
+        // SAFETY: packed RGB8 has width*height*3 bytes. The session synchronizes
+        // before returning and never captures the host buffer in a CUDA graph.
         let rc = unsafe {
-            owl_vision(
-                pointers.as_ptr(),
-                px.as_ptr(),
+            owl_render(
+                self.session.as_ptr(),
+                rgb.as_raw().as_ptr(),
+                width as i32,
+                height as i32,
                 h as i32,
                 w as i32,
-                work.as_ptr(),
-                out.as_f32_ptr(),
-                &self.cfg,
+                &mut hit,
             )
         };
         if rc != 0 {
             return Err(format!("vision CUDA error {rc}").into());
         }
-        Ok((out, h, w))
+        Ok((h, w, hit != 0))
     }
 }
 struct Owl {
@@ -129,7 +143,8 @@ struct Owl {
     tower: Tower,
     decoder: ResidentCudaEngine,
     prefix: Option<Vec<u32>>,
-    frame: Option<(Vec<u8>, DeviceBuf, usize, usize)>,
+    frame: Option<(Vec<u8>, usize, usize)>,
+    graph_hit: Option<bool>,
 }
 impl Owl {
     fn load(root: &Path) -> Result<Self> {
@@ -190,6 +205,7 @@ impl Owl {
             decoder,
             prefix: None,
             frame: None,
+            graph_hit: None,
         })
     }
     fn prefill_image(
@@ -205,11 +221,12 @@ impl Owl {
         if !cached {
             self.prefix = None;
             self.frame = None;
-            let (features, h, w) = self.tower.encode(&image)?;
-            self.frame = Some((image, features, h, w));
+            let (h, w, hit) = self.tower.encode(&image)?;
+            self.graph_hit = Some(hit);
+            self.frame = Some((image, h, w));
         }
         let vision_ms = visual.elapsed().as_secs_f64() * 1000.;
-        let (_, features, h, w) = self.frame.as_ref().unwrap();
+        let (_, h, w) = self.frame.as_ref().unwrap();
         let mut ids = self.tok.encode(before, false)?.get_ids().to_vec();
         let first = ids.len();
         ids.extend(std::iter::repeat_n(151655, h * w));
@@ -222,12 +239,13 @@ impl Owl {
         let cache_n = if reuse { first + h * w } else { 0 };
         let next = self
             .decoder
-            .prefill_qwen3_vl(&ids, first, *h, *w, features, reuse)?;
+            .prefill_qwen3_vl(&ids, first, *h, *w, &self.tower.planes, reuse)?;
         self.prefix = Some(ids[..first].to_vec());
 
         Ok((next, ids.len(), cache_n, cached, vision_ms))
     }
     fn complete(&mut self, req: &Value) -> Result<Value> {
+        self.graph_hit = None;
         let (before, after, raw) = prompt(req)?;
         let start = Instant::now();
         let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
@@ -278,7 +296,7 @@ impl Owl {
             "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":end}],
             "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens},
-            "timings":{"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"vision_cached":cached,"cache_n":cache_n}
+            "timings":{"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"graph_replay":self.graph_hit,"vision_cached":cached,"cache_n":cache_n}
         }))
     }
     fn decode_image(
