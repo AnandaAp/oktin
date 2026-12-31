@@ -55,7 +55,7 @@ pub struct EntrySpan {
 }
 
 pub struct Q4CacheMmap {
-    mmap: Mmap,
+    weights: crate::WeightMap,
     entries: HashMap<String, EntrySpan>,
     metadata: Q4CacheMetadata,
     version: u32,
@@ -241,7 +241,7 @@ impl Q4CacheMmap {
         let (version, metadata, entries) =
             parse_q4_cache_bytes_with_options(&mmap[..], expected_fingerprint, verify_checksum)?;
         Ok(Self {
-            mmap,
+            weights: crate::WeightMap::new(mmap, file),
             entries,
             metadata,
             version,
@@ -261,8 +261,8 @@ impl Q4CacheMmap {
         Some((
             s.out_dim,
             s.in_dim,
-            &self.mmap[s.q4_offset..s.q4_offset + s.q4_len],
-            &self.mmap[s.scales_offset..s.scales_offset + s.scales_len],
+            &self.weights.mmap[s.q4_offset..s.q4_offset + s.q4_len],
+            &self.weights.mmap[s.scales_offset..s.scales_offset + s.scales_len],
         ))
     }
 
@@ -279,15 +279,17 @@ impl Q4CacheMmap {
         if let Some(s) = self.entries.get(name) {
             let end = s.scales_offset.saturating_add(s.scales_len);
             let len = end.saturating_sub(s.q4_offset);
-            let _ =
-                crate::apply_mmap_advice(&self.mmap, s.q4_offset, len, crate::AdviceHint::DontNeed);
+            let _ = self
+                .weights
+                .advise(s.q4_offset, len, crate::AdviceHint::DontNeed);
         }
     }
 
     /// Advises the OS to drop all mmap backing pages for this cache file.
     pub fn evict_all(&self) {
-        let _ =
-            crate::apply_mmap_advice(&self.mmap, 0, self.mmap.len(), crate::AdviceHint::DontNeed);
+        let _ = self
+            .weights
+            .advise(0, self.weights.mmap.len(), crate::AdviceHint::DontNeed);
     }
 }
 
@@ -788,6 +790,29 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q4_entry_release_preserves_data_and_scales() {
+        let path =
+            std::env::temp_dir().join(format!("oktin-q4-advice-{}.oktin", std::process::id()));
+        let packed = vec![0x42; 256 * 1024];
+        let scales = vec![0x55; 16384];
+        let entry = Q4CacheEntry {
+            name: "w",
+            out_dim: 512,
+            in_dim: 1024,
+            q4_data: &packed,
+            scales_bf16: &scales,
+        };
+        save_q4_cache(&path, 123, &[entry]).unwrap();
+        let cache = Q4CacheMmap::open(&path, 123).unwrap();
+        cache.advise_dont_need("w");
+        let (_, _, q, s) = cache.get("w").unwrap();
+        assert_eq!(q, packed);
+        assert_eq!(s, scales);
+        drop(cache);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_q4_cache_roundtrip_and_corruption_rejection() {
