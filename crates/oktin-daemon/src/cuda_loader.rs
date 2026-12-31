@@ -131,7 +131,17 @@ pub fn load_resident_cuda_with_options_and_label(
     let total_tensor_bytes: u64 = entries.iter().map(|e| e.byte_len as u64).sum();
     // Device-agnostic cache key: GPU IEEE-754 Q4_G64 is bit-exact with CPU oktin-quant,
     // so existing `.oktin` caches, CPU, Hybrid, and CUDA loads share one file seamlessly.
-    let cache_fp = cache_tag
+    // Keep an untied input lookup table in checkpoint precision on request.
+    // Tied models must keep their existing output-projection dispatch.
+    let bf16_embed = use_q4
+        && std::env::var("OKTIN_CUDA_BF16_EMBED").as_deref() == Ok("1")
+        && entries.iter().any(|e| e.name == "lm_head.weight");
+    let mixed_tag = cache_tag
+        .filter(|_| bf16_embed)
+        .map(|t| format!("{t}:bf16-embed"));
+    let cache_fp = mixed_tag
+        .as_deref()
+        .or(cache_tag)
         .filter(|_| use_q4)
         .map(|tag| compute_fingerprint(tag, total_tensor_bytes, entries.len() as u32));
     let cache_path = cache_fp.map(|fp| default_q4_cache_dir().join(format!("{fp:016x}.oktin")));
@@ -211,7 +221,11 @@ pub fn load_resident_cuda_with_options_and_label(
                 cuda_available: sm_version > 0,
                 sm_version,
                 free_vram_bytes,
-                model_q4_bytes: est_model_q4_bytes,
+                model_q4_bytes: est_model_q4_bytes.saturating_add(extra_embedding_bytes(
+                    bf16_embed,
+                    meta.vocab_size,
+                    meta.hidden_size,
+                )),
                 kv_cache_bytes: est_kv_bytes,
                 prefill_scratch_bytes: est_prefill_scratch_bytes,
                 max_tensor_bf16_bytes,
@@ -594,10 +608,18 @@ pub fn load_resident_cuda_with_options_and_label(
             ));
         };
 
-        embed_w_slot = Some(upload_weight(&[
-            "model.embed_tokens.weight",
-            "embed_tokens.weight",
-        ])?);
+        let embed_names = ["model.embed_tokens.weight", "embed_tokens.weight"];
+        embed_w_slot = Some(if bf16_embed {
+            oktin_protocol::oktin_log!(
+                oktin_protocol::LogLevel::Info,
+                "oktin-daemon",
+                "embedding_precision",
+                "Using BF16 input embeddings"
+            );
+            DeviceWeight::Bf16(upload_buf(&embed_names)?)
+        } else {
+            upload_weight(&embed_names)?
+        });
         final_norm_w_slot = Some(upload_buf(&["model.norm.weight", "norm.weight"])?);
         lm_head_w_slot = if entries.iter().any(|e| e.name == "lm_head.weight") {
             Some(upload_weight(&["lm_head.weight"])?)
@@ -903,4 +925,26 @@ pub fn load_resident_cuda_with_options_and_label(
         timings.into_inner().format_summary(t_load_start.elapsed())
     );
     Ok(engine)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn extra_embedding_bytes(enabled: bool, vocab: u32, hidden: u32) -> u64 {
+    if !enabled || !hidden.is_multiple_of(64) {
+        return 0;
+    }
+    u64::from(vocab)
+        .saturating_mul(u64::from(hidden) / 64)
+        .saturating_mul(128 - 34)
+}
+
+#[cfg(test)]
+mod embedding_tests {
+    use super::*;
+    #[test]
+    fn mixed_precision_reserves_the_extra_table_storage() {
+        assert_eq!(extra_embedding_bytes(false, 151936, 4096), 0);
+        // Fused Q4 groups occupy 32 packed bytes plus two scale bytes.
+        assert_eq!(extra_embedding_bytes(true, 151936, 4096), 151936 * 64 * 94);
+        assert_eq!(extra_embedding_bytes(true, 151936, 4097), 0);
+    }
 }
