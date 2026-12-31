@@ -60,6 +60,7 @@ impl TokenBucket {
 
 pub struct CommercialGateway {
     keys: HashMap<String, TenantProfile>,
+    aliases: std::collections::BTreeMap<String, String>,
     buckets: Mutex<HashMap<String, TokenBucket>>,
     metering: Mutex<HashMap<String, TenantUsage>>,
     oktin_sock: PathBuf,
@@ -72,6 +73,7 @@ impl CommercialGateway {
     pub fn new<P: AsRef<Path>>(oktin_sock: P) -> Self {
         Self {
             keys: HashMap::new(),
+            aliases: Default::default(),
             buckets: Mutex::new(HashMap::new()),
             metering: Mutex::new(HashMap::new()),
             oktin_sock: oktin_sock.as_ref().to_path_buf(),
@@ -719,7 +721,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let system = extract_json_string(&body_str, "system");
         let user_prompt = extract_prompt_from_messages(&body_str);
@@ -758,7 +760,7 @@ fn handle_http_connection(
             if let Err(e) = ipc.send_request(&Request {
                 id: format!("{req_id}-cfg"),
                 method: Method::SessionConfig,
-                model: model.clone(),
+                model: gw.ipc_model(model.as_deref()),
                 prompt: Some(samp_parts.join(";")),
                 system: None,
                 target_id: Some(req_id.clone()),
@@ -778,7 +780,7 @@ fn handle_http_connection(
         if let Err(e) = ipc.send_request(&Request {
             id: req_id.clone(),
             method: Method::InferStream,
-            model: model.clone(),
+            model: gw.ipc_model(model.as_deref()),
             prompt: Some(full_prompt),
             system: None,
             target_id: None,
@@ -1048,92 +1050,16 @@ fn handle_http_connection(
         return Ok(());
     }
 
-    // Route: GET /v1/models
-    if method == "GET" && path == "/v1/models" {
-        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
-            Ok(c) => c,
-            Err(e) => {
-                let body =
-                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
-                write_http_response(
-                    &mut stream,
-                    502,
-                    "Bad Gateway",
-                    "application/json",
-                    body.as_bytes(),
-                )?;
-                return Ok(());
-            }
+    // Model IDs may include an organization prefix, including an escaped slash.
+    let model_path = path.split('?').next().unwrap_or(path);
+    if method == "GET" && (model_path == "/v1/models" || model_path.starts_with("/v1/models/")) {
+        let requested = match model_path.strip_prefix("/v1/models/") {
+            None => None,
+            Some(suffix) => match models::decode_id(suffix) {
+                Some(id) => Some(id),
+                None => return model_not_found(&mut stream),
+            },
         };
-        let _ = ipc.send_request(&Request {
-            id: "edge-models".to_string(),
-            method: Method::ModelsList,
-            model: None,
-            prompt: None,
-            system: None,
-            target_id: None,
-        });
-
-        let mut models_json = "[]".to_string();
-        if let Ok(Some(line)) = ipc.read_line()
-            && let Some(idx) = line.find("\"models\":[")
-        {
-            let arr_start = idx + 9;
-            let mut depth = 0usize;
-            let mut in_str = false;
-            let mut escaped = false;
-            let mut arr_end = None;
-            for (rel, ch) in line[arr_start..].char_indices() {
-                if in_str {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        in_str = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => in_str = true,
-                    '[' => depth += 1,
-                    ']' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            arr_end = Some(arr_start + rel);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(end) = arr_end {
-                models_json = line[arr_start..=end].to_string();
-            }
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let body = format!("{{\"object\":\"list\",\"data\":{models_json},\"created\":{now}}}");
-        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
-        return Ok(());
-    }
-
-    // Route: GET /v1/models/{id}
-    if method == "GET"
-        && let Some(model_id) = path.strip_prefix("/v1/models/")
-    {
-        if model_id.is_empty() || model_id.contains('/') {
-            write_http_response(
-                &mut stream,
-                404,
-                "Not Found",
-                "application/json",
-                b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
-            )?;
-            return Ok(());
-        }
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
             Ok(c) => c,
             Err(e) => {
@@ -1182,89 +1108,23 @@ fn handle_http_connection(
             )?;
             return Ok(());
         };
-        let mut found_model = false;
-        let mut has_models_array = false;
-        if let Some(arr_rest) = find_top_level_key(&line, "models")
-            && arr_rest.starts_with('[')
-        {
-            has_models_array = true;
-            let mut depth = 0usize;
-            let mut in_str = false;
-            let mut esc = false;
-            let mut obj_start: Option<usize> = None;
-            for (i, ch) in arr_rest.char_indices() {
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if ch == '\\' {
-                        esc = true;
-                    } else if ch == '"' {
-                        in_str = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => in_str = true,
-                    '{' => {
-                        if depth == 1 {
-                            obj_start = Some(i);
-                        }
-                        depth += 1;
-                    }
-                    '}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 1
-                            && let Some(start) = obj_start.take()
-                        {
-                            let obj = &arr_rest[start..=i];
-                            if extract_json_string(obj, "id").as_deref() == Some(model_id) {
-                                found_model = true;
-                                break;
-                            }
-                        }
-                    }
-                    '[' => depth += 1,
-                    ']' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !has_models_array {
-            write_http_response(
+        let Some(models) = models::entries(&line) else {
+            return write_http_response(
                 &mut stream,
                 502,
                 "Bad Gateway",
                 "application/json",
-                b"{\"error\":{\"message\":\"Malformed daemon models response\",\"type\":\"api_error\"}}",
-            )?;
-            return Ok(());
-        }
-        if !found_model {
-            write_http_response(
-                &mut stream,
-                404,
-                "Not Found",
-                "application/json",
-                b"{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}",
-            )?;
-            return Ok(());
-        }
-        let context_window = extract_model_context_window(&line, model_id);
+                br#"{"error":{"message":"Malformed daemon models response","type":"api_error"}}"#,
+            );
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let id_esc = oktin_ipc::escape_json(model_id);
-        let body = format!(
-            "{{\"id\":\"{id_esc}\",\"object\":\"model\",\"created\":{now},\"owned_by\":\"oktin\",\"context_window\":{context_window},\"max_model_len\":{context_window}}}"
-        );
-        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
-        return Ok(());
+        let Some(body) = models::response(&gw, &models, requested.as_deref(), now) else {
+            return model_not_found(&mut stream);
+        };
+        return write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
     }
 
     // Route: POST /tokenize (daemon-backed exact tokenization)
@@ -1282,7 +1142,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let text = extract_json_string(&body_str, "prompt")
             .unwrap_or_else(|| extract_prompt_from_messages(&body_str));
         let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
@@ -1306,7 +1166,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: next_req_id("tok"),
                 method: Method::Tokenize,
-                model: model.clone(),
+                model: gw.ipc_model(model.as_deref()),
                 prompt: Some(text),
                 system: None,
                 target_id: None,
@@ -1377,7 +1237,7 @@ fn handle_http_connection(
                 .is_ok()
             && let Ok(Some(list_line)) = ipc.read_line()
         {
-            max_model_len = extract_model_context_window(&list_line, mid);
+            max_model_len = extract_model_context_window(&list_line, gw.canonical(mid));
         }
         let resp = format!(
             "{{\"tokens\":[{tokens_slice}],\"count\":{count},\"max_model_len\":{max_model_len}}}"
@@ -1401,7 +1261,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let tokens_raw = find_top_level_key(&body_str, "tokens").and_then(|rest| {
             let rest = rest.strip_prefix('[')?;
             let end = rest.find(']')?;
@@ -1443,7 +1303,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: next_req_id("detok"),
                 method: Method::Detokenize,
-                model,
+                model: gw.ipc_model(model.as_deref()),
                 prompt: Some(tokens_csv.to_string()),
                 system: None,
                 target_id: None,
@@ -1506,8 +1366,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model =
-            extract_json_string(&body_str, "model").unwrap_or_else(|| "default".to_string());
+        let model = top_level_string(&body_str, "model").unwrap_or_else(|| "default".to_string());
         let prompt = extract_json_string(&body_str, "prompt")
             .or_else(|| extract_json_string(&body_str, "input"))
             .unwrap_or_else(|| extract_prompt_from_messages(&body_str));
@@ -1542,7 +1401,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: format!("{req_id}-cfg"),
                 method: Method::SessionConfig,
-                model: model.clone().into(),
+                model: gw.ipc_model(Some(&model)),
                 prompt: Some(samp_parts.join(";")),
                 system: None,
                 target_id: Some(req_id.clone()),
@@ -1564,7 +1423,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: req_id.clone(),
                 method: Method::InferStream,
-                model: Some(model.clone()),
+                model: gw.ipc_model(Some(&model)),
                 prompt: Some(prompt),
                 system: None,
                 target_id: None,
@@ -1694,7 +1553,7 @@ fn handle_http_connection(
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
 
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let is_stream = parse_top_level_bool(&body_str, "stream").unwrap_or(false);
         let return_progress = is_stream && wants_return_progress(&body_str);
         let include_stream_usage = is_stream && wants_stream_usage(&body_str);
@@ -1745,7 +1604,7 @@ fn handle_http_connection(
             let _ = ipc.send_request(&Request {
                 id: format!("{req_id}-cfg"),
                 method: Method::SessionConfig,
-                model: model.clone(),
+                model: gw.ipc_model(model.as_deref()),
                 prompt: Some(samp_parts.join(";")),
                 system: None,
                 target_id: Some(req_id.clone()),
@@ -1755,7 +1614,7 @@ fn handle_http_connection(
         let ipc_req = Request {
             id: req_id.clone(),
             method: Method::InferStream,
-            model: model.clone(),
+            model: gw.ipc_model(model.as_deref()),
             prompt: Some(prompt),
             system: None,
             target_id: None,
@@ -2121,7 +1980,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let pooling =
             extract_json_string(&body_str, "pooling").unwrap_or_else(|| "mean".to_string());
         let normalize = oktin_ipc::extract_json_bool(&body_str, "normalize").unwrap_or(true);
@@ -2174,7 +2033,7 @@ fn handle_http_connection(
                 .send_request(&Request {
                     id: req_id,
                     method: Method::Embed,
-                    model: model.clone(),
+                    model: gw.ipc_model(model.as_deref()),
                     prompt: Some(text.clone()),
                     system: Some(format!("pooling={pooling};normalize={normalize}")),
                     target_id: None,
@@ -2261,7 +2120,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let query = extract_json_string(&body_str, "query").unwrap_or_default();
         if query.is_empty() {
             write_http_response(
@@ -2297,7 +2156,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: next_req_id("rk"),
                 method: ipc_method,
-                model,
+                model: gw.ipc_model(model.as_deref()),
                 prompt: Some(body_str.to_string()),
                 system: Some(query),
                 target_id: None,
@@ -2359,7 +2218,7 @@ fn handle_http_connection(
         let mut body_bytes = ZeroizeBuf::new(content_length);
         reader.read_exact(&mut body_bytes)?;
         let body_str = String::from_utf8_lossy(&body_bytes);
-        let model = extract_json_string(&body_str, "model");
+        let model = top_level_string(&body_str, "model");
         let input = extract_json_string(&body_str, "input")
             .or_else(|| extract_json_string(&body_str, "text"))
             .unwrap_or_default();
@@ -2392,7 +2251,7 @@ fn handle_http_connection(
             .send_request(&Request {
                 id: next_req_id("cls"),
                 method: Method::Classify,
-                model,
+                model: gw.ipc_model(model.as_deref()),
                 prompt: Some(input),
                 system: None,
                 target_id: None,
@@ -2539,47 +2398,20 @@ fn handle_http_connection(
 }
 
 mod helpers;
+mod models;
+
+fn model_not_found(stream: &mut TcpStream) -> io::Result<()> {
+    write_http_response(
+        stream,
+        404,
+        "Not Found",
+        "application/json",
+        br#"{"error":{"message":"model not found","type":"invalid_request_error"}}"#,
+    )
+}
+
 mod worker;
 use helpers::*;
-
-fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let target = format!("\"{key}\"");
-    let bytes = json.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => {
-                if depth == 1 && json[i..].starts_with(&target) {
-                    let after = json[i + target.len()..].trim_start();
-                    if let Some(rest) = after.strip_prefix(':') {
-                        return Some(rest.trim_start());
-                    }
-                }
-                in_str = true;
-            }
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
 
 fn encode_base64_simple(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
