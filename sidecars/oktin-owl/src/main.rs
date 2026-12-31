@@ -181,6 +181,12 @@ impl Owl {
             oktin_protocol::KvMode::Bf16,
             cache.as_deref(),
         )?;
+        if std::env::var("OKTIN_VL_FUSED_FFN").as_deref() != Ok("0") {
+            eprintln!(
+                "Visual prefill fused FFN: {}",
+                decoder.prepare_visual_ffn()?
+            );
+        }
         decoder.set_sampling(SamplingConfig {
             repeat_penalty: 1.,
             ..Default::default()

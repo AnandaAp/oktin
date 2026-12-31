@@ -217,6 +217,7 @@ impl ResidentCudaEngine {
 
     pub fn total_vram_bytes(&self) -> usize {
         let mut sum = self.embed_w.bytes() + self.final_norm_w.bytes();
+        sum += self.ffn_scales.iter().map(DeviceBuf::bytes).sum::<usize>();
         if let Some(ref lh) = self.lm_head_w {
             sum += lh.bytes();
         }

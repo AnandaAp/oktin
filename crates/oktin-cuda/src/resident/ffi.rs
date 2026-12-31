@@ -3,6 +3,30 @@ use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
+    pub(super) fn oktin_fused_ffn_supported() -> i32;
+    pub(super) fn oktin_pack_ffn_scales(
+        gate: *const c_void,
+        up: *const c_void,
+        dst: *mut c_void,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub(super) fn oktin_fused_ffn_q4(
+        g: *const u8,
+        u: *const u8,
+        ws: *const c_void,
+        x: *const c_void,
+        xs: *const f32,
+        xb: *const f32,
+        pairs: *mut c_void,
+        scales: *mut f32,
+        bias: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub(super) fn oktin_cuda_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_free(dev_ptr: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;

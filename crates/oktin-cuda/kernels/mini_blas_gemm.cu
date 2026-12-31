@@ -1181,26 +1181,26 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
     if constexpr(Pair) {
         ffn_q8_epilogue(acc, storage.exchange, m0, n0, M, N,
                         reinterpret_cast<int2*>(out),packed_scales,packed_bias);
-        return;
-    }
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        int mg0 = m0 + m_base + mi * 16;
-        int mg1 = mg0 + 8;
-        if (mg0 < M) {
-            #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) {
-                int ng = n0 + out_n0 + ni * 8;
-                if (ng < N) out[(size_t)mg0 * N + ng] = acc[mi][ni][0];
-                if (ng + 1 < N) out[(size_t)mg0 * N + ng + 1] = acc[mi][ni][1];
+    } else {
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            int mg0 = m0 + m_base + mi * 16;
+            int mg1 = mg0 + 8;
+            if (mg0 < M) {
+                #pragma unroll
+                for (int ni = 0; ni < NI; ++ni) {
+                    int ng = n0 + out_n0 + ni * 8;
+                    if (ng < N) out[(size_t)mg0 * N + ng] = acc[mi][ni][0];
+                    if (ng + 1 < N) out[(size_t)mg0 * N + ng + 1] = acc[mi][ni][1];
+                }
             }
-        }
-        if (mg1 < M) {
-            #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) {
-                int ng = n0 + out_n0 + ni * 8;
-                if (ng < N) out[(size_t)mg1 * N + ng] = acc[mi][ni][2];
-                if (ng + 1 < N) out[(size_t)mg1 * N + ng + 1] = acc[mi][ni][3];
+            if (mg1 < M) {
+                #pragma unroll
+                for (int ni = 0; ni < NI; ++ni) {
+                    int ng = n0 + out_n0 + ni * 8;
+                    if (ng < N) out[(size_t)mg1 * N + ng] = acc[mi][ni][2];
+                    if (ng + 1 < N) out[(size_t)mg1 * N + ng + 1] = acc[mi][ni][3];
+                }
             }
         }
     }
@@ -1211,6 +1211,15 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
 }
 
 extern "C" {
+
+int oktin_fused_ffn_supported() {
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr,kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<true>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+}
 
 int oktin_fused_ffn_q4(const uint8_t* gate, const uint8_t* up, const void* scales,
                        const void* x, const float* xs, const float* xb, void* pairs,

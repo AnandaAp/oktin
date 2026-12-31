@@ -142,6 +142,66 @@ impl ResidentCudaEngine {
         result
     }
 
+    /// Optional gate/up scale layout for dense visual prefill. The original
+    /// weights stay usable for short suffixes and single-token decoding.
+    pub fn prepare_visual_ffn(&mut self) -> Result<bool, CudaError> {
+        if !self.ffn_scales.is_empty() {
+            return Ok(true);
+        }
+        let (n, k) = (self.cfg.inter_dim, self.cfg.hidden);
+        if n == 0
+            || k == 0
+            || n > 65535 * 64
+            || k > 16384
+            || !n.is_multiple_of(64)
+            || !k.is_multiple_of(64)
+            || self.cpu_layer_count() != 0
+            || unsafe { oktin_fused_ffn_supported() } == 0
+        {
+            return Ok(false);
+        }
+        let bytes = n * (k / 64) * 4;
+        let need = bytes
+            .saturating_mul(self.layers.len())
+            .saturating_add(2 << 30)
+            .saturating_add(super::buffers::prefill_scratch_bytes(&self.cfg, 1152));
+        if super::cuda_current_device_free_vram_bytes().unwrap_or(0) < need as u64 {
+            return Ok(false);
+        }
+        let mut packed = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let (Some((_, gs)), Some((_, us))) = (layer.gate_w.q4_ptrs(), layer.up_w.q4_ptrs())
+            else {
+                return Ok(false);
+            };
+            if ![&layer.down_w, &layer.up_w, &layer.gate_w]
+                .into_iter()
+                .all(|w| {
+                    matches!(w,
+                DeviceWeight::Q4{data,scales} if data.bytes()==n*k/2 && scales.bytes()==bytes/2)
+                })
+            {
+                return Ok(false);
+            }
+            let buf = DeviceBuf::alloc(bytes)?;
+            // SAFETY: layer K and N are multiples of 64. One 16-bit scale
+            // per group in each of two matrices, packed into a separate plane.
+            let rc = unsafe {
+                oktin_pack_ffn_scales(gs, us, buf.as_ptr(), n as i32, k as i32, self.decode_stream)
+            };
+            if rc != 0 {
+                return Err(CudaError::KernelError(rc));
+            }
+            packed.push(buf);
+        }
+        let rc = unsafe { oktin_cuda_stream_sync(self.decode_stream) };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        self.ffn_scales = packed;
+        Ok(true)
+    }
+
     /// Qwen3-VL image plane followed by three DeepStack planes, all FP32.
     pub fn prefill_qwen3_vl(
         &mut self,
@@ -678,56 +738,92 @@ impl ResidentCudaEngine {
                             cfg.hidden as i32,
                         ))?;
                     }
-                    chk(layer.gate_w.gemm_batch_dp4a_on_stream(
-                        GemmBatchDp4aArgs {
-                            d_x: b_normed.as_f32_ptr(),
-                            d_x_pairs: b_x_pairs.as_ptr(),
-                            d_x_scales: b_x_scales.as_f32_ptr(),
-                            d_x_bias: b_x_bias.as_f32_ptr(),
-                            d_out: b_gate.as_f32_ptr(),
-                            batch_m: m as i32,
-                            out_dim: cfg.inter_dim as i32,
-                            in_dim: cfg.hidden as i32,
-                        },
-                        self.decode_stream,
-                    ))?;
-                    chk(layer.up_w.gemm_batch_dp4a_on_stream(
-                        GemmBatchDp4aArgs {
-                            d_x: b_normed.as_f32_ptr(),
-                            d_x_pairs: b_x_pairs.as_ptr(),
-                            d_x_scales: b_x_scales.as_f32_ptr(),
-                            d_x_bias: b_x_bias.as_f32_ptr(),
-                            d_out: b_up.as_f32_ptr(),
-                            batch_m: m as i32,
-                            out_dim: cfg.inter_dim as i32,
-                            in_dim: cfg.hidden as i32,
-                        },
-                        self.decode_stream,
-                    ))?;
-                    if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
-                        chk(oktin_swiglu_silu_mul_quantize_q8_g64_batch(
-                            b_gate.as_f32_ptr(),
-                            b_up.as_f32_ptr(),
+                    let (pairs, scales, bias) = if image.is_some()
+                        && m >= 128
+                        && let Some(packed) = self.ffn_scales.get(i)
+                        && let (Some((gate, _)), Some((up, _)), Some(_)) = (
+                            layer.gate_w.q4_ptrs(),
+                            layer.up_w.q4_ptrs(),
+                            layer.down_w.q4_ptrs(),
+                        ) {
+                        // Never overwrite the input quantization while other CTAs
+                        // are reading it. Reuse the two idle FP32 intermediate buffers.
+                        let pairs = b_gate.as_ptr();
+                        let scales = b_up.as_f32_ptr();
+                        let bias = scales.add(m * (cfg.inter_dim / 64));
+                        chk(oktin_fused_ffn_q4(
+                            gate,
+                            up,
+                            packed.as_ptr(),
                             b_x_pairs.as_ptr(),
                             b_x_scales.as_f32_ptr(),
                             b_x_bias.as_f32_ptr(),
+                            pairs,
+                            scales,
+                            bias,
                             m as i32,
                             cfg.inter_dim as i32,
+                            cfg.hidden as i32,
+                            self.decode_stream,
                         ))?;
+                        (pairs, scales, bias)
                     } else {
-                        chk(oktin_swiglu_silu_mul(
-                            b_gate.as_f32_ptr(),
-                            b_up.as_f32_ptr(),
-                            b_gate.as_f32_ptr(),
-                            (m * cfg.inter_dim) as i32,
+                        chk(layer.gate_w.gemm_batch_dp4a_on_stream(
+                            GemmBatchDp4aArgs {
+                                d_x: b_normed.as_f32_ptr(),
+                                d_x_pairs: b_x_pairs.as_ptr(),
+                                d_x_scales: b_x_scales.as_f32_ptr(),
+                                d_x_bias: b_x_bias.as_f32_ptr(),
+                                d_out: b_gate.as_f32_ptr(),
+                                batch_m: m as i32,
+                                out_dim: cfg.inter_dim as i32,
+                                in_dim: cfg.hidden as i32,
+                            },
+                            self.decode_stream,
                         ))?;
-                    }
+                        chk(layer.up_w.gemm_batch_dp4a_on_stream(
+                            GemmBatchDp4aArgs {
+                                d_x: b_normed.as_f32_ptr(),
+                                d_x_pairs: b_x_pairs.as_ptr(),
+                                d_x_scales: b_x_scales.as_f32_ptr(),
+                                d_x_bias: b_x_bias.as_f32_ptr(),
+                                d_out: b_up.as_f32_ptr(),
+                                batch_m: m as i32,
+                                out_dim: cfg.inter_dim as i32,
+                                in_dim: cfg.hidden as i32,
+                            },
+                            self.decode_stream,
+                        ))?;
+                        if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
+                            chk(oktin_swiglu_silu_mul_quantize_q8_g64_batch(
+                                b_gate.as_f32_ptr(),
+                                b_up.as_f32_ptr(),
+                                b_x_pairs.as_ptr(),
+                                b_x_scales.as_f32_ptr(),
+                                b_x_bias.as_f32_ptr(),
+                                m as i32,
+                                cfg.inter_dim as i32,
+                            ))?;
+                        } else {
+                            chk(oktin_swiglu_silu_mul(
+                                b_gate.as_f32_ptr(),
+                                b_up.as_f32_ptr(),
+                                b_gate.as_f32_ptr(),
+                                (m * cfg.inter_dim) as i32,
+                            ))?;
+                        }
+                        (
+                            b_x_pairs.as_ptr(),
+                            b_x_scales.as_f32_ptr(),
+                            b_x_bias.as_f32_ptr(),
+                        )
+                    };
                     chk(layer.down_w.gemm_batch_dp4a_on_stream(
                         GemmBatchDp4aArgs {
                             d_x: b_gate.as_f32_ptr(),
-                            d_x_pairs: b_x_pairs.as_ptr(),
-                            d_x_scales: b_x_scales.as_f32_ptr(),
-                            d_x_bias: b_x_bias.as_f32_ptr(),
+                            d_x_pairs: pairs,
+                            d_x_scales: scales,
+                            d_x_bias: bias,
                             d_out: b_proj.as_f32_ptr(),
                             batch_m: m as i32,
                             out_dim: cfg.hidden as i32,
