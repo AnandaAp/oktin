@@ -29,8 +29,40 @@ fn selects_each_weight_namespace_and_rejects_wrong_architecture() {
         weights[391],
         ("classifier.out_proj.weight".into(), vec![1, 1024])
     );
-    cfg["pad_token_id"] = json!(0);
-    assert!(Kind::from_config(&cfg).is_err());
+    for key in [
+        "pad_token_id",
+        "hidden_act",
+        "model_type",
+        "layer_norm_eps",
+        "architectures",
+    ] {
+        let mut bad = cfg.clone();
+        bad[key] = Value::Null;
+        assert!(Kind::from_config(&bad).is_err(), "{key}");
+    }
+}
+#[test]
+fn dimensions_match_the_encoder_and_classifier() {
+    let w = Kind::Rank.weights();
+    assert_eq!(w[2].1, [1, 1024]);
+    assert_eq!(w[3].1, [1024]);
+    for layer in w[5..389].as_chunks::<16>().0 {
+        assert_eq!(layer[8].1, [1024]);
+        assert_eq!(layer[10].1, [4096, 1024]);
+        assert_eq!(layer[11].1, [4096]);
+        assert_eq!(layer[12].1, [1024, 4096]);
+        assert_eq!(layer[14].1, [1024]);
+    }
+    assert_eq!(w[392].1, [1]);
+    for (kind, model, length, limit) in [
+        (Kind::Embed, "BAAI/bge-m3", 8192, 4),
+        (Kind::Rank, "BAAI/bge-reranker-v2-m3", 1024, 32),
+    ] {
+        assert_eq!(
+            (kind.model(), kind.length(), kind.limit()),
+            (model, length, limit)
+        );
+    }
 }
 #[test]
 fn packing_never_crosses_max_tokens_or_drops_a_row() {
@@ -38,6 +70,8 @@ fn packing_never_crosses_max_tokens_or_drops_a_row() {
     assert_eq!(batches(&lens, 10).unwrap(), vec![0..2, 2..3, 3..5]);
     assert!(batches(&[0], 10).is_err());
     assert!(batches(&[11], 10).is_err());
+    assert!(batches(&[], 10).unwrap().is_empty());
+    assert_eq!(batches(&[10, 4, 6, 10], 10).unwrap(), [0..1, 1..3, 3..4]);
 }
 #[test]
 fn unit_vectors_reject_empty_and_nonfinite_results() {
@@ -61,6 +95,10 @@ fn rerank_preserves_indices_and_supports_both_contracts() {
     assert_eq!(r[0]["index"], 1);
     assert_eq!(r[0]["text"], "good");
     assert_eq!(r[1]["score"], 0.5);
+    assert!(r[0]["score"].as_f64().unwrap() > 0.98);
+    assert_eq!(r[2]["index"], 0);
+    assert!(r[2]["score"].as_f64().unwrap() < 0.01);
+    assert!(rank_response(&["bad"], &[], false, false, false).is_err());
     let r = rank_response(&["bad", "good", "other"], &[-5., 4., 0.], true, false, true).unwrap();
     assert_eq!(r["results"][0]["relevance_score"], 4.);
     assert!(rank_response(&["bad"], &[f32::NAN], false, false, false).is_err());
@@ -84,6 +122,8 @@ fn detects_lost_special_tokens_or_a_broken_unigram_model() {
     assert!(check_encoding(&[0, 43, 2, 2, 100, 2], true).is_ok());
     assert!(check_encoding(&[0, 43, 2, 100, 2], true).is_err());
     assert!(check_encoding(&[0, 2], false).is_err());
+    assert!(check_encoding(&[1, 43, 2], false).is_err());
+    assert!(check_encoding(&[0, 43, 1], false).is_err());
     assert!(check_encoding(&[0, 250002, 2], false).is_err());
 }
 #[test]

@@ -133,3 +133,7 @@ pub fn token_arrays(v: &Value, max: usize) -> Result<Vec<Vec<u32>>> {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;
