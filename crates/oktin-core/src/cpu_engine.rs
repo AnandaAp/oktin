@@ -302,11 +302,17 @@ pub(crate) fn has_aarch64_neon() -> bool {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn dot_q4_g64_aarch64_dotprod(
-    packed: &[u8],
-    scales: &[f32],
+    m: &Q4Matrix,
+    r: usize,
     q8_eo: &[i8],
     q8_scales: &[f32],
 ) -> f32 {
+    let ppr = m.in_dim / 2;
+    let gpr = m.in_dim / Q4_GROUP_SIZE;
+    debug_assert!(m.in_dim.is_multiple_of(Q4_GROUP_SIZE));
+    debug_assert!(r < m.out_dim);
+    debug_assert!(m.packed.len() >= m.out_dim * ppr && m.scales.len() >= m.out_dim * gpr);
+    debug_assert!(q8_eo.len() >= m.in_dim && q8_scales.len() >= gpr);
     unsafe {
         use std::arch::aarch64::{
             vaddvq_s32, vandq_u8, vdotq_s32, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vld1q_s8,
@@ -314,15 +320,18 @@ unsafe fn dot_q4_g64_aarch64_dotprod(
         };
         let mask_lo = vdupq_n_u8(0x0F);
         let bias = vdupq_n_s8(8);
+        let (p, p_stride, s, s_stride) = q4_row_ptrs(m, r);
         let mut total = 0.0f32;
-        for (g, (&sw, &sx)) in scales.iter().zip(q8_scales.iter()).enumerate() {
+        for g in 0..gpr {
+            let sx = *q8_scales.get_unchecked(g);
             if sx == 0.0 {
                 continue;
             }
-            let p_base = g * 32;
+            let sw = *s.add(g * s_stride);
+            let pg = p.add(g * p_stride);
             let q_base = g * Q4_GROUP_SIZE;
-            let p0 = vld1q_u8(packed.as_ptr().add(p_base));
-            let p1 = vld1q_u8(packed.as_ptr().add(p_base + 16));
+            let p0 = vld1q_u8(pg);
+            let p1 = vld1q_u8(pg.add(16));
             let e0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p0, mask_lo)), bias);
             let e1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p1, mask_lo)), bias);
             let o0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(p0)), bias);
@@ -1434,7 +1443,7 @@ fn hsum_avx2_ps(v: std::arch::x86_64::__m256) -> f32 {
 /// # Safety
 /// Caller must ensure `r < m.out_dim`, `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, and `m.packed` /
 /// `m.scales` have full lengths for `m.out_dim x m.in_dim`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn q4_row_ptrs(m: &Q4Matrix, r: usize) -> (*const u8, usize, *const f32, usize) {
     let ppr = m.in_dim / 2;
@@ -2512,19 +2521,21 @@ impl HostWeight {
                     }
                 }
                 #[cfg(target_arch = "aarch64")]
-                if !m.is_tiled_row(r) && x.x.len() >= m.in_dim {
-                    let packed = &m.packed[r * ppr..(r + 1) * ppr];
-                    let scales = &m.scales[r * gpr..(r + 1) * gpr];
+                if x.x.len() >= m.in_dim {
                     if has_aarch64_dotprod()
                         && x.q8_eo.len() >= gpr * Q4_GROUP_SIZE
                         && x.q8_scales.len() >= gpr
                     {
-                        // SAFETY: ARM64 dotprod availability and slice lengths verified.
-                        return unsafe {
-                            dot_q4_g64_aarch64_dotprod(packed, scales, x.q8_eo, x.q8_scales)
-                        };
+                        // SAFETY: ARM64 dotprod availability, buffer bounds, and slice lengths verified.
+                        return unsafe { dot_q4_g64_aarch64_dotprod(m, r, x.q8_eo, x.q8_scales) };
                     }
-                    if has_aarch64_neon() && x.even.len() >= ppr && x.odd.len() >= ppr {
+                    if !m.is_tiled_row(r)
+                        && has_aarch64_neon()
+                        && x.even.len() >= ppr
+                        && x.odd.len() >= ppr
+                    {
+                        let packed = &m.packed[r * ppr..(r + 1) * ppr];
+                        let scales = &m.scales[r * gpr..(r + 1) * gpr];
                         // SAFETY: ARM64 NEON availability and slice lengths verified.
                         return unsafe { dot_q4_g64_aarch64_neon(packed, scales, x.even, x.odd) };
                     }
@@ -6549,9 +6560,9 @@ mod v014_arch_tests {
             f32::NAN,
             -1.25,
         ];
-        let u_init = [1.5_f32; 13];
         #[cfg(target_arch = "x86_64")]
         if has_avx2_fma() {
+            let u_init = [1.5_f32; 13];
             let mut u_got = u_init;
             // SAFETY: AVX2+FMA verified above.
             unsafe { silu_mul_inplace_avx2(&mut u_got, &g) };
@@ -6740,9 +6751,6 @@ mod v014_arch_tests {
             xs[2].as_ref(),
             xs[3].as_ref(),
         ];
-        let ppr = in_dim / 2;
-        let gpr = in_dim / Q4_GROUP_SIZE;
-
         for r0 in (0..out_dim).step_by(4) {
             let mut got4x4 = [[0.0f32; 4]; 4];
             unsafe { dot_q4_g64_aarch64_dotprod_4x4_tiled(m_tiled, r0, xrefs, &mut got4x4) };
@@ -6754,13 +6762,20 @@ mod v014_arch_tests {
                 for k in 0..4 {
                     let r = r0 + k;
                     let ref_v = unsafe {
+                        dot_q4_g64_aarch64_dotprod(m_row, r, xrefs[tok].q8_eo, xrefs[tok].q8_scales)
+                    };
+                    let tiled_single = unsafe {
                         dot_q4_g64_aarch64_dotprod(
-                            &m_row.packed[r * ppr..(r + 1) * ppr],
-                            &m_row.scales[r * gpr..(r + 1) * gpr],
+                            m_tiled,
+                            r,
                             xrefs[tok].q8_eo,
                             xrefs[tok].q8_scales,
                         )
                     };
+                    assert!(
+                        (tiled_single - ref_v).abs() <= 1e-6,
+                        "aarch64 tiled 1-row mismatch r={r} tok={tok}: got={tiled_single} ref={ref_v}"
+                    );
                     assert!(
                         (got4x4[k][tok] - ref_v).abs() < 1e-4,
                         "aarch64 4x4 mismatch r={r} tok={tok}: got={} ref={ref_v}",
