@@ -1,19 +1,16 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_cuda::resident::{DeviceBuf, ResidentCudaEngine, SamplingConfig};
+use oktin_ipc::{
+    Method, Request,
+    worker::{self, Reply},
+};
 use oktin_loader::{ModelFormatLoader, SafeTensorsLoader, TensorDtype};
 use oktin_owl::{FrameCache, Result, VisionSpec, grid, prompt};
 use serde_json::{Value, json};
-use std::{
-    ffi::c_void,
-    io::{Cursor, Read},
-    path::Path,
-    time::Instant,
-};
-use tiny_http::{Header, Request, Response, Server};
+use std::{ffi::c_void, io::Cursor, path::Path, time::Instant};
 use tokenizers::Tokenizer;
 
 const MODEL: &str = "gui-owl-1.5-8b";
-const LIMIT: usize = 16 * 1024 * 1024;
 
 #[repr(C)]
 struct VisionConfig {
@@ -425,61 +422,52 @@ impl Owl {
         let ms = decode.elapsed().as_secs_f64() * 1000.;
         Ok((text, answer.len(), end, ms))
     }
-    fn handle(&mut self, r: &mut Request) -> Result<Value> {
-        match (r.method().as_str(), r.url()) {
-            ("GET", "/health") => Ok(json!({"status":"ok","engine":"oktin-owl"})),
-            ("GET", "/v1/models") => {
+    fn handle(&mut self, r: Request) -> Result<Value> {
+        match r.method {
+            Method::Ping => Ok(json!({"status":"ok","engine":"oktin-owl","service":"oktin-edge"})),
+            Method::ModelsList => {
                 Ok(json!({"object":"list","data":[{"id":self.model_id,"object":"model"}]}))
             }
-            ("POST", "/v1/chat/completions") => {
-                let mut buf = Vec::new();
-                r.as_reader().take(LIMIT as u64 + 1).read_to_end(&mut buf)?;
-                if buf.len() > LIMIT {
-                    return Err("request too large".into());
+            Method::InferStream => {
+                let mut req: Value =
+                    serde_json::from_str(r.prompt.as_deref().ok_or("missing input")?)?;
+                if !req.is_object() || req["stream"] == true {
+                    return Err("non-streaming chat object required".into());
                 }
-                let req: Value = serde_json::from_slice(&buf)?;
-                if req["stream"] == true {
-                    return Err("streaming is unsupported".into());
-                }
+                // Scope visual KV reuse to the authenticated tenant as well as the caller.
+                req["user"] =
+                    Value::String(serde_json::to_string(&(r.system, req["user"].as_str()))?);
                 let result = self.complete(&req);
                 if result.is_err() {
                     self.invalidate()
                 }
                 result
             }
-            _ => Err("unknown endpoint".into()),
+            _ => Err("unsupported method".into()),
         }
     }
 }
+
 fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--health") {
-        use std::io::Write;
-        let mut socket = std::net::TcpStream::connect("127.0.0.1:8080")?;
-        socket.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
-        let mut buf = String::new();
-        socket.take(2048).read_to_string(&mut buf)?;
-        return if buf.contains("200 OK") && buf.contains("oktin-owl") {
-            Ok(())
-        } else {
-            Err("unhealthy".into())
-        };
-    }
     let mut owl = Owl::load(Path::new("/models"))?;
-    let server = Server::http("0.0.0.0:8080")?;
-    eprintln!("Oktin Qwen3-VL ready");
-    for mut req in server.incoming_requests() {
-        let (status, value) = match owl.handle(&mut req) {
-            Ok(v) => (200, v),
-            Err(e) => {
-                eprintln!("request failed: {e}");
-                (400, json!({"error":{"message":e.to_string()}}))
-            }
-        };
-        let _ = req.respond(
-            Response::from_string(value.to_string())
-                .with_status_code(status)
-                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
-        );
-    }
+    worker::serve(|req| {
+        if !matches!(
+            req.method,
+            Method::Ping | Method::ModelsList | Method::InferStream
+        ) {
+            return Reply::unsupported();
+        }
+        match owl.handle(req) {
+            Ok(v) => Reply::json(200, v.to_string()).usage(
+                v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                v["timings"]["cache_n"].as_u64().unwrap_or(0),
+                v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            ),
+            Err(_) => Reply::json(
+                400,
+                r#"{"error":{"message":"invalid request or inference failed"}}"#,
+            ),
+        }
+    })?;
     Ok(())
 }

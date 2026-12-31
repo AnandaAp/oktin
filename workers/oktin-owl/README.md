@@ -20,12 +20,12 @@ The decoder requires a dense Qwen3-VL checkpoint with head dimension 128, interl
 The supplied container targets SM86. From the repository root, build and run with a local copy of a compatible checkpoint.
 
 ```sh
-docker build -f sidecars/oktin-owl/Containerfile -t oktin-owl .
-docker run --rm --gpus all -p 127.0.0.1:8004:8080 \
+docker build -f workers/oktin-owl/Containerfile -t oktin-owl .
+docker run --rm --gpus all --network host --init --tmpfs /tmp:size=64m \
   -v "$MODEL_DIR:/models:ro" oktin-owl
 ```
 
-The API exposes GET /health, GET /v1/models and non-streaming POST /v1/chat/completions. The decoder uses greedy sampling. It accepts text or one PNG or JPEG data URI. For the point contract it checks each proposed token against the JSON prefix grammar and consults the logits when a token would break the schema or terminate an incomplete response. It returns a validated point or null. The yes/no contract has output validation. Arbitrary grammars and video are unsupported. Bind only on a trusted network. There is no authentication in this runner.
+The API exposes GET /health, GET /v1/models and non-streaming POST /v1/chat/completions. The decoder uses greedy sampling. It accepts text or one PNG or JPEG data URI. For the point contract it checks each proposed token against the JSON prefix grammar and consults the logits when a token would break the schema or terminate an incomplete response. It returns a validated point or null. The yes/no contract has output validation. Arbitrary grammars and video are unsupported. The only HTTP listener is oktin-edge on 127.0.0.1:8080. It launches the GPU worker on a private Unix socket under /tmp/oktin. This example uses Linux host networking. Use the gateway key policy for any non-loopback listener.
 
 ## Execution
 
