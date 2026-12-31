@@ -26,3 +26,13 @@ This 4-tier rule is checked automatically by a test ([`crates/oktin-engine/tests
 | Tune VRAM budget, Elastic Governor, or laptop cooling | `crates/oktin-hw/src/` |
 | Update private local socket rules (`0700`/`0600`) | `crates/oktin-ipc/src/lib.rs` |
 | Change the C library wrapper | `crates/oktin-ffi/src/` + `crates/oktin-ffi/include/oktin.h` |
+
+## Host memory during resident loading
+
+The native .oktin, SafeTensors and Q4 cache readers share a file-backed weight map. Its policy depends on the lifetime of the bytes. On 64-bit Linux, a resident loader can release clean file pages once it has copied or quantized a complete tensor. Oktin drops the local mapping pages first, then uses the original file descriptor for POSIX_FADV_DONTNEED. The advice excludes partial boundary pages and never requests a zero-length file range. A cold load can still require memory for the largest tensor, filesystem read-ahead and staging.
+
+- Call `advise_tensor(name, AdviceHint::DontNeed)` after the last source read, including all views of a fused tensor. Returning a borrowed slice alone does not establish that the copy is complete.
+- Call `advise_streaming` for repeated mmap reads and partial sampling. Built-in readers keep the backing cache in this path. Wrappers that delegate to another loader should forward both advice methods.
+- Set `OKTIN_RELEASE_WEIGHTS=0` before opening the model to retain shared file pages and restore normal prefetch for frequent reloads. By default, resident loads on supported Linux targets skip explicit next-layer prefetch and keep one file descriptor per weight mapping. Other targets use mapping advice only.
+
+File-cache release is advisory. Other readers can keep pages resident. For comparisons use the same checkpoint and measure the service cgroup's memory peak, swap-out count, file residency, readiness time and output parity. No system-wide cache flush is required.

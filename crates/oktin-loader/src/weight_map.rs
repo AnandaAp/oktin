@@ -160,6 +160,35 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn advice_clamps_ranges_and_preserves_a_reread() {
+        let n = page_size();
+        let data = vec![0x34; 4 * n];
+        let path = std::env::temp_dir().join(format!("oktin-mmap-advice-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        // SAFETY: this test owns an immutable temporary file.
+        let mmap = unsafe { Mmap::map(&file).unwrap() };
+        let map = WeightMap::new(mmap, file);
+        assert_eq!(
+            map.advise_mapping(1, usize::MAX, AdviceHint::DontNeed)
+                .unwrap(),
+            Some(n..4 * n)
+        );
+        for hint in [
+            AdviceHint::Sequential,
+            AdviceHint::WillNeed,
+            AdviceHint::DontNeed,
+        ] {
+            assert_eq!(map.advise_mapping(data.len(), 0, hint).unwrap(), None);
+            assert_eq!(map.advise_mapping(1, n - 1, hint).unwrap(), None);
+        }
+        map.advise(1, usize::MAX, AdviceHint::DontNeed).unwrap();
+        assert_eq!(map.mmap[..], data);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn release_targets_original_inode_after_file_replacement() {
