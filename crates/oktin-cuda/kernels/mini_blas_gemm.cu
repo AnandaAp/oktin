@@ -790,7 +790,7 @@ static __device__ __forceinline__ void load_mma_swz_x_tile(
     }
 }
 
-template <int BN>
+template <int BN, bool Pair=false>
 static __device__ __forceinline__ void load_mma_swz_w_tile(
     signed char (&s_b)[BN][64],
     float (&s_ws)[BN],
@@ -801,16 +801,20 @@ static __device__ __forceinline__ void load_mma_swz_w_tile(
     int N,
     int packed_u64,
     int groups_k,
-    int tid
+    int tid, const uint2* up=nullptr
 ) {
     int c = tid & 3;
     int nl0 = tid >> 2;
+    if constexpr(Pair){
+        if(tid<128) s_ws[tid]=mini_blas_bf16_to_f32(__ldg(&w_scales[((size_t)g*N+n0)*2+tid]));
+    }
     #pragma unroll
     for (int s = 0; s < (BN >> 6); ++s) {
         int nl = nl0 + s * 64;
-        int ng = n0 + nl;
+        int ng = n0 + (Pair ? nl0 : nl);
+        const auto* src = (Pair && s==1) ? up : w_u64;
         uint2 pw = (ng < N)
-            ? __ldg(&w_u64[(size_t)ng * packed_u64 + g * 4 + c])
+            ? __ldg(&src[(size_t)ng * packed_u64 + g * 4 + c])
             : make_uint2(0u, 0u);
         uint32_t w0_lo = pw.x & 0x0F0F0F0Fu;
         uint32_t w0_hi = (pw.x >> 4) & 0x0F0F0F0Fu;
@@ -818,7 +822,7 @@ static __device__ __forceinline__ void load_mma_swz_w_tile(
         uint32_t w1_hi = (pw.y >> 4) & 0x0F0F0F0Fu;
         *reinterpret_cast<uint4*>(&s_b[nl][mma_swz_c4(nl, c) << 4]) =
             make_uint4(w0_lo, w0_hi, w1_lo, w1_hi);
-        if (c == 0) {
+        if (!Pair && c == 0) {
             s_ws[nl] = (ng < N)
                 ? mini_blas_bf16_to_f32(__ldg(&w_scales[(size_t)ng * groups_k + g]))
                 : 0.0f;
@@ -1024,6 +1028,9 @@ static __device__ __forceinline__ void mma_m16n8k32_s8(
 }
 #endif
 
+#include "fused_ffn.cuh"
+
+template <bool Pair>
 __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
     const uint8_t* __restrict__ w_q4,
     const mini_bf16_t* __restrict__ w_scales,
@@ -1033,7 +1040,7 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
     float* __restrict__ out,
     int M,
     int N,
-    int K
+    int K, const uint8_t* up, float* packed_scales, float* packed_bias
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static constexpr int WM = 64;
@@ -1041,7 +1048,12 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
     static constexpr int NI = 4; // 4 x n8 = 32 cols/warp
 
     __shared__ __align__(16) signed char s_a[2][WM][64];
-    __shared__ __align__(16) signed char s_b[2][WN][64];
+    union TileStore {
+        signed char weights[2][WN][64];
+        float exchange[64*64];
+    };
+    __shared__ __align__(16) TileStore storage;
+    auto& s_b=storage.weights;
     __shared__ float s_xs[2][WM];
     __shared__ float s_xb[2][WM];
     __shared__ float s_ws[2][WN];
@@ -1056,7 +1068,7 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
 
     // Adjacent CTAs share the same 128 weight rows across M tiles.
     const int m0 = blockIdx.x * WM;
-    const int n0 = blockIdx.y * WN;
+    const int n0 = blockIdx.y * (Pair ? 64 : WN);
     const int packed_u64 = K >> 4;
     const int groups_k = K >> 6;
     if (groups_k <= 0) return;
@@ -1084,14 +1096,14 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
 
     int cur = 0;
     load_mma_swz_x_tile(s_a[cur], s_xs[cur], s_xb[cur], x_i4, x_scales, x_bias, m0, 0, M, packed_u64, groups_k, tid);
-    load_mma_swz_w_tile<WN>(s_b[cur], s_ws[cur], w_u64, w_scales, n0, 0, N, packed_u64, groups_k, tid);
+    load_mma_swz_w_tile<WN,Pair>(s_b[cur], s_ws[cur], w_u64, w_scales, n0, 0, N, packed_u64, groups_k, tid, reinterpret_cast<const uint2*>(up));
     __syncthreads();
 
     for (int g = 0; g < groups_k; ++g) {
         int nxt = cur ^ 1;
         if (g + 1 < groups_k) {
             load_mma_swz_x_tile(s_a[nxt], s_xs[nxt], s_xb[nxt], x_i4, x_scales, x_bias, m0, g + 1, M, packed_u64, groups_k, tid);
-            load_mma_swz_w_tile<WN>(s_b[nxt], s_ws[nxt], w_u64, w_scales, n0, g + 1, N, packed_u64, groups_k, tid);
+            load_mma_swz_w_tile<WN,Pair>(s_b[nxt], s_ws[nxt], w_u64, w_scales, n0, g + 1, N, packed_u64, groups_k, tid, reinterpret_cast<const uint2*>(up));
         }
 
         int idot[2][NI][4];
@@ -1166,6 +1178,11 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
         cur = nxt;
     }
 
+    if constexpr(Pair) {
+        ffn_q8_epilogue(acc, storage.exchange, m0, n0, M, N,
+                        reinterpret_cast<int2*>(out),packed_scales,packed_bias);
+        return;
+    }
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         int mg0 = m0 + m_base + mi * 16;
@@ -1194,6 +1211,18 @@ __global__ void kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill(
 }
 
 extern "C" {
+
+int oktin_fused_ffn_q4(const uint8_t* gate, const uint8_t* up, const void* scales,
+                       const void* x, const float* xs, const float* xb, void* pairs,
+                       float* out_scales, float* out_bias, int m, int n, int k, void* stream) {
+    if (!gate || !up || !scales || !x || !xs || !xb || !pairs || !out_scales || !out_bias ||
+        m <= 0 || n <= 0 || n > 65535*64 || n%64 || k <= 0 || k%64) return (int)cudaErrorInvalidValue;
+    kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<true>
+        <<<dim3(((unsigned)m+63)/64,n/64),256,0,(cudaStream_t)stream>>>(
+            gate,(const mini_bf16_t*)scales,(const int2*)x,xs,xb,(float*)pairs,
+            m,n,k,up,out_scales,out_bias);
+    return (int)cudaGetLastError();
+}
 
 int oktin_mini_blas_q4_dp4a_prefill(
     const uint8_t* w_q4,
@@ -1277,11 +1306,11 @@ int oktin_mini_blas_q4_dp4a_prefill(
                         s_mma_k32_ok[dev].store(st32, std::memory_order_release);
                     } else {
                         cudaFuncAttributes attr32{};
-                        if (cudaFuncGetAttributes(&attr32, kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill) == cudaSuccess) {
+                        if (cudaFuncGetAttributes(&attr32, kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<false>) == cudaSuccess) {
                             st32 = (attr32.binaryVersion >= 80 && attr32.ptxVersion >= 80) ? 2 : 1;
                             if (st32 == 2) {
                                 (void)cudaFuncSetAttribute(
-                                    kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill,
+                                    kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<false>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared
                                 );
@@ -1297,7 +1326,7 @@ int oktin_mini_blas_q4_dp4a_prefill(
             }
             if (use_k32 && grid128.x <= 65535) {
                 dim3 grid_m_first(grid128.y,grid128.x);
-                kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<<<grid_m_first, 256, 0, (cudaStream_t)stream>>>(
+                kernel_mini_blas_q4_mma_m16n8k32_64x128_prefill<false><<<grid_m_first, 256, 0, (cudaStream_t)stream>>>(
                     w_q4,
                     (const mini_bf16_t*)w_scales_bf16,
                     (const int2*)x_pairs,
@@ -1306,7 +1335,7 @@ int oktin_mini_blas_q4_dp4a_prefill(
                     out,
                     M,
                     N,
-                    K
+                    K, nullptr, nullptr, nullptr
                 );
                 return (int)cudaGetLastError();
             }
