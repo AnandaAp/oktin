@@ -313,6 +313,7 @@ impl Owl {
         let start = Instant::now();
         let limit = req["max_tokens"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
 
+        let stats = self.decoder.visual_graph_stats();
         let mut forced = 0;
         let (answer, prompt_tokens, completion_tokens, cache_n, cached, end, ms, vision_ms) =
             if let Some(raw) = raw {
@@ -361,12 +362,13 @@ impl Owl {
                     0.,
                 )
             };
+        let (captures, replays) = self.decoder.visual_graph_stats();
         let prefill_ms = start.elapsed().as_secs_f64() * 1000. - ms - vision_ms;
         Ok(json!({
             "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":end}],
             "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens},
-            "timings":{"seed_tokens":forced,"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"graph_replay":self.graph_hit,"vision_cached":cached,"cache_n":cache_n}
+            "timings":{"prefill_captures":captures-stats.0,"prefill_replays":replays-stats.1,"seed_tokens":forced,"predicted_ms":ms,"prefill_ms":prefill_ms,"vision_ms":vision_ms,"graph_replay":self.graph_hit,"vision_cached":cached,"cache_n":cache_n}
         }))
     }
     fn decode_image(

@@ -141,6 +141,7 @@ impl ResidentCudaEngine {
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
         };
+        self.visual_graphs.clear();
         self.k_caches.clear();
         self.v_caches.clear();
         self.k_scales.clear();
@@ -193,6 +194,7 @@ impl ResidentCudaEngine {
     /// Next request transparently re-allocates KV buffers and re-captures graphs.
     pub fn trim_vram(&mut self) -> usize {
         let mut reclaimed = 0usize;
+        self.visual_graphs.clear();
         if let Some(sc) = self.prefill_scratch.take() {
             reclaimed += sc.b_tokens.bytes()
                 + sc.b_hidden.bytes()
@@ -240,6 +242,7 @@ impl ResidentCudaEngine {
             }
         }
         reclaimed += self.kv_cache_bytes();
+        self.visual_graphs.clear();
         self.k_caches.clear();
         self.v_caches.clear();
         self.k_scales.clear();

@@ -46,6 +46,7 @@ impl ResidentCudaEngine {
             None => true,
         };
         if needs_alloc {
+            self.visual_graphs.clear();
             self.prefill_scratch = None;
             self.prefill_scratch = Some(PrefillScratch::alloc(
                 cfg,

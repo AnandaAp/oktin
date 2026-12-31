@@ -15,6 +15,39 @@ mod kv_store;
 #[cfg(feature = "cuda")]
 mod multi_gpu;
 #[cfg(feature = "cuda")]
+mod visual_graph;
+
+#[cfg(any(test, feature = "cuda"))]
+#[derive(Debug, PartialEq, Eq)]
+struct VisualGraphKey {
+    position: usize,
+    rows: usize,
+    image_start: usize,
+    gh: usize,
+    gw: usize,
+    planes: usize,
+}
+#[cfg(any(test, feature = "cuda"))]
+impl VisualGraphKey {
+    fn new(
+        position: usize,
+        rows: usize,
+        image_start: usize,
+        gh: usize,
+        gw: usize,
+        planes: usize,
+    ) -> Self {
+        Self {
+            position,
+            rows,
+            image_start,
+            gh,
+            gw,
+            planes,
+        }
+    }
+}
+#[cfg(feature = "cuda")]
 mod prefill;
 #[cfg(feature = "cuda")]
 mod speculative;
@@ -144,6 +177,8 @@ pub struct ResidentCudaEngine {
     d_argmax_idxs: DeviceBuf,
     prefill_scratch: Option<PrefillScratch>,
     ffn_scales: Vec<DeviceBuf>,
+    visual_graphs: visual_graph::VisualGraphs,
+    capture_visual: bool,
     governor_prefill_chunk: usize,
     governor_yield_ms: u64,
     verify_logits: Option<(usize, DeviceBuf)>,
@@ -191,6 +226,7 @@ impl Drop for ResidentCudaEngine {
                 // Ensure no async D2H/H2D DMA into pinned buffers or graphs is in flight before freeing.
                 let _ = oktin_cuda_stream_sync(self.decode_stream);
             }
+            self.visual_graphs.clear();
             if !self.cuda_graph.is_null() || !self.cuda_graph_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
                 self.cuda_graph = std::ptr::null_mut();
@@ -420,6 +456,8 @@ impl ResidentCudaEngine {
             d_argmax_vals: DeviceBuf::alloc(64 * 4)?,
             d_argmax_idxs: DeviceBuf::alloc(64 * 4)?,
             ffn_scales: Vec::new(),
+            visual_graphs: Default::default(),
+            capture_visual: std::env::var("OKTIN_VL_PREFILL_GRAPH").as_deref() != Ok("0"),
             prefill_scratch: Some(PrefillScratch::alloc(&cfg, 64.min(cfg.max_seq.max(1)))?),
             governor_prefill_chunk: 0,
             governor_yield_ms: 0,
@@ -3556,4 +3594,14 @@ mod visual_batch_tests {
         assert_eq!(super::visual_batch_len(23, 512), 23);
         assert_eq!(super::visual_batch_len(4, 8), 4);
     }
+}
+
+#[test]
+fn graph_key_separates_grids_positions_and_shape() {
+    let key = VisualGraphKey::new(0, 1152, 4, 39, 52, 101);
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 52, 39, 101));
+    assert_ne!(key, VisualGraphKey::new(1152, 1152, 4, 39, 52, 101));
+    assert_ne!(key, VisualGraphKey::new(0, 1100, 4, 39, 52, 101));
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 39, 52, 202));
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 5, 39, 52, 101));
 }
