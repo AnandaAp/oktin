@@ -241,7 +241,7 @@ pub fn load_resident_cuda_with_options_and_label(
     let lm_head_w_slot: Option<DeviceWeight>;
     let score_head_slot: Option<(DeviceWeight, usize)>;
     // Only prefetch raw SafeTensors on cold loads; warm `.oktin` cache hits skip raw weights.
-    let advise_safetensors = q4_cache.is_none();
+    let advise_safetensors = q4_cache.is_none() && !oktin_loader::release_weights_enabled();
     let layer_tensors = if advise_safetensors {
         oktin_core::cpu_engine::index_tensors_by_layer(entries, n_layers)
     } else {
@@ -687,12 +687,13 @@ pub fn load_resident_cuda_with_options_and_label(
                     let b_q = &bbf16[0..q_dim * 2];
                     let b_k = &bbf16[q_dim * 2..(q_dim + kv_dim) * 2];
                     let b_v = &bbf16[(q_dim + kv_dim) * 2..(q_dim + 2 * kv_dim) * 2];
-                    let _ = loader.advise_tensor(&be.name, AdviceHint::DontNeed);
-                    (
+                    let bias = (
                         Some(do_upload_bytes(b_q).map_err(|e| e.to_string())?),
                         Some(do_upload_bytes(b_k).map_err(|e| e.to_string())?),
                         Some(do_upload_bytes(b_v).map_err(|e| e.to_string())?),
-                    )
+                    );
+                    let _ = loader.advise_tensor(&be.name, AdviceHint::DontNeed);
+                    bias
                 } else {
                     (None, None, None)
                 };

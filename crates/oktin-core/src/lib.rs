@@ -938,7 +938,7 @@ impl TransformerEngine {
         ];
         for suffix in suffixes {
             let name = format!("{lp}{layer_idx}.{suffix}");
-            let _ = loader.advise_tensor(&name, hint);
+            let _ = loader.advise_streaming(&name, hint);
         }
     }
 

@@ -3972,10 +3972,16 @@ impl CpuLayer {
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             Ok(w)
         };
+        let owned_f32 =
+            |name: &str, dtype: oktin_loader::TensorDtype| -> Result<Vec<f32>, String> {
+                let data = decode_tensor_to_f32(name, dtype, read(name)?)?;
+                let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
+                Ok(data)
+            };
         let vec_opt = |suffix: &str| -> Result<Option<Vec<f32>>, String> {
             let name = format!("{layer_base}{suffix}");
             if let Some(e) = entries.iter().find(|e| e.name == name) {
-                Ok(Some(decode_tensor_to_f32(&name, e.dtype, read(&name)?)?))
+                Ok(Some(owned_f32(&name, e.dtype)?))
             } else {
                 Ok(None)
             }
@@ -4061,7 +4067,7 @@ impl CpuLayer {
                 .iter()
                 .find(|e| e.name == c_name)
                 .ok_or_else(|| format!("missing tensor: {c_name}"))?;
-            let conv1d_w = decode_tensor_to_f32(&c_name, c_entry.dtype, read(&c_name)?)?;
+            let conv1d_w = owned_f32(&c_name, c_entry.dtype)?;
             let conv1d_b = vec_opt("linear_attn.conv1d.bias")?;
             let conv_dim = in_proj_qkv.out_dim();
             let conv_kernel = c_entry.shape.last().copied().unwrap_or(0);
@@ -4329,7 +4335,7 @@ impl CpuLayer {
                 .iter()
                 .find(|e| e.name == router_name)
                 .ok_or_else(|| format!("missing router: {router_name}"))?;
-            let router = decode_tensor_to_f32(&router_name, re.dtype, read(&router_name)?)?;
+            let router = owned_f32(&router_name, re.dtype)?;
             let num_experts = re.shape.first().copied().unwrap_or(meta.num_experts);
             let hidden = re
                 .shape

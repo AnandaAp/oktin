@@ -1546,7 +1546,8 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
                             ref_blocks.push(blk);
                             b_idx += step;
                         }
-                        let _ = loader.advise_tensor(&e.name, oktin_loader::AdviceHint::DontNeed);
+                        let _ =
+                            loader.advise_streaming(&e.name, oktin_loader::AdviceHint::DontNeed);
                     }
                     if ref_blocks.len() >= 64 {
                         break 'outer;

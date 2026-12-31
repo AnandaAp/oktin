@@ -83,6 +83,9 @@ pub fn advise_layer_slice_willneed(
     loader: &dyn ModelFormatLoader,
     layer_tensors: &[&str],
 ) -> usize {
+    if oktin_loader::release_weights_enabled() {
+        return 0;
+    }
     let avail_mb = oktin_hw::available_ram_mb();
     if avail_mb < WILLNEED_MIN_AVAIL_RAM_MB {
         return 0;
@@ -247,20 +250,23 @@ impl CpuResidentEngine {
             "bert.embeddings.word_embeddings.weight",
         ])?;
         let embed = matrix(&embed_name, cfg.vocab, cfg.hidden)?;
+        let owned_f32 = |e: &oktin_loader::TensorEntry| -> Result<Vec<f32>, String> {
+            let start = std::time::Instant::now();
+            let raw = loader
+                .weights_slice(&e.name)
+                .map_err(|err| format!("read {}: {err}", e.name))?;
+            let values = decode_tensor_to_f32(&e.name, e.dtype, raw)?;
+            timings.borrow_mut().mmap_read += start.elapsed();
+            let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
+            Ok(values)
+        };
         let pos_embed = [
             "embeddings.position_embeddings.weight",
             "roberta.embeddings.position_embeddings.weight",
             "bert.embeddings.position_embeddings.weight",
         ]
         .iter()
-        .find_map(|c| {
-            let e = entries.iter().find(|e| e.name == *c)?;
-            let t_r = std::time::Instant::now();
-            let raw = loader.weights_slice(&e.name).ok()?;
-            let out = decode_tensor_to_f32(&e.name, e.dtype, raw).ok();
-            timings.borrow_mut().mmap_read += t_r.elapsed();
-            out
-        });
+        .find_map(|c| owned_f32(entries.iter().find(|e| e.name == *c)?).ok());
         let embed_norm = [
             ("embeddings.LayerNorm.weight", "embeddings.LayerNorm.bias"),
             (
@@ -275,17 +281,11 @@ impl CpuResidentEngine {
         .iter()
         .find_map(|(wn, bn)| {
             let we = entries.iter().find(|e| e.name == *wn)?;
-            let t_w = std::time::Instant::now();
-            let raw_w = loader.weights_slice(&we.name).ok()?;
-            let w = decode_tensor_to_f32(&we.name, we.dtype, raw_w).ok()?;
-            timings.borrow_mut().mmap_read += t_w.elapsed();
-            let b = entries.iter().find(|e| e.name == *bn).and_then(|be| {
-                let t_b = std::time::Instant::now();
-                let raw_b = loader.weights_slice(&be.name).ok()?;
-                let out = decode_tensor_to_f32(&be.name, be.dtype, raw_b).ok();
-                timings.borrow_mut().mmap_read += t_b.elapsed();
-                out
-            });
+            let w = owned_f32(we).ok()?;
+            let b = entries
+                .iter()
+                .find(|e| e.name == *bn)
+                .and_then(|be| owned_f32(be).ok());
             Some((w, b))
         });
         let mut final_norm = if let Ok(norm_name) = find(&["model.norm.weight", "norm.weight"]) {
@@ -293,13 +293,7 @@ impl CpuResidentEngine {
                 .iter()
                 .find(|e| e.name == norm_name)
                 .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
-            let t_n = std::time::Instant::now();
-            let raw_n = loader
-                .weights_slice(&norm_name)
-                .map_err(|e| format!("read {norm_name}: {e}"))?;
-            let out = decode_tensor_to_f32(&norm_name, norm_entry.dtype, raw_n)?;
-            timings.borrow_mut().mmap_read += t_n.elapsed();
-            out
+            owned_f32(norm_entry)?
         } else if cfg.is_encoder_post_ln {
             Vec::new()
         } else {

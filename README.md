@@ -71,6 +71,21 @@ oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 
 Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `GET /v1/models/{id}`, `/tokenize`, `/detokenize`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify`, `/v1/audio/transcriptions`, `/v1/mode`, `/v1/trim`, `/health`, `/metrics`. *(Non-loopback bind requires an API key; Oktin only parses wire envelopes and never executes tools or agent loops.)*
 
+#### Model IDs and aliases
+
+Use the exact daemon ID from `GET /v1/models` as the target. For a daemon listing `qwen3-1.7b`, the following command also exposes `org/chat` and `legacy`.
+
+```bash
+oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback \
+  --model-alias org/chat=qwen3-1.7b --model-alias legacy=qwen3-1.7b
+curl http://127.0.0.1:8080/v1/models/org/chat
+curl http://127.0.0.1:8080/v1/models/org%2Fchat
+```
+
+Both URLs look up the same ID. Edge decodes the path once. Send the literal name `"model":"org/chat"` in JSON. Edge sends the target to the daemon and keeps the requested name in client responses. The daemon still controls which weights are loaded.
+
+Aliases take precedence over matching daemon IDs. The list and detail routes expose an alias only while its target is listed. Its `root` identifies the target. Inference forwards the configured target directly, without a discovery round trip. Duplicate names, chains, cycles and aliases in dedicated worker mode are rejected at startup.
+
 ---
 
 #### Dedicated JSON workers and screenshot grounding
