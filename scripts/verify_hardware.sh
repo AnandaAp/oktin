@@ -215,8 +215,11 @@ if [[ -n "$MODEL" ]]; then
   SAFE_MODEL="$(sanitize "$MODEL")"
   BENCH_CMD_DISPLAY="oktin bench --model ${SAFE_MODEL} --device ${DEVICE} --quant ${QUANT} --runs ${RUNS} --json"
   set +e
-  BENCH_RAW="$("$OKTIN_BIN" bench --model "$MODEL" --device "$DEVICE" --quant "$QUANT" --runs "$RUNS" --json 2>&1)"
+  BENCH_TMP="$(mktemp "${TMPDIR:-/tmp}/oktin_bench_XXXXXX")"
+  "$OKTIN_BIN" bench --model "$MODEL" --device "$DEVICE" --quant "$QUANT" --runs "$RUNS" --json >"$BENCH_TMP" 2>&1
   BENCH_EXIT=$?
+  BENCH_RAW="$(cat "$BENCH_TMP")"
+  rm -f "$BENCH_TMP"
   set -e
   BENCH_OUT="$(sanitize "$BENCH_RAW")"
   if [[ "$BENCH_EXIT" -eq 0 ]] && is_json_object "$BENCH_OUT"; then

@@ -53,7 +53,13 @@ impl BpeTokenizer {
             .and_then(|v| v.as_object())
             .ok_or_else(|| "missing 'model' in tokenizer.json".to_string())?;
 
-        let vocab_obj_opt = model_obj.get("vocab").and_then(|v| v.as_object());
+        let vocab = model_obj.get("vocab");
+        if vocab.and_then(|v| v.as_array()).is_some() {
+            return Err(
+                "unsupported array vocabulary in tokenizer.json (e.g. Unigram)".to_string(),
+            );
+        }
+        let vocab_obj_opt = vocab.and_then(|v| v.as_object());
         let vocab_cap = vocab_obj_opt.map_or(0, |v| v.len());
         let mut vocab_to_id = HashMap::with_capacity(vocab_cap);
 
@@ -521,6 +527,16 @@ fn gpt2_char_to_byte(ch: char) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unigram_vocab_cannot_load_as_special_tokens_only() {
+        let json = r#"{
+            "model":{"type":"Unigram","vocab":[["<s>",0.0],["▁hello",-3.0]]},
+            "added_tokens":[{"id":0,"content":"<s>"}]
+        }"#;
+        let err = BpeTokenizer::from_json_str(json).unwrap_err();
+        assert!(err.contains("Unigram"));
+    }
 
     #[test]
     fn test_bpe_tokenizer_encode_decode() {
