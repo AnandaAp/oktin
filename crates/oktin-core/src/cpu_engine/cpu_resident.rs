@@ -427,14 +427,26 @@ impl CpuResidentEngine {
         start_pos: usize,
         cfg: &CpuModelConfig,
     ) {
+        self.forward_layers(hidden, start_pos, cfg, false);
+    }
+
+    fn forward_layers(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        cache_only: bool,
+    ) {
+        let count = self.layers.len();
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-            layer.forward_with_scratch_moe(
+            layer.forward_layer(
                 hidden,
                 start_pos,
                 cfg,
                 &self.rope,
                 &mut self.decode_scratch,
                 Some((&mut self.moe_cache, layer_idx, self.trim_level)),
+                cache_only && layer_idx + 1 == count,
             );
         }
     }
@@ -824,14 +836,9 @@ impl CpuResidentEngine {
         if tokens.is_empty() {
             return 0;
         }
-        // Enter the CPU pool once for decode. Nested projections and attention
-        // reuse the current worker instead of handing each stage back to the caller.
-        if tokens.len() == 1 {
-            return run_in_cpu_pool(|| {
-                self.forward_tokens_inner(tokens, start_pos, compute_logits)
-            });
-        }
-        self.forward_tokens_inner(tokens, start_pos, compute_logits)
+        // Reuse the same pool worker across projections, attention and layers
+        // for both prefill chunks and single-token decode.
+        run_in_cpu_pool(|| self.forward_tokens_inner(tokens, start_pos, compute_logits))
     }
 
     fn forward_tokens_inner(
@@ -870,7 +877,7 @@ impl CpuResidentEngine {
             }
         }
         let cfg = self.cfg.clone();
-        self.forward_all_layers_moe(&mut hidden, start_pos, &cfg);
+        self.forward_layers(&mut hidden, start_pos, &cfg, !compute_logits);
         if !compute_logits {
             self.decode_scratch.hidden_buf = hidden;
             return 0;
@@ -1647,6 +1654,110 @@ mod tests {
                 is_native_ternary: false,
                 cold_stream_plan: None,
                 has_linear_attention: false,
+            }
+        }
+    }
+
+    #[test]
+    fn cache_only_prefill_tracks_final_expert() {
+        let make = decode_fixture();
+        let mut full = make();
+        let mut cached = make();
+        for engine in [&mut full, &mut cached] {
+            let expert = make().layers.pop().unwrap();
+            engine.cfg.is_moe = true;
+            engine.moe_cache = crate::moe_cache::MoeExpertCache::new(true, 8);
+            engine.layers[0].moe = Some(CpuMoeBlock {
+                router: vec![0.0; engine.cfg.hidden],
+                num_experts: 1,
+                hidden: engine.cfg.hidden,
+                top_k: 1,
+                norm_topk_prob: true,
+                experts: vec![CpuMoeExpert {
+                    gate_w: expert.gate_w,
+                    up_w: expert.up_w,
+                    down_w: expert.down_w,
+                }],
+            });
+        }
+        full.forward_tokens(&[2, 3, 4], 0, true);
+        cached.forward_tokens(&[2, 3, 4], 0, false);
+        assert_eq!(full.moe_cache.resident_count(), 1);
+        assert_eq!(cached.moe_cache.resident_count(), 1);
+        assert_eq!(full.moe_cache.predict_prefetch(0, 1), vec![0]);
+        assert_eq!(cached.moe_cache.predict_prefetch(0, 1), vec![0]);
+    }
+
+    #[test]
+    fn cache_only_prefill_preserves_all_layers_and_continuation() {
+        let make = decode_fixture();
+        for turbo in [false, true] {
+            let mut full = make();
+            let mut cached = make();
+            for engine in [&mut full, &mut cached] {
+                engine.layers.push(make().layers.pop().unwrap());
+                engine.set_zdr_strict(true);
+                engine.set_turbo_kv(turbo);
+            }
+            let mut pos = 0;
+            for len in [8, 1, 5] {
+                let tokens: Vec<_> = (0..len).map(|i| ((pos + i) % 16) as u32).collect();
+                full.forward_tokens(&tokens, pos, true);
+                assert_eq!(cached.forward_tokens(&tokens, pos, false), 0);
+                for (a, b) in full.layers.iter().zip(&cached.layers) {
+                    assert_eq!(a.kv.k, b.kv.k);
+                    assert_eq!(a.kv.v, b.kv.v);
+                    assert_eq!(a.k_turbo, b.k_turbo);
+                    assert_eq!(a.v_turbo, b.v_turbo);
+                }
+                pos += len;
+            }
+            assert_eq!(
+                full.forward_tokens(&[2], pos, true),
+                cached.forward_tokens(&[2], pos, true)
+            );
+            assert!(!full.logits_scratch.is_empty());
+            assert!(
+                full.logits_scratch
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(cached.logits_scratch.iter().map(|x| x.to_bits()))
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_prefill_matches_direct_forward_across_chunk_boundaries() {
+        let make = decode_fixture();
+        for nested in [false, true] {
+            let mut reference = make();
+            let mut pooled = make();
+            let mut pos = 0;
+            for len in [0, 4, 7, 1, 9] {
+                let tokens: Vec<_> = (pos..pos + len).map(|i| (i % 16) as u32).collect();
+                let logits = pos > 0;
+                let expected = if len == 0 {
+                    0
+                } else {
+                    reference.forward_tokens_inner(&tokens, pos, logits)
+                };
+                let mut forward = || pooled.forward_tokens(&tokens, pos, logits);
+                let result = if nested {
+                    run_in_cpu_pool(forward)
+                } else {
+                    forward()
+                };
+                assert_eq!(result, expected);
+                assert_eq!(pooled.layers[0].kv.k, reference.layers[0].kv.k);
+                assert_eq!(pooled.layers[0].kv.v, reference.layers[0].kv.v);
+                assert!(
+                    pooled
+                        .logits_scratch
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(reference.logits_scratch.iter().map(|x| x.to_bits()))
+                );
+                pos += len;
             }
         }
     }

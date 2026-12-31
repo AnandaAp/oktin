@@ -4606,11 +4606,29 @@ impl CpuLayer {
         cfg: &CpuModelConfig,
         rope: &Rope,
         scratch: &mut CpuDecodeScratch,
+        moe_ctx: Option<(
+            &mut crate::moe_cache::MoeExpertCache,
+            usize,
+            oktin_hw::governor::TrimLevel,
+        )>,
+    ) {
+        self.forward_layer(hidden, start_pos, cfg, rope, scratch, moe_ctx, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        scratch: &mut CpuDecodeScratch,
         mut moe_ctx: Option<(
             &mut crate::moe_cache::MoeExpertCache,
             usize,
             oktin_hw::governor::TrimLevel,
         )>,
+        cache_only: bool,
     ) {
         let h = cfg.hidden;
         let t = hidden.len() / h;
@@ -4806,6 +4824,16 @@ impl CpuLayer {
             self.kv.ensure(n_kv, hd, cfg.max_seq);
             self.kv.truncate(start_pos);
             self.kv.append(t, kvd, &k, &v);
+            // Only the last dense layer of a non-final prompt chunk may
+            // discard its output. Later tokens read this layer's K/V, never
+            // its attention or MLP outputs. MoE must still record activations.
+            if cache_only && self.moe.is_none() && cfg.is_causal && !cfg.is_encoder_post_ln {
+                scratch.q = q;
+                scratch.k = k;
+                scratch.v = v;
+                scratch.attn = attn;
+                return;
+            }
             let (kc, vc) = (&self.kv.k, &self.kv.v);
             let avx2 = avx2_fma_token();
             if n_h > n_kv && n_h.is_multiple_of(n_kv) {
