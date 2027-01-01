@@ -180,6 +180,9 @@ impl AdaptiveSpeculation {
         if k > self.max_k || proposed > k || accepted > proposed || elapsed_ns == 0 {
             return;
         }
+        // A missing match or an EMA pause runs an ordinary target step.
+        // Charging it to the requested lookahead biases the controller.
+        let k = if proposed == 0 { 0 } else { k };
         let throughput = (accepted + 1) as f64 * 1_000_000_000.0 / elapsed_ns as f64;
         self.samples[k].add(throughput);
         self.rounds = self.rounds.saturating_add(1);
@@ -300,6 +303,14 @@ mod tests {
             policy.record(0, 0, 0, 100_000);
         }
         assert_eq!(policy.next_k(), 1);
+    }
+
+    #[test]
+    fn empty_ngram_round_only_updates_the_baseline() {
+        let mut policy = super::AdaptiveSpeculation::new(4);
+        policy.record(4, 0, 0, 1000);
+        assert_eq!(policy.samples[0].count, 1);
+        assert_eq!(policy.samples[4].count, 0);
     }
 
     #[test]
