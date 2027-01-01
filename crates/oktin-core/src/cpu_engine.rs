@@ -2061,7 +2061,7 @@ unsafe fn dot_q4_g64_vnni_4x4(
                 _mm512_loadu_si512(xs[2].as_ptr().add(g * 64) as *const __m512i),
                 _mm512_loadu_si512(xs[3].as_ptr().add(g * 64) as *const __m512i),
             ];
-            let xsc = group.scales;
+            let xsc = _mm_loadu_ps(group.scales.as_ptr());
             let xbs = group.bias;
             let bias = _mm_loadu_ps(xbs.as_ptr());
             let r_ptrs = [
@@ -2080,12 +2080,15 @@ unsafe fn dot_q4_g64_vnni_4x4(
                     let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
                     let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
                     b[$r] = _mm_add_ps(b[$r], _mm_mul_ps(_mm_set1_ps(sw), bias));
+                    // Form all four token scales in one multiply. Repeat the
+                    // four lanes across quarters before selecting a token.
+                    let scales = _mm512_broadcast_f32x4(_mm_mul_ps(_mm_set1_ps(sw), xsc));
                     macro_rules! token {
                         ($j:literal) => {{
                             let d16 = _mm512_dpbusd_epi32(zero, w64, x64[$j]);
                             $acc[$j] = _mm512_fmadd_ps(
                                 _mm512_cvtepi32_ps(d16),
-                                _mm512_set1_ps(sw * xsc[$j]),
+                                _mm512_permute_ps::<{ $j * 0x55 }>(scales),
                                 $acc[$j],
                             );
                         }};
