@@ -7263,6 +7263,41 @@ mod v014_arch_tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn vnni_prefill_keeps_all_lanes_and_token_scales_distinct() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        let (id, od) = (3 * Q4_GROUP_SIZE, 132);
+        let raw: Vec<_> = (0..id * od)
+            .flat_map(|i| f32_to_bf16_bits(((i * 13 % 41) as f32 - 20.) / 32.).to_le_bytes())
+            .collect();
+        let mut w = HostWeight::from_bf16(&raw, od, id, true);
+        w.repack_q4_4row_tiles();
+        // Sweep every source byte, with a different magnitude and sign
+        // per token and group. A misplaced quarter changes the output.
+        let xs: Vec<_> = (0..Q4_GROUP_SIZE)
+            .map(|j| {
+                let mut x = vec![0.; id];
+                for (g, group) in x.as_chunks_mut::<Q4_GROUP_SIZE>().0.iter_mut().enumerate() {
+                    let sign = if (j + g) % 2 == 0 { 1. } else { -1. };
+                    group[(j + 17 * g) % Q4_GROUP_SIZE] = sign * (j + 1) as f32 / (g + 1) as f32;
+                }
+                PreparedInput::new(x)
+            })
+            .collect();
+        let mut actual = vec![f32::NAN; od * xs.len()];
+        w.matmul(&xs, &mut actual);
+        let mut expected = vec![0.; od];
+        for (token, row) in xs.iter().zip(actual.chunks_exact(od)) {
+            w.matmul_single(token.as_ref(), &mut expected);
+            for (a, b) in row.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn vnni_blocks_cover_row_and_token_tails() {
         if !has_avx512_vnni() {
             return;
