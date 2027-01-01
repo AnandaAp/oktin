@@ -4,6 +4,7 @@ pub mod batching;
 pub mod calibrate;
 pub mod cold_load;
 pub mod cuda_loader;
+mod loop_guard;
 pub mod noise_shed;
 pub mod profiles;
 pub mod progress;
@@ -1315,6 +1316,7 @@ pub(crate) struct StreamEmitter {
     text_buf: String,
     delta_buf: Vec<u8>,
     json_constraint: Option<oktin_core::grammar::JsonConstraint>,
+    loop_guard: loop_guard::TokenLoopGuard,
 }
 
 impl StreamEmitter {
@@ -1324,7 +1326,21 @@ impl StreamEmitter {
             text_buf: String::with_capacity(64),
             delta_buf: Vec::with_capacity(128),
             json_constraint,
+            loop_guard: loop_guard::TokenLoopGuard::new(false),
         }
+    }
+
+    pub(crate) fn with_loop_guard(mut self, enabled: bool) -> Self {
+        self.loop_guard = loop_guard::TokenLoopGuard::new(enabled);
+        self
+    }
+
+    pub(crate) fn loop_stopped(&self) -> bool {
+        self.loop_guard.tripped()
+    }
+
+    pub(crate) fn output_count(&self) -> usize {
+        self.loop_guard.observed()
     }
 
     fn emit_str(&mut self, writer: &Arc<Mutex<IpcStream>>, req_id: &str, piece: &str) -> bool {
@@ -1348,6 +1364,19 @@ impl StreamEmitter {
     }
 
     pub(crate) fn emit_token(
+        &mut self,
+        writer: &Arc<Mutex<IpcStream>>,
+        req_id: &str,
+        tokenizer: Option<&BpeTokenizer>,
+        tok_id: u32,
+    ) -> bool {
+        if !self.emit_raw_token(writer, req_id, tokenizer, tok_id) {
+            return false;
+        }
+        !self.loop_guard.observe(tok_id)
+    }
+
+    fn emit_raw_token(
         &mut self,
         writer: &Arc<Mutex<IpcStream>>,
         req_id: &str,
@@ -1396,6 +1425,15 @@ impl StreamEmitter {
         self.text_buf = text;
         ok
     }
+}
+
+pub(crate) fn format_guarded_done(id: &str, usage: TokenUsage, loop_stopped: bool) -> String {
+    let mut line = format_done(id, usage);
+    if loop_stopped {
+        line.pop();
+        line.push_str(",\"stop_reason\":\"loop_guard\"}");
+    }
+    line
 }
 
 mod dispatch;
