@@ -22,10 +22,17 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test CPU regression analysis
+        run: python3 -m unittest discover -s scripts/cpu_regression
       - name: Run tests
         run: cargo test --locked --workspace
       - name: Build release
         run: cargo build --release --locked --workspace
+      - name: Smoke test CPU benchmark worker
+        run: |
+          rustfmt --check scripts/cpu_regression/worker.rs
+          sh scripts/cpu_regression/build.sh HEAD "$RUNNER_TEMP/cpu-worker"
+          printf '1\n64\n' | "$RUNNER_TEMP/cpu-worker" cpu_regression_worker --test-threads=1
       - name: Binary size gate
         run: |
           BIN="target/release/oktin"

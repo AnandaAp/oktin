@@ -153,6 +153,8 @@ Dedicated workers receive a standard IPC request with the original JSON in `prom
 
 ## Measured Benchmarks (`v0.1.4.5`, Q4)
 
+For paired comparisons between commits, see the [CPU regression suite](scripts/cpu_regression/README.md).
+
 | Model | Hardware / Backend | Load | TTFT | Decode | Peak RSS / VRAM |
 | :--- | :--- | ---: | ---: | ---: | :---: |
 | `qwen3-1.7b` | `A100-SXM4-40GB` (`sm_80`, `k8v4`, #100) | — | `26.18 ms` | **`387.84 tok/s`** | `3,171 MiB` VRAM |
