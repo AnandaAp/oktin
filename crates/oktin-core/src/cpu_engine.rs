@@ -653,6 +653,46 @@ fn run_qkv_single_fused(
     });
 }
 
+// Independent tokens can run on the existing CPU pool. Keep the indexed
+// collection ordered because the down projection consumes rows in prompt order.
+fn prepare_ffn_inputs(
+    gate: &[f32],
+    up: &[f32],
+    id: usize,
+    use_gelu: bool,
+    need_down_prep: bool,
+) -> Vec<PreparedInput> {
+    let prepare = |(g, u): (&[f32], &[f32])| {
+        PreparedInput::new_for(
+            g.iter()
+                .zip(u)
+                .map(|(&g, &u)| {
+                    let a = if use_gelu {
+                        gelu_tanh(g)
+                    } else {
+                        g / (1.0 + (-g).exp())
+                    };
+                    a * u
+                })
+                .collect(),
+            need_down_prep,
+        )
+    };
+    if gate.len() >= 64 * 1024 && gate.len() / id >= 8 && cpu_threads() > 1 {
+        run_in_cpu_pool(|| {
+            gate.par_chunks_exact(id)
+                .zip(up.par_chunks_exact(id))
+                .map(prepare)
+                .collect()
+        })
+    } else {
+        gate.chunks_exact(id)
+            .zip(up.chunks_exact(id))
+            .map(prepare)
+            .collect()
+    }
+}
+
 /// Executes single-token `gate_proj` + `up_proj` + SiLU/GELU activation inside a single Rayon
 /// barrier using one shared prepared activation `x` (`f32 -> q8_eo` packed once) and L1-tiled `gbuf`.
 fn run_gate_up_single_fused(
@@ -920,64 +960,6 @@ unsafe fn fast_exp_softmax_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x
     _mm256_andnot_ps(flush_zero, _mm256_mul_ps(p, pow2n))
 }
 
-/// Accumulate one tile of values in 64-channel blocks, preserving the
-/// key order and skipping masked values even if they contain NaNs.
-///
-/// # Safety
-/// Caller must guarantee AVX2 and FMA support.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn accumulate_v_tile(out: &mut [f32], values: &[u16], weights: &[f32]) {
-    use std::arch::x86_64::*;
-    let hd = out.len();
-    debug_assert!(hd.is_multiple_of(64) && hd != 0);
-    debug_assert_eq!(values.len(), weights.len() * hd);
-    for (i, dst) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-        // SAFETY: each load and store stays inside a 64-element array.
-        unsafe {
-            macro_rules! load {
-                ($offset:literal) => {
-                    _mm256_loadu_ps(dst.as_ptr().add($offset))
-                };
-            }
-            let (mut a, mut b, mut c, mut d) = (load!(0), load!(8), load!(16), load!(24));
-            let (mut e, mut f, mut g, mut h) = (load!(32), load!(40), load!(48), load!(56));
-            for (row, &w) in values.chunks_exact(hd).zip(weights) {
-                if w > 0.0 {
-                    let v = &row.as_chunks::<64>().0[i];
-                    let scale = _mm256_set1_ps(w);
-                    macro_rules! update {
-                        ($acc:ident,$offset:literal) => {{
-                            let x = _mm_loadu_si128(v.as_ptr().add($offset).cast());
-                            let x = _mm256_castsi256_ps(_mm256_slli_epi32(
-                                _mm256_cvtepu16_epi32(x),
-                                16,
-                            ));
-                            $acc = _mm256_fmadd_ps(scale, x, $acc);
-                        }};
-                    }
-                    update!(a, 0);
-                    update!(b, 8);
-                    update!(c, 16);
-                    update!(d, 24);
-                    update!(e, 32);
-                    update!(f, 40);
-                    update!(g, 48);
-                    update!(h, 56);
-                }
-            }
-            for (chunk, x) in dst
-                .as_chunks_mut::<8>()
-                .0
-                .iter_mut()
-                .zip([a, b, c, d, e, f, g, h])
-            {
-                _mm256_storeu_ps(chunk.as_mut_ptr(), x);
-            }
-        }
-    }
-}
-
 /// # Safety
 /// Caller must guarantee AVX2+FMA support and `group <= 16`.
 #[cfg(target_arch = "x86_64")]
@@ -1070,19 +1052,6 @@ unsafe fn attn_gqa_group_avx2(
                 let w1 = fast_exp_softmax_ps_avx2(s1);
                 _mm256_storeu_ps(weights.as_mut_ptr(), w0);
                 _mm256_storeu_ps(weights.as_mut_ptr().add(8), w1);
-            }
-            if matches!(hd, 64 | 128) && len >= 4 {
-                for &w in &weights[..len] {
-                    if w > 0.0 {
-                        sum_exp[gi] += w;
-                    }
-                }
-                let values = &vcol[p_base * hd..(p_base + len) * hd];
-                // SAFETY: this function already requires AVX2 and FMA.
-                unsafe {
-                    accumulate_v_tile(out_h, values, &weights[..len]);
-                }
-                continue;
             }
             for (k, &w) in weights.iter().take(len).enumerate() {
                 if w > 0.0 {
@@ -1591,46 +1560,6 @@ unsafe fn dot_q4_g64_avx2_q8(
             bias_acc += sw * xb;
         }
         hsum_avx2_ps(acc) + bias_acc
-    }
-}
-
-// Independent tokens can run on the existing CPU pool. Keep the indexed
-// collection ordered because the down projection consumes rows in prompt order.
-fn prepare_ffn_inputs(
-    gate: &[f32],
-    up: &[f32],
-    id: usize,
-    use_gelu: bool,
-    need_down_prep: bool,
-) -> Vec<PreparedInput> {
-    let prepare = |(g, u): (&[f32], &[f32])| {
-        PreparedInput::new_for(
-            g.iter()
-                .zip(u)
-                .map(|(&g, &u)| {
-                    let a = if use_gelu {
-                        gelu_tanh(g)
-                    } else {
-                        g / (1.0 + (-g).exp())
-                    };
-                    a * u
-                })
-                .collect(),
-            need_down_prep,
-        )
-    };
-    if gate.len() >= 65536 && gate.len() / id >= 8 && cpu_threads() > 1 {
-        run_in_cpu_pool(|| {
-            gate.par_chunks_exact(id)
-                .zip(up.par_chunks_exact(id))
-                .map(prepare)
-                .collect()
-        })
-    } else {
-        gate.chunks_exact(id)
-            .zip(up.chunks_exact(id))
-            .map(prepare)
-            .collect()
     }
 }
 
@@ -5622,6 +5551,43 @@ mod v014_arch_tests {
             attn_head(None, &qh, &kc_nan, &vc, hd, seq, 0.25, 0.0, &mut a);
             attn_head(Some(tok), &qh, &kc_nan, &vc, hd, seq, 0.25, 0.0, &mut b);
             assert_eq!(a, b, "seq={seq} zero/all-nan mismatch");
+        }
+    }
+
+    #[test]
+    fn ffn_preparation_preserves_token_order_and_packing() {
+        let id = 4096;
+        for (rows, gelu, pack) in [(7, false, true), (16, true, false), (17, false, true)] {
+            let gate: Vec<_> = (0..rows * id)
+                .map(|i| (i % 257) as f32 * 0.037 - 5.)
+                .collect();
+            let up: Vec<_> = gate.iter().copied().rev().collect();
+            let prepared = prepare_ffn_inputs(&gate, &up, id, gelu, pack);
+            assert_eq!(prepared.len(), rows);
+            for (j, row) in prepared.iter().enumerate() {
+                let expected = PreparedInput::new_for(
+                    (j * id..(j + 1) * id)
+                        .map(|i| {
+                            let g = gate[i];
+                            let a = if gelu {
+                                gelu_tanh(g)
+                            } else {
+                                g / (1. + (-g).exp())
+                            };
+                            a * up[i]
+                        })
+                        .collect(),
+                    pack,
+                );
+                assert_eq!(row.x, expected.x);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                {
+                    assert_eq!(row.prep.q8_eo, expected.prep.q8_eo);
+                    assert_eq!(row.prep.q8_scales, expected.prep.q8_scales);
+                }
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(row.prep.q8_bias, expected.prep.q8_bias);
+            }
         }
     }
 
