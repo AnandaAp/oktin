@@ -2106,14 +2106,24 @@ unsafe fn dot_q4_g64_vnni_4x4(
         }
         macro_rules! finish {
             ($r:literal, $acc:ident) => {{
-                let mut bias = [0.0f32; 4];
-                _mm_storeu_ps(bias.as_mut_ptr(), b[$r]);
-                out[$r] = [
-                    _mm512_reduce_add_ps($acc[0]) + bias[0],
-                    _mm512_reduce_add_ps($acc[1]) + bias[1],
-                    _mm512_reduce_add_ps($acc[2]) + bias[2],
-                    _mm512_reduce_add_ps($acc[3]) + bias[3],
-                ];
+                // Fold lanes at distances 8, 4, 2 and 1 in the same order
+                // as reduce_add_ps, placing one token in each 128-bit lane.
+                let xy = _mm512_add_ps(
+                    _mm512_shuffle_f32x4::<0x44>($acc[0], $acc[1]),
+                    _mm512_shuffle_f32x4::<0xee>($acc[0], $acc[1]),
+                );
+                let zw = _mm512_add_ps(
+                    _mm512_shuffle_f32x4::<0x44>($acc[2], $acc[3]),
+                    _mm512_shuffle_f32x4::<0xee>($acc[2], $acc[3]),
+                );
+                let v = _mm512_add_ps(
+                    _mm512_shuffle_f32x4::<0x88>(xy, zw),
+                    _mm512_shuffle_f32x4::<0xdd>(xy, zw),
+                );
+                let v = _mm512_add_ps(v, _mm512_permute_ps::<0x4e>(v));
+                let v = _mm512_add_ps(v, _mm512_permute_ps::<0xb1>(v));
+                let sums = _mm512_castps512_ps128(_mm512_maskz_compress_ps(0x1111, v));
+                _mm_storeu_ps(out[$r].as_mut_ptr(), _mm_add_ps(sums, b[$r]));
             }};
         }
         finish!(0, a0);
