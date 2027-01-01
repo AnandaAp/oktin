@@ -2005,9 +2005,9 @@ fn shared_prefill_enabled() -> bool {
 }
 
 // Store the four token vectors and their metadata in reduction order.
-// A 32-byte alignment keeps the 288-byte stride free of trailing padding.
+// Align every Q8 vector to a cache line, including across group boundaries.
 #[cfg(target_arch = "x86_64")]
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 struct ActivationGroup {
     q8: [[u8; Q4_GROUP_SIZE]; 4],
     scales: [f32; 4],
@@ -2907,7 +2907,7 @@ impl HostWeight {
         });
     }
 
-    /// Projects one batch through several weights, sharing one metadata panel
+    /// Projects one batch through several weights, sharing one activation panel
     /// across compatible VNNI projections. Each matrix parallelizes over rows.
     fn project_many(xs: &[PreparedInput], projections: &mut [(&Self, &mut [f32])]) {
         #[cfg(target_arch = "x86_64")]
@@ -7227,6 +7227,7 @@ mod v014_arch_tests {
         assert!(pack_panels(&xs[..3], 2).is_empty());
         let groups = pack_panels(&xs, 2);
         assert_eq!(groups.len(), 4);
+        assert_eq!(std::mem::align_of::<ActivationGroup>(), 64);
         for (i, group) in groups.iter().enumerate() {
             let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
             for (j, bytes) in group.q8.iter().enumerate() {
