@@ -331,3 +331,31 @@ fn warm_hits_promote_evict_and_trim_without_losing_disk_entries() {
     store.set_ram_budget(0);
     assert!(store.load(&[2, 2]).is_none());
 }
+
+#[test]
+fn incremental_chain_keeps_one_copy_and_falls_back_on_missing_parent() {
+    let dir = TestDir::new();
+    let cache = open(&dir, b"series", 10000);
+    cache.save(&[1, 2], &[1; 256]).unwrap();
+    let first = dir.cache_files()[0].clone();
+    cache.append(&[1, 2, 3, 4], 2, &[2; 256]).unwrap();
+    let second = dir.cache_files().into_iter().find(|f| f != &first).unwrap();
+    cache.append(&[1, 2, 3, 4, 5, 6], 4, &[3; 256]).unwrap();
+    cache.append(&[1, 2, 3, 4, 7, 8], 4, &[4; 256]).unwrap();
+    let files = dir.cache_files();
+    assert_eq!(files.len(), 4);
+    assert!(
+        files
+            .iter()
+            .all(|p| fs::metadata(p).unwrap().len() == 256 + SsdCache::HEADER_BYTES)
+    );
+    let cache = open(&dir, b"series", 10000);
+    let load = || cache.load(&[1, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(load(), (6, [[1; 256], [2; 256], [3; 256]].concat()));
+    assert_eq!(cache.load(&[1, 2, 3, 4, 7, 8]).unwrap().1[512], 4);
+    assert!(cache.append(&[1, 2], 1, &[1; 256]).is_err());
+    fs::remove_file(second).unwrap();
+    assert_eq!(load(), (2, vec![1; 256]));
+    fs::remove_file(first).unwrap();
+    assert!(cache.load(&[1, 2, 3, 4, 5, 6]).is_none());
+}

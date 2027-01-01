@@ -103,15 +103,30 @@ impl PrefixSnapshots {
         tokens: &[u32],
         ids: &[usize],
     ) -> Result<(), String> {
+        self.extend(backend, tokens, 0, ids)
+    }
+
+    /// Transfer only the new physical pages after the last published boundary.
+    pub fn extend(
+        &self,
+        backend: &mut dyn KvTransfer,
+        tokens: &[u32],
+        start: usize,
+        ids: &[usize],
+    ) -> Result<(), String> {
         if tokens.is_empty()
-            || ids.len().checked_mul(self.block) != Some(tokens.len())
+            || start >= tokens.len()
+            || !start.is_multiple_of(self.block)
+            || ids.len().checked_mul(self.block) != Some(tokens.len() - start)
             || ids.len() > self.max_blocks
             || backend.kv_layout()? != self.layout
         {
             return Err("incompatible KV export".into());
         }
         let bytes = backend.export_kv(self.block, ids)?;
-        self.store.save(tokens, &bytes).map_err(|e| e.to_string())
+        self.store
+            .append(tokens, start, &bytes)
+            .map_err(|e| e.to_string())
     }
 
     /// Contiguous backend entry point. The caller supplies one fresh request.
@@ -158,7 +173,15 @@ impl PrefixSnapshots {
         {
             let ids: Vec<_> = (0..end / self.block).collect();
             // The cache is disposable. A full disk must not fail generation.
-            let _ = self.publish(transfer, &tokens[..end], &ids);
+            // Contiguous adapters export a complete range. Persist only the
+            // suffix and reuse previously committed blocks.
+            if let Ok(data) = transfer.export_kv(self.block, &ids)
+                && let Ok(size) = transfer.kv_block_bytes(self.block)
+                && let Some(offset) = (cached / self.block).checked_mul(size)
+                && let Some(delta) = data.get(offset..)
+            {
+                let _ = self.store.append(&tokens[..end], cached, delta);
+            }
         }
         Ok((logits, cached))
     }

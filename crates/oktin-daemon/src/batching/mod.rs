@@ -140,6 +140,7 @@ impl Drop for Stream {
 struct Job {
     tokens: Vec<u32>,
     prompt_len: usize,
+    checkpoint: usize,
     scope: Option<u64>,
     follow: Option<(Arc<AtomicBool>, usize)>,
     cfg: SamplingConfig,
@@ -287,6 +288,7 @@ impl BatchService {
         queue.pending.push_back(Job {
             tokens: history,
             prompt_len: prompt.len(),
+            checkpoint: 0,
             scope,
             follow: None,
             cfg,
