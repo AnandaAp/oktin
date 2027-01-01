@@ -66,6 +66,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --speculative <mode>   off | ngram | draft (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path>   Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n>    Draft lookahead token count (1-8, default: 4)\n\
+               --speculative-adaptive  Tune lookahead from per-request measured throughput\n\
                --speculative-ngram    Opt-in suffix n-gram self-speculation (greedy only)\n\
                --shed-noise           Opt-in pre-tokenize noise shedding\n\
                --socket <path>        Override Unix domain socket / IPC endpoint\n\
@@ -97,6 +98,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --speculative <mode>                off | ngram | draft for a new daemon (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path>                Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n>                 Draft lookahead (1-8, default: 4)\n\
+               --speculative-adaptive              Tune lookahead from per-request measured throughput\n\
                --speculative-ngram                 Opt-in suffix n-gram self-speculation (greedy only)\n\
                --shed-noise                        Opt-in pre-tokenize noise shedding\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
@@ -284,6 +286,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --speculative <mode> off | ngram | draft for a new daemon (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path> Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n> Draft lookahead (1-8, default: 4)\n\
+               --speculative-adaptive Tune lookahead from per-request measured throughput\n\
                --max-tokens <n>    Max generated tokens per run (1..=2048)\n\
                --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\
