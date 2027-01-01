@@ -2004,10 +2004,12 @@ fn shared_prefill_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("OKTIN_SHARED_PREFILL").as_deref() == Ok("1"))
 }
 
-// Pack only scales and biases in reduction order. The four Q8 streams
-// already have contiguous groups and stay in their original buffers.
+// Store the four token vectors and their metadata in reduction order.
+// A 32-byte alignment keeps the 288-byte stride free of trailing padding.
 #[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
 struct ActivationGroup {
+    q8: [[u8; Q4_GROUP_SIZE]; 4],
     scales: [f32; 4],
     bias: [f32; 4],
 }
@@ -2015,6 +2017,7 @@ struct ActivationGroup {
 #[cfg(target_arch = "x86_64")]
 impl Drop for ActivationGroup {
     fn drop(&mut self) {
+        oktin_protocol::zeroize_bytes(self.q8.as_flattened_mut());
         oktin_protocol::zeroize_f32(&mut self.scales);
         oktin_protocol::zeroize_f32(&mut self.bias);
     }
@@ -2026,6 +2029,10 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
     for tile in xs.as_chunks::<4>().0 {
         for g in 0..groups {
             packed.push(ActivationGroup {
+                // Preserve the signed Q8 bit pattern for the second VNNI operand.
+                q8: std::array::from_fn(|j| {
+                    tile[j].prep.q8_eo.as_chunks::<Q4_GROUP_SIZE>().0[g].map(i8::cast_unsigned)
+                }),
                 scales: std::array::from_fn(|j| tile[j].prep.q8_scales[g]),
                 bias: std::array::from_fn(|j| tile[j].prep.q8_bias[g]),
             });
@@ -2039,14 +2046,13 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
 ///
 /// # Safety
 /// Caller must guarantee AVX-512 VNNI support, `r0 + 3 < m.out_dim`,
-/// `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, valid `m.packed`/`m.scales`, and all 4 inputs
-/// prepared with `q8_eo` for `m.in_dim`.
+/// `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, valid `m.packed`/`m.scales`, and one packed panel
+/// containing exactly `m.in_dim / Q4_GROUP_SIZE` groups.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn dot_q4_g64_vnni_4x4(
     m: &Q4Matrix,
     r0: usize,
-    xs: [&[i8]; 4],
     panel: &[ActivationGroup],
     out: &mut [[f32; 4]; 4],
 ) {
@@ -2096,10 +2102,10 @@ unsafe fn dot_q4_g64_vnni_4x4(
         for (g, group) in panel.iter().enumerate() {
             // Consecutive token tiles reuse the same packed weights.
             let x64 = [
-                _mm512_loadu_si512(xs[0].as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[1].as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[2].as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[3].as_ptr().add(g * 64) as *const __m512i),
+                _mm512_loadu_si512(group.q8[0].as_ptr().cast()),
+                _mm512_loadu_si512(group.q8[1].as_ptr().cast()),
+                _mm512_loadu_si512(group.q8[2].as_ptr().cast()),
+                _mm512_loadu_si512(group.q8[3].as_ptr().cast()),
             ];
             let xsc = _mm_loadu_ps(group.scales.as_ptr());
             let xbs = group.bias;
@@ -3031,21 +3037,12 @@ impl HostWeight {
                             let block = ((128 * 1024) / bytes_per_row).clamp(4, 128) & !3;
                             for start in (0..full).step_by(block) {
                                 for (tile, panel) in panels.chunks_exact(groups).enumerate() {
-                                    let inputs = std::array::from_fn(|j| {
-                                        xs[4 * tile + j].prep.q8_eo.as_slice()
-                                    });
                                     for row in (start..(start + block).min(full)).step_by(4) {
                                         let mut tmp = [[0.; 4]; 4];
                                         // SAFETY: VNNI and all Q8 lengths checked above.
                                         // Each block contains full four-row tiles only.
                                         unsafe {
-                                            dot_q4_g64_vnni_4x4(
-                                                m,
-                                                r0 + row,
-                                                inputs,
-                                                panel,
-                                                &mut tmp,
-                                            )
+                                            dot_q4_g64_vnni_4x4(m, r0 + row, panel, &mut tmp)
                                         };
                                         for (k, vals) in tmp.iter().enumerate() {
                                             for (c, &v) in vals.iter().enumerate() {
@@ -7220,9 +7217,10 @@ mod v014_arch_tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn activation_panels_pack_metadata_in_tile_then_group_order() {
+    fn activation_panels_pack_q8_and_metadata_in_tile_then_group_order() {
         let mut xs: Vec<_> = (0..9).map(|_| PreparedInput::new_plain(vec![])).collect();
         for (j, x) in xs.iter_mut().enumerate() {
+            x.prep.q8_eo = (0..128).map(|k| (j * 37 + k) as i8).collect();
             x.prep.q8_scales = vec![j as f32, j as f32 + 10.];
             x.prep.q8_bias = vec![-(j as f32), -(j as f32) - 10.];
         }
@@ -7231,6 +7229,13 @@ mod v014_arch_tests {
         assert_eq!(groups.len(), 4);
         for (i, group) in groups.iter().enumerate() {
             let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
+            for (j, bytes) in group.q8.iter().enumerate() {
+                let token = i / 2 * 4 + j;
+                assert_eq!(
+                    *bytes,
+                    std::array::from_fn(|k| (token * 37 + i % 2 * 64 + k) as u8)
+                );
+            }
             assert_eq!(group.scales, expected);
             assert_eq!(group.bias, expected.map(|x| -x));
         }
