@@ -28,6 +28,7 @@ use std::path::PathBuf;
 pub struct SnapshotConfig {
     pub directory: PathBuf,
     pub quota_bytes: u64,
+    pub warm_bytes: usize,
     pub scope: String,
     pub fingerprint: [u8; 32],
 }
@@ -67,8 +68,9 @@ impl SnapshotConfig {
         namespace.extend_from_slice(&(self.scope.len() as u64).to_le_bytes());
         namespace.extend_from_slice(self.scope.as_bytes());
         namespace.extend_from_slice(layout.as_bytes());
-        let store = SsdCache::open(&self.directory, &namespace, block, size, self.quota_bytes)
+        let mut store = SsdCache::open(&self.directory, &namespace, block, size, self.quota_bytes)
             .map_err(|e| format!("cannot open SSD KV cache: {e}"))?;
+        store.set_ram_budget(self.warm_bytes);
         Ok(PrefixSnapshots {
             store,
             block,
@@ -79,6 +81,13 @@ impl SnapshotConfig {
 }
 
 impl PrefixSnapshots {
+    pub fn trim_ram(&self) -> usize {
+        self.store.trim_ram()
+    }
+    pub fn ram_bytes(&self) -> usize {
+        self.store.ram_bytes()
+    }
+
     /// Keep a suffix to produce the first logits, including on exact matches.
     pub fn cacheable(&self, prompt_len: usize) -> usize {
         (prompt_len.saturating_sub(1) / self.block).min(self.max_blocks) * self.block

@@ -136,7 +136,12 @@ fn cmd_up(args: &[String]) {
         if args.iter().any(|arg| {
             matches!(
                 arg.split('=').next(),
-                Some("--kv-cache-ssd" | "--kv-cache-ssd-mib" | "--kv-cache-scope")
+                Some(
+                    "--kv-cache-ram-mib"
+                        | "--kv-cache-ssd"
+                        | "--kv-cache-ssd-mib"
+                        | "--kv-cache-scope"
+                )
             )
         }) {
             invalid_batch_config::<()>(
@@ -178,6 +183,7 @@ fn cmd_up(args: &[String]) {
         "--gpu-split",
         "--kv-cache-ssd",
         "--kv-cache-ssd-mib",
+        "--kv-cache-ram-mib",
         "--kv-cache-scope",
     ];
     let speculation = Speculation::from_args(args, &serve_value_flags);
@@ -815,7 +821,10 @@ fn cmd_up(args: &[String]) {
                 .as_deref()
                 .ok_or("SSD cache requires a loaded model")?;
             let profile = format!("{}:{:?}", quant_policy.label(), explicit_kv_quant_str);
-            options.config(model, &profile)
+            let shared = device_mode == DeviceMode::Cpu
+                || oktin_hw::backend::is_unified_memory_host()
+                || oktin_hw::profile::known_shared_adapter(&detect_active_gpu_banner().1);
+            options.config(model, &profile, shared, state.profile.budget.reserved_os_mb)
         })
         .transpose()
         .unwrap_or_else(invalid_batch_config);

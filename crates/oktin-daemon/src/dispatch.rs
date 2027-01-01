@@ -81,6 +81,9 @@ pub(crate) fn dispatch_request(
                 .get()
                 .map(|b| *b.request_trim().wait())
                 .unwrap_or(0);
+            if let Some(cache) = state.snapshots.get() {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(cache.trim_ram());
+            }
             if let Ok(mut rp) = state.resident_prefix.lock() {
                 rp.clear_all();
             }

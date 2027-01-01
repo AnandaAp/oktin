@@ -32,6 +32,7 @@ type SnapshotEntry = (SystemTime, PathBuf, u64);
 
 /// A persistent prefix cache sharing its directory quota with all namespaces.
 pub struct SsdCache {
+    warm: std::sync::Mutex<crate::warm::Warm>,
     dir: PathBuf,
     namespace: [u8; 32],
     block_size: usize,
@@ -64,6 +65,7 @@ impl SsdCache {
         hasher.update(b"oktin-ssd-namespace-v1\0");
         hasher.update(namespace);
         let cache = Self {
+            warm: Default::default(),
             dir: store_dir,
             namespace: hasher.finalize().into(),
             block_size,
@@ -71,6 +73,27 @@ impl SsdCache {
         };
         cache.initialize(quota_bytes)?;
         Ok(cache)
+    }
+
+    fn warm(&self) -> std::sync::MutexGuard<'_, crate::warm::Warm> {
+        self.warm.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_ram_budget(&mut self, bytes: usize) {
+        self.trim_ram();
+        self.warm().budget = bytes;
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.warm().used
+    }
+
+    pub fn trim_ram(&self) -> usize {
+        let mut warm = self.warm();
+        let budget = warm.budget;
+        let freed = std::mem::take(&mut *warm).used;
+        warm.budget = budget;
+        freed
     }
 
     fn initialize(&self, quota: u64) -> io::Result<()> {
@@ -94,7 +117,11 @@ impl SsdCache {
         let keys = self.prefix_keys(tokens, max_blocks)?;
         for (index, key) in keys.into_iter().enumerate().rev() {
             let count = (index + 1).checked_mul(self.block_size)?;
+            if let Some(payload) = self.warm().get(&key) {
+                return Some((count, payload));
+            }
             if let Some(payload) = self.read_snapshot(&key, count, quota) {
+                self.warm().remember(key, &payload);
                 return Some((count, payload));
             }
         }
@@ -113,7 +140,9 @@ impl SsdCache {
         }
         self.clean_temps()?;
         self.evict_to(quota - total)?;
-        self.persist_snapshot(&key, tokens.len(), payload)
+        self.persist_snapshot(&key, tokens.len(), payload)?;
+        self.warm().remember(key, payload);
+        Ok(())
     }
 
     fn snapshot_size(&self, tokens: &[u32], payload_len: usize) -> io::Result<u64> {

@@ -65,3 +65,14 @@ temporary host memory proportional to the saved prefix. A warm hit saves
 prefill compute. It does not expand the active context window.
 
 Run the process suite with `cargo test --locked -p oktin-daemon --features kv-ssd --test paged_serving`.
+
+## Host memory tier
+
+Discrete accelerators may retain a bounded copy of recently used snapshots
+in host RAM. The budget is calculated after weight loading. The default uses
+one quarter of available memory after OS reserve, up to 4096 MiB. A requested
+`--kv-cache-ram-mib` limit is clamped to half the available headroom. Unknown
+memory, CPU execution and detected shared memory devices skip this copy.
+Use zero on any unrecognized unified-memory device. The cap covers resident
+payloads, excluding transfer buffers and metadata. Disk writes still occur
+on publication. The trim operation frees warm entries without deleting files.
