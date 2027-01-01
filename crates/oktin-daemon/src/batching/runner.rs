@@ -43,6 +43,9 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
     // pages actually written. A decode can never be stranded with a full pool.
     fn admit(&mut self) -> Result<(), String> {
         let mut q = self.inbox.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut q.revoke_snapshots) {
+            self.snapshots = None;
+        }
         q.pending.retain_mut(|job| {
             if job.cancel.load(Ordering::Acquire) {
                 job.finished = Some(End::Cancelled);

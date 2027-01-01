@@ -840,6 +840,19 @@ impl ResidentCudaEngine {
             self.check_paged_shape(expected, count)?;
         }
         let strides = self.snapshot_strides()?;
+        strides
+            .iter()
+            .try_fold(0usize, |total, stride| total.checked_add(*stride))
+            .and_then(|v| v.checked_mul(block_size))
+            .and_then(|v| v.checked_mul(self.layers.len()))
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    // Geometry outlives memory pressure trims. Live buffers are required
+    // only when a transfer actually begins, after kv_alloc.
+    fn validate_snapshot_storage(&self) -> Result<(), String> {
+        let c = &self.cfg;
+        let strides = self.snapshot_strides()?;
         for (buffers, stride) in [
             (&self.k_caches, strides[0]),
             (&self.v_caches, strides[1]),
@@ -858,12 +871,7 @@ impl ResidentCudaEngine {
                 return Err("CUDA KV buffers do not match the current configuration".into());
             }
         }
-        strides
-            .iter()
-            .try_fold(0usize, |total, stride| total.checked_add(*stride))
-            .and_then(|v| v.checked_mul(block_size))
-            .and_then(|v| v.checked_mul(self.layers.len()))
-            .ok_or_else(|| "KV snapshot size overflow".into())
+        Ok(())
     }
 
     fn validate_snapshot_blocks(
@@ -872,6 +880,7 @@ impl ResidentCudaEngine {
         blocks: &[usize],
     ) -> Result<usize, String> {
         let block_bytes = self.validate_snapshot_shape(block_size)?;
+        self.validate_snapshot_storage()?;
         let tokens = blocks
             .len()
             .checked_mul(block_size)
@@ -1248,6 +1257,11 @@ mod tests {
         let mut restored = engine();
         source.prefill(&[1, 2, 3, 4]).unwrap();
         let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let layout = restored.kv_layout().unwrap();
+        restored.trim();
+        assert_eq!(restored.kv_layout().unwrap(), layout);
+        assert!(restored.import_kv(2, &[0, 1], &snapshot).is_err());
+        restored.kv_alloc(6).unwrap();
         restored.import_kv(2, &[0, 1], &snapshot).unwrap();
         assert!(restored.decode_step(5, 4).is_err()); // token history is required for the penalty
         restored.restore_prefix_tokens(&[1, 2, 3, 4]).unwrap();
@@ -1281,6 +1295,11 @@ mod tests {
         restored.repetition_penalty = 1.0;
         source.prefill(&[1, 2, 3, 4]).unwrap();
         let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let layout = restored.kv_layout().unwrap();
+        restored.trim();
+        assert_eq!(restored.kv_layout().unwrap(), layout);
+        assert!(restored.import_kv(2, &[0, 1], &snapshot).is_err());
+        restored.kv_alloc(6).unwrap();
         restored.import_kv(2, &[0, 1], &snapshot).unwrap();
         restored.decode_step(5, 4).unwrap();
         restored.decode_step(6, 5).unwrap();
