@@ -205,7 +205,7 @@ pub(super) fn prefill_candidate() -> Option<&'static rayon::ThreadPool> {
 }
 
 // Sample each width once for warmup, then alternate the order of three pairs.
-// Keep separate state per engine and stage. Skip timing between probe windows.
+// Keep separate state per engine and stage. Only extended holds time occasional checks.
 #[derive(Default)]
 pub(crate) struct WorkerTuner {
     pub(super) step: usize,
@@ -215,6 +215,7 @@ pub(crate) struct WorkerTuner {
     refreshing: bool,
     adaptive: bool,
     extra_hold: usize,
+    slow_check: bool,
 }
 
 impl WorkerTuner {
@@ -236,11 +237,65 @@ impl WorkerTuner {
         Some(Self::ORDER[self.step])
     }
 
+    // Signed savings in basis points relative to the slower pool. Positive
+    // favors half width. Pair before sorting to cancel shared slowdowns.
+    fn finish_workload(&mut self) {
+        let mut savings = [0_i32; 3];
+        self.slow_check = false;
+        for (i, value) in savings.iter_mut().enumerate() {
+            let main = self.times[0][i].as_nanos() as i128;
+            let half = self.times[1][i].as_nanos() as i128;
+            if main.min(half) == 0 {
+                self.extra_hold = 0;
+                return;
+            }
+            *value = ((main - half) * 10_000 / main.max(half)) as i32;
+        }
+        savings.sort_unstable();
+        let median = savings[1];
+        // For three sorted values MAD is the smaller adjacent gap.
+        let mad = (median - savings[0]).min(savings[2] - median);
+        let decisive = median.abs() >= 2000 && mad <= 1000;
+        let half = median > 0;
+        self.extra_hold = if self.refreshing && decisive && half == self.smaller {
+            (Self::HOLD + 2 * self.extra_hold).min(3 * Self::HOLD)
+        } else {
+            0
+        };
+        if decisive || (!self.refreshing && median.abs() > mad) {
+            self.smaller = half;
+        }
+        for row in &mut self.times {
+            row.sort_unstable();
+        }
+    }
+
+    fn check_due(&self) -> bool {
+        self.extra_hold > 0 && self.settled > 0 && self.settled.is_multiple_of(48)
+    }
+
+    fn check_latency(&mut self, elapsed: std::time::Duration) {
+        let reference = self.times[self.smaller as usize][1].as_nanos();
+        let slow = elapsed.as_nanos() * 2 >= reference * 3;
+        if slow && self.slow_check {
+            // Reopen calibration next call. A slowdown alone cannot switch pools.
+            self.extra_hold = 0;
+            self.settled = Self::HOLD;
+        }
+        self.slow_check = slow;
+    }
+
     fn record(&mut self, elapsed: std::time::Duration) {
         if self.step >= 2 {
             self.times[Self::ORDER[self.step] as usize][(self.step - 2) / 2] = elapsed;
         }
         self.step += 1;
+        if self.adaptive {
+            if self.step == Self::ORDER.len() {
+                self.finish_workload();
+            }
+            return;
+        }
         if self.step == 6 {
             // A clear winner must take both pairs by at least 20% in latency.
             // On a noisy refresh, retain the current selection.
@@ -258,20 +313,6 @@ impl WorkerTuner {
             } else {
                 None
             };
-            if self.refreshing && self.adaptive {
-                // Extend only after the incumbent wins again and both pools
-                // have repeatable timings. Never use the stale third pair.
-                let stable = self.times.iter().all(|row| {
-                    let a = row[0].as_nanos();
-                    let b = row[1].as_nanos();
-                    a.min(b) > 0 && 10 * a.abs_diff(b) <= a.min(b)
-                });
-                self.extra_hold = if winner == Some(self.smaller) && stable {
-                    (Self::HOLD + 2 * self.extra_hold).min(3 * Self::HOLD)
-                } else {
-                    0
-                };
-            }
             if let Some(smaller) = winner {
                 self.smaller = smaller;
             } else if !self.refreshing {
@@ -307,14 +348,19 @@ impl WorkerTuner {
             return run_in_cpu_pool(f);
         }
         let sample = self.next_sample();
-        let start = sample.map(|_| std::time::Instant::now());
+        let check = sample.is_none() && self.check_due();
+        let start = (sample.is_some() || check).then(std::time::Instant::now);
         let result = if sample.unwrap_or(self.smaller) {
             candidate.install(f)
         } else {
             run_in_cpu_pool(f)
         };
         if let Some(t) = start {
-            self.record(t.elapsed());
+            if check {
+                self.check_latency(t.elapsed());
+            } else {
+                self.record(t.elapsed());
+            }
         }
         result
     }
@@ -326,24 +372,26 @@ fn adaptive_hold_is_bounded_and_resets_on_noise_or_reversal() {
         adaptive: true,
         ..Default::default()
     };
-    for ms in [1, 1, 20, 10, 10, 20] {
+    for ms in [1, 1, 20, 10, 10, 20, 20, 10] {
         tuner.record(std::time::Duration::from_millis(ms));
     }
     for (hold, window, expected) in [
-        (64, [20, 10, 11, 22], true),
-        (128, [20, 10, 10, 20], true),
-        (256, [20, 10, 10, 20], true),
-        (256, [20, 10, 10, 23], true),
-        (64, [20, 10, 10, 20], true),
-        (128, [10, 20, 10, 20], true),
-        (64, [20, 10, 10, 20], true),
-        (128, [10, 20, 20, 10], false),
-        (64, [10, 20, 20, 10], false),
+        (64, [20, 10, 100, 20, 20, 10], true),
+        (128, [20, 10, 40, 80, 20, 10], true),
+        (256, [20, 10, 10, 20, 20, 10], true),
+        (256, [20, 5, 10, 20, 20, 15], true),
+        (64, [10, 20, 20, 10, 10, 20], false),
+        (64, [10, 20, 20, 10, 10, 20], false),
+        (128, [10, 0, 20, 10, 10, 20], false),
+        (64, [10, 10, 10, 10, 10, 10], false),
     ] {
         for _ in 0..hold {
             assert_eq!(tuner.next_sample(), None);
         }
-        for (ms, small) in window.into_iter().zip([false, true, true, false]) {
+        for (ms, small) in window
+            .into_iter()
+            .zip([false, true, true, false, false, true])
+        {
             assert_eq!(tuner.next_sample(), Some(small));
             tuner.record(std::time::Duration::from_millis(ms));
         }
@@ -352,12 +400,36 @@ fn adaptive_hold_is_bounded_and_resets_on_noise_or_reversal() {
 }
 
 #[test]
-fn stable_calibration_reduces_timed_calls_only_for_workload() {
-    for (adaptive, expected) in [(false, 64), (true, 26)] {
+fn sustained_slowdown_reopens_calibration_without_switching() {
+    use std::time::Duration;
+    let mut t = WorkerTuner {
+        adaptive: true,
+        smaller: true,
+        step: 8,
+        extra_hold: 192,
+        times: [
+            [Duration::from_millis(20); 3],
+            [Duration::from_millis(10); 3],
+        ],
+        ..Default::default()
+    };
+    for ms in [100, 10, 15] {
+        t.check_latency(Duration::from_millis(ms));
+        assert_eq!(t.next_sample(), None);
+    }
+    t.check_latency(Duration::from_millis(15));
+    assert_eq!(t.next_sample(), Some(false));
+    assert!(t.smaller);
+}
+
+#[test]
+fn stable_calibration_reduces_probe_calls_only_for_workload() {
+    for (adaptive, expected) in [(false, 64), (true, 38)] {
         let mut tuner = WorkerTuner {
             adaptive,
             ..Default::default()
         };
+        let mut checks = 0;
         let mut timed = 0;
         for _ in 0..1024 {
             if let Some(small) = tuner.next_sample() {
@@ -367,8 +439,12 @@ fn stable_calibration_reduces_timed_calls_only_for_workload() {
                 } else {
                     10
                 }));
+            } else if tuner.check_due() {
+                checks += 1;
+                tuner.check_latency(std::time::Duration::from_millis(10));
             }
         }
+        assert_eq!(checks, if adaptive { 17 } else { 0 });
         assert_eq!(timed, expected);
         assert!(!tuner.smaller);
     }

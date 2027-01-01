@@ -95,20 +95,28 @@ split uses model dimensions and current position. It ignores scales, sparse
 routing and the output head. Both histories learn from actual latency and
 persist across requests, so crossing the boundary can incur extra calibration.
 
-In both modes each history warms up both widths, then times
-two pairs in opposite orders. If the same width cuts latency by at least 20%
-in both pairs, calibration ends after six forwards. Otherwise a third pair
-decides by median latency, with ties favoring the main pool. After 64 more
-eligible forwards the engine times two fresh pairs and switches only if the
-challenger clears the same 20% threshold twice. No tokens are replayed.
-A single worker or pool creation failure keeps the main path.
+Both modes warm up each width once per history. No tokens are replayed.
+A single worker or pool creation failure keeps the main path. In `auto`
+two opposite-order pairs decide if the same width wins both by at least
+20%. Otherwise a third pair decides by median latency, with ties favoring
+the main pool. Every 64 eligible calls, two fresh pairs must both clear
+the same 20% margin to switch.
 
-Only `workload` extends the gap between probes. When the current pool wins
-both refresh pairs by at least 20% and each pool's slower sample is within
-10% of its faster sample, the gap doubles from 64 to 128, then 256 eligible
-forwards in that history. Any other refresh resets the gap to 64. This
-reduces sampling under steady load but a load change can go undetected
-for up to 256 eligible forwards before the next four-call probe.
+In `workload` each calibration uses three fresh pairs. Each score is
+(main time − half time) / max(main time, half time), truncated to basis
+points. Use the median score and its median absolute deviation (MAD).
+Initially prefer half width if the score median exceeds MAD. On refresh
+require at least 20% median savings and at most 10 percentage points MAD
+to switch. A repeat win at that confidence doubles the gap between probes
+from 64 to 128 and then 256 eligible calls. Otherwise reset it to 64.
+These thresholds are heuristics. A single corrupted pair cannot overturn
+two identical clean scores.
+
+During extended gaps, time every 48th eligible call on the chosen pool.
+Two consecutive checks at least 50% slower than that pool's latest
+calibration median trigger a fresh comparison on the next eligible call.
+Checks alone never change the thread count. Changes affecting only the
+other pool may go unseen until the next scheduled comparison.
 
 Experimental `OKTIN_SHARED_PREFILL=1` shares packed activation scales and
 biases across compatible resident Q4 QKV and gate/up projections on x86-64
