@@ -151,6 +151,24 @@ request therefore stays on the main pool. Later short requests keep
 the incumbent. A partially completed match can resume on a later request
 with sufficient budget. An unaffordable refresh is deferred.
 
+Experimental `OKTIN_DECODE_THREADS=empirical` starts with the same budget
+rule. It keeps the most recent three-pair comparison per challenger in
+each engine's KV history. Timings include pool dispatch and the forward.
+They do not isolate scheduling or measure memory bandwidth directly.
+
+For a known challenger, subtract MAD from its median signed savings.
+Positive scores estimate gain. For a negative score of magnitude x,
+estimate extra cost relative to the incumbent as x / (1 − x), capping
+x at 0.909. Blend each estimate with the corresponding budget assumption
+using three parts observation and one part prior. The same break-even
+test then decides whether to spend calls on another comparison. These
+weights are heuristics. Only a completed match can change the winner.
+
+When the winner changes, discard unrelated estimates and retain the
+reversed comparison against the previous incumbent. Estimates expire
+after 256 calls in the settled state of that history. Unseen and expired
+challengers use the budget rule. No measurements are written to disk.
+
 Experimental `OKTIN_SHARED_PREFILL=1` shares packed activation scales and
 biases across compatible resident Q4 QKV and gate/up projections on x86-64
 with AVX-512 VNNI. It uses the direct four-row kernel for up to 128 output
