@@ -2004,13 +2004,42 @@ fn shared_prefill_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("OKTIN_SHARED_PREFILL").as_deref() == Ok("1"))
 }
 
-// Store the four token vectors and their metadata in reduction order.
-// Align every Q8 vector to a cache line, including across group boundaries.
+// Group four token vectors by reduction step. Keep metadata separate so
+// each Q8 vector starts on a cache line without per-group padding.
 #[cfg(target_arch = "x86_64")]
-#[repr(C, align(64))]
-struct ActivationGroup {
+#[repr(align(64))]
+struct PackedQ8 {
     // Native words keep the byte order and allow word-wise zeroization.
     q8: [[u32; Q4_GROUP_SIZE / 4]; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for PackedQ8 {
+    fn drop(&mut self) {
+        oktin_protocol::zeroize_u32(self.q8.as_flattened_mut());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pack_shared_q8(xs: &[PreparedInput], groups: usize) -> Vec<PackedQ8> {
+    let mut packed = Vec::with_capacity(xs.len() / 4 * groups);
+    for tile in xs.as_chunks::<4>().0 {
+        for g in 0..groups {
+            packed.push(PackedQ8 {
+                // Preserve the signed Q8 bit pattern for the second VNNI operand.
+                q8: std::array::from_fn(|j| {
+                    let bytes = &tile[j].prep.q8_eo.as_chunks::<Q4_GROUP_SIZE>().0[g];
+                    let words = bytes.as_chunks::<4>().0;
+                    std::array::from_fn(|k| u32::from_ne_bytes(words[k].map(i8::cast_unsigned)))
+                }),
+            });
+        }
+    }
+    packed
+}
+
+#[cfg(target_arch = "x86_64")]
+struct ActivationGroup {
     scales: [f32; 4],
     bias: [f32; 4],
 }
@@ -2018,7 +2047,6 @@ struct ActivationGroup {
 #[cfg(target_arch = "x86_64")]
 impl Drop for ActivationGroup {
     fn drop(&mut self) {
-        oktin_protocol::zeroize_u32(self.q8.as_flattened_mut());
         oktin_protocol::zeroize_f32(&mut self.scales);
         oktin_protocol::zeroize_f32(&mut self.bias);
     }
@@ -2030,12 +2058,6 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
     for tile in xs.as_chunks::<4>().0 {
         for g in 0..groups {
             packed.push(ActivationGroup {
-                // Preserve the signed Q8 bit pattern for the second VNNI operand.
-                q8: std::array::from_fn(|j| {
-                    let bytes = &tile[j].prep.q8_eo.as_chunks::<Q4_GROUP_SIZE>().0[g];
-                    let words = bytes.as_chunks::<4>().0;
-                    std::array::from_fn(|k| u32::from_ne_bytes(words[k].map(i8::cast_unsigned)))
-                }),
                 scales: std::array::from_fn(|j| tile[j].prep.q8_scales[g]),
                 bias: std::array::from_fn(|j| tile[j].prep.q8_bias[g]),
             });
@@ -2049,14 +2071,16 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
 ///
 /// # Safety
 /// Caller must guarantee AVX-512 VNNI support, `r0 + 3 < m.out_dim`,
-/// `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, valid `m.packed`/`m.scales`, and one packed panel
-/// containing exactly `m.in_dim / Q4_GROUP_SIZE` groups.
+/// `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, valid `m.packed`/`m.scales`, and all 4 inputs
+/// prepared with `q8_eo` for `m.in_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dot_q4_g64_vnni_4x4(
+unsafe fn dot_q4_g64_vnni_4x4<const SHARED: bool>(
     m: &Q4Matrix,
     r0: usize,
+    xs: [&[i8]; 4],
     panel: &[ActivationGroup],
+    shared: &[PackedQ8],
     out: &mut [[f32; 4]; 4],
 ) {
     let ppr = m.in_dim / 2;
@@ -2104,12 +2128,22 @@ unsafe fn dot_q4_g64_vnni_4x4(
         debug_assert_eq!(panel.len(), gpr);
         for (g, group) in panel.iter().enumerate() {
             // Consecutive token tiles reuse the same packed weights.
-            let x64 = [
-                _mm512_loadu_si512(group.q8[0].as_ptr().cast()),
-                _mm512_loadu_si512(group.q8[1].as_ptr().cast()),
-                _mm512_loadu_si512(group.q8[2].as_ptr().cast()),
-                _mm512_loadu_si512(group.q8[3].as_ptr().cast()),
-            ];
+            let x64 = if SHARED {
+                let group = &shared[g];
+                [
+                    _mm512_loadu_si512(group.q8[0].as_ptr().cast()),
+                    _mm512_loadu_si512(group.q8[1].as_ptr().cast()),
+                    _mm512_loadu_si512(group.q8[2].as_ptr().cast()),
+                    _mm512_loadu_si512(group.q8[3].as_ptr().cast()),
+                ]
+            } else {
+                [
+                    _mm512_loadu_si512(xs[0].as_ptr().add(g * 64) as *const __m512i),
+                    _mm512_loadu_si512(xs[1].as_ptr().add(g * 64) as *const __m512i),
+                    _mm512_loadu_si512(xs[2].as_ptr().add(g * 64) as *const __m512i),
+                    _mm512_loadu_si512(xs[3].as_ptr().add(g * 64) as *const __m512i),
+                ]
+            };
             let xsc = _mm_loadu_ps(group.scales.as_ptr());
             let xbs = group.bias;
             let bias = _mm_loadu_ps(xbs.as_ptr());
@@ -2915,6 +2949,7 @@ impl HostWeight {
     fn project_many(xs: &[PreparedInput], projections: &mut [(&Self, &mut [f32])]) {
         #[cfg(target_arch = "x86_64")]
         if xs.len() >= 4
+            && projections.len() > 1
             && shared_prefill_enabled()
             && has_avx512_vnni()
             && let Some((first, _)) = projections.first()
@@ -2923,8 +2958,9 @@ impl HostWeight {
                 .all(|(w, _)| matches!(w, Self::Q4(m) if m.in_dim == first.in_dim()))
         {
             let cache = std::sync::OnceLock::new();
+            let shared = std::sync::OnceLock::new();
             for (w, out) in projections {
-                w.matmul_cached(xs, out, &cache);
+                w.matmul_cached(xs, out, &cache, Some(&shared));
             }
             return;
         }
@@ -2940,6 +2976,8 @@ impl HostWeight {
             out,
             #[cfg(target_arch = "x86_64")]
             &std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            None,
         )
     }
 
@@ -2948,6 +2986,7 @@ impl HostWeight {
         xs: &[PreparedInput],
         out: &mut [f32],
         #[cfg(target_arch = "x86_64")] cache: &std::sync::OnceLock<Vec<ActivationGroup>>,
+        #[cfg(target_arch = "x86_64")] shared: Option<&std::sync::OnceLock<Vec<PackedQ8>>>,
     ) {
         #[derive(Clone, Copy)]
         struct SendMutF32Ptr(*mut f32);
@@ -3015,6 +3054,12 @@ impl HostWeight {
             &[]
         };
 
+        // Pay for the extra copy only when projections can reuse it.
+        #[cfg(target_arch = "x86_64")]
+        let packed = shared
+            .filter(|_| !panels.is_empty())
+            .map(|cache| cache.get_or_init(|| pack_shared_q8(xs, self.in_dim() / Q4_GROUP_SIZE)));
+
         run_in_cpu_pool(|| {
             (0..num_chunks).into_par_iter().for_each(|ci| {
                 let r0 = ci * rows_per_task;
@@ -3040,12 +3085,35 @@ impl HostWeight {
                             let block = ((128 * 1024) / bytes_per_row).clamp(4, 128) & !3;
                             for start in (0..full).step_by(block) {
                                 for (tile, panel) in panels.chunks_exact(groups).enumerate() {
+                                    let inputs = std::array::from_fn(|j| {
+                                        xs[4 * tile + j].prep.q8_eo.as_slice()
+                                    });
+                                    let vectors =
+                                        packed.map(|p| &p[tile * groups..(tile + 1) * groups]);
                                     for row in (start..(start + block).min(full)).step_by(4) {
                                         let mut tmp = [[0.; 4]; 4];
                                         // SAFETY: VNNI and all Q8 lengths checked above.
                                         // Each block contains full four-row tiles only.
                                         unsafe {
-                                            dot_q4_g64_vnni_4x4(m, r0 + row, panel, &mut tmp)
+                                            if let Some(v) = vectors {
+                                                dot_q4_g64_vnni_4x4::<true>(
+                                                    m,
+                                                    r0 + row,
+                                                    inputs,
+                                                    panel,
+                                                    v,
+                                                    &mut tmp,
+                                                )
+                                            } else {
+                                                dot_q4_g64_vnni_4x4::<false>(
+                                                    m,
+                                                    r0 + row,
+                                                    inputs,
+                                                    panel,
+                                                    &[],
+                                                    &mut tmp,
+                                                )
+                                            }
                                         };
                                         for (k, vals) in tmp.iter().enumerate() {
                                             for (c, &v) in vals.iter().enumerate() {
@@ -7230,10 +7298,12 @@ mod v014_arch_tests {
         assert!(pack_panels(&xs[..3], 2).is_empty());
         let groups = pack_panels(&xs, 2);
         assert_eq!(groups.len(), 4);
-        assert_eq!(std::mem::align_of::<ActivationGroup>(), 64);
+        let vectors = pack_shared_q8(&xs, 2);
+        assert_eq!(vectors.len(), 4);
+        assert_eq!(std::mem::align_of::<PackedQ8>(), 64);
         for (i, group) in groups.iter().enumerate() {
             let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
-            for (j, words) in group.q8.iter().enumerate() {
+            for (j, words) in vectors[i].q8.iter().enumerate() {
                 let token = i / 2 * 4 + j;
                 assert_eq!(
                     words.map(u32::to_ne_bytes).as_flattened(),
