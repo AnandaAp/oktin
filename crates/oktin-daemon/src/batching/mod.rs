@@ -23,6 +23,7 @@ use std::sync::{
 struct Queue {
     pending: VecDeque<Job>,
     stopped: bool,
+    revoke_snapshots: bool,
     trim: Vec<Trim>,
 }
 
@@ -286,6 +287,17 @@ impl BatchService {
         });
         self.inbox.wake.notify_one();
         Ok(Stream { output, cancel })
+    }
+
+    /// The owner acknowledges only after its last I/O and after dropping
+    /// the cache. An owner that shuts down releases the trim waiter on drop.
+    pub(crate) fn revoke_snapshots(&self) {
+        self.inbox
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_snapshots = true;
+        self.request_trim().wait();
     }
 
     pub(crate) fn request_trim(&self) -> Arc<OnceLock<usize>> {
