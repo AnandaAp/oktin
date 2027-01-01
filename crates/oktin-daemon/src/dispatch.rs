@@ -376,6 +376,8 @@ pub(crate) fn dispatch_request(
                 ZeroizeU32Guard(token_ids, state.zdr.mode != ZdrMode::Standard)
             };
             let token_ids: &[u32] = &_token_ids_guard;
+            let mut continuous_guard =
+                state.admit_continuous_seq(token_ids.len(), effective_max_tokens);
 
             if let Some(loader) = &state.model {
                 // On macOS, pthread QoS is per-thread; apply active governor QoS on this
@@ -657,6 +659,7 @@ pub(crate) fn dispatch_request(
                                         stop_reason: "completed".to_string(),
                                     },
                                 );
+                                continuous_guard.mark_completed();
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_done(
@@ -742,6 +745,7 @@ pub(crate) fn dispatch_request(
                                     write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
                             } else {
                                 let _ = emitter.flush(writer, &req.id);
+                                continuous_guard.mark_completed();
                                 let _ = write_ndjson_line(
                                     writer,
                                     &format_done(
@@ -998,6 +1002,7 @@ pub(crate) fn dispatch_request(
                         if !ResidentPrefixBridge::is_enabled(&state.zdr) {
                             ce.clear_kv();
                         }
+                        continuous_guard.mark_completed();
                         let _ = write_ndjson_line(
                             writer,
                             &format_done(
@@ -1063,6 +1068,7 @@ pub(crate) fn dispatch_request(
                 match stream_res {
                     Ok((cached_tokens, _new_prefill, output_tokens)) => {
                         let _ = emitter.flush(writer, &req.id);
+                        continuous_guard.mark_completed();
                         let _ = write_ndjson_line(
                             writer,
                             &format_done(
