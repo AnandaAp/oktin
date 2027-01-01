@@ -242,7 +242,9 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
     fn checkpoint_cancelled(&mut self, i: usize) {
         let Some(cache) = &self.snapshots else { return };
         let job = &mut self.active[i];
-        if job.table.total_tokens >= job.prompt_len || job.finished.is_some() {
+        if job.table.total_tokens > job.prompt_len
+            || !matches!(job.finished, None | Some(End::Cancelled))
+        {
             return;
         }
         let flag = Arc::downgrade(&job.cancel);

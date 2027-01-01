@@ -5,6 +5,7 @@ struct Probe {
     seen: Vec<Vec<u32>>,
     cleared: Vec<usize>,
     fail: bool,
+    cancel_during_forward: Option<Arc<AtomicBool>>,
 }
 impl KvTransfer for Probe {
     fn kv_layout(&self) -> Result<String, String> {
@@ -27,6 +28,9 @@ impl PagedBackend for Probe {
     fn forward_batch(&mut self, batch: &PagedBatch) -> Result<Vec<Vec<f32>>, String> {
         batch.validate(512, 16)?;
         self.seen.push(batch.tokens.clone());
+        if let Some(flag) = self.cancel_during_forward.take() {
+            flag.store(true, Ordering::Release);
+        }
         if self.fail {
             return Err("probe error".into());
         }
@@ -554,5 +558,21 @@ fn only_explicit_cancellation_saves_complete_evaluated_pages() {
             explicit.then_some((2, 8))
         );
     }
+    // The final prompt step can finish after the cancellation request.
+    let prompt = [4; 3];
+    let stream = submit(&svc, &prompt, 1);
+    svc.request_checkpoint(&stream.cancel);
+    runner.backend.cancel_during_forward = Some(Arc::clone(&stream.cancel));
+    runner.step().unwrap();
+    assert!(matches!(stream.output.recv(), Err(End::Cancelled)));
+    assert_eq!(
+        runner
+            .snapshots
+            .as_ref()
+            .unwrap()
+            .lookup(&prompt)
+            .map(|p| p.0),
+        Some(2)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
