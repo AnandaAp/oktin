@@ -920,6 +920,64 @@ unsafe fn fast_exp_softmax_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x
     _mm256_andnot_ps(flush_zero, _mm256_mul_ps(p, pow2n))
 }
 
+/// Accumulate one tile of values in 64-channel blocks, preserving the
+/// key order and skipping masked values even if they contain NaNs.
+///
+/// # Safety
+/// Caller must guarantee AVX2 and FMA support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_v_tile(out: &mut [f32], values: &[u16], weights: &[f32]) {
+    use std::arch::x86_64::*;
+    let hd = out.len();
+    debug_assert!(hd.is_multiple_of(64) && hd != 0);
+    debug_assert_eq!(values.len(), weights.len() * hd);
+    for (i, dst) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+        // SAFETY: each load and store stays inside a 64-element array.
+        unsafe {
+            macro_rules! load {
+                ($offset:literal) => {
+                    _mm256_loadu_ps(dst.as_ptr().add($offset))
+                };
+            }
+            let (mut a, mut b, mut c, mut d) = (load!(0), load!(8), load!(16), load!(24));
+            let (mut e, mut f, mut g, mut h) = (load!(32), load!(40), load!(48), load!(56));
+            for (row, &w) in values.chunks_exact(hd).zip(weights) {
+                if w > 0.0 {
+                    let v = &row.as_chunks::<64>().0[i];
+                    let scale = _mm256_set1_ps(w);
+                    macro_rules! update {
+                        ($acc:ident,$offset:literal) => {{
+                            let x = _mm_loadu_si128(v.as_ptr().add($offset).cast());
+                            let x = _mm256_castsi256_ps(_mm256_slli_epi32(
+                                _mm256_cvtepu16_epi32(x),
+                                16,
+                            ));
+                            $acc = _mm256_fmadd_ps(scale, x, $acc);
+                        }};
+                    }
+                    update!(a, 0);
+                    update!(b, 8);
+                    update!(c, 16);
+                    update!(d, 24);
+                    update!(e, 32);
+                    update!(f, 40);
+                    update!(g, 48);
+                    update!(h, 56);
+                }
+            }
+            for (chunk, x) in dst
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([a, b, c, d, e, f, g, h])
+            {
+                _mm256_storeu_ps(chunk.as_mut_ptr(), x);
+            }
+        }
+    }
+}
+
 /// # Safety
 /// Caller must guarantee AVX2+FMA support and `group <= 16`.
 #[cfg(target_arch = "x86_64")]
@@ -1012,6 +1070,19 @@ unsafe fn attn_gqa_group_avx2(
                 let w1 = fast_exp_softmax_ps_avx2(s1);
                 _mm256_storeu_ps(weights.as_mut_ptr(), w0);
                 _mm256_storeu_ps(weights.as_mut_ptr().add(8), w1);
+            }
+            if matches!(hd, 64 | 128) && len >= 4 {
+                for &w in &weights[..len] {
+                    if w > 0.0 {
+                        sum_exp[gi] += w;
+                    }
+                }
+                let values = &vcol[p_base * hd..(p_base + len) * hd];
+                // SAFETY: this function already requires AVX2 and FMA.
+                unsafe {
+                    accumulate_v_tile(out_h, values, &weights[..len]);
+                }
+                continue;
             }
             for (k, &w) in weights.iter().take(len).enumerate() {
                 if w > 0.0 {
@@ -1520,6 +1591,46 @@ unsafe fn dot_q4_g64_avx2_q8(
             bias_acc += sw * xb;
         }
         hsum_avx2_ps(acc) + bias_acc
+    }
+}
+
+// Independent tokens can run on the existing CPU pool. Keep the indexed
+// collection ordered because the down projection consumes rows in prompt order.
+fn prepare_ffn_inputs(
+    gate: &[f32],
+    up: &[f32],
+    id: usize,
+    use_gelu: bool,
+    need_down_prep: bool,
+) -> Vec<PreparedInput> {
+    let prepare = |(g, u): (&[f32], &[f32])| {
+        PreparedInput::new_for(
+            g.iter()
+                .zip(u)
+                .map(|(&g, &u)| {
+                    let a = if use_gelu {
+                        gelu_tanh(g)
+                    } else {
+                        g / (1.0 + (-g).exp())
+                    };
+                    a * u
+                })
+                .collect(),
+            need_down_prep,
+        )
+    };
+    if gate.len() >= 65536 && gate.len() / id >= 8 && cpu_threads() > 1 {
+        run_in_cpu_pool(|| {
+            gate.par_chunks_exact(id)
+                .zip(up.par_chunks_exact(id))
+                .map(prepare)
+                .collect()
+        })
+    } else {
+        gate.chunks_exact(id)
+            .zip(up.chunks_exact(id))
+            .map(prepare)
+            .collect()
     }
 }
 
@@ -5253,26 +5364,7 @@ impl CpuLayer {
                 &post,
                 &mut [(&self.gate_w, &mut gate), (&self.up_w, &mut up)],
             );
-            let act: Vec<PreparedInput> = gate
-                .chunks_exact(id)
-                .zip(up.chunks_exact(id))
-                .map(|(g, u)| {
-                    PreparedInput::new_for(
-                        g.iter()
-                            .zip(u)
-                            .map(|(&g, &u)| {
-                                let a = if use_gelu {
-                                    gelu_tanh(g)
-                                } else {
-                                    g / (1.0 + (-g).exp())
-                                };
-                                a * u
-                            })
-                            .collect(),
-                        need_down_prep,
-                    )
-                })
-                .collect();
+            let act = prepare_ffn_inputs(&gate, &up, id, use_gelu, need_down_prep);
             self.down_w.matmul(&act, &mut proj);
         }
         if let Some(ref pfn) = self.post_ffn_norm {
