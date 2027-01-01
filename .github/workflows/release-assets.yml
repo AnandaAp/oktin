@@ -263,13 +263,17 @@ jobs:
           cuda: "12.9.0"
           method: "network"
           sub-packages: '["nvcc", "cudart"]'
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
       - name: Build Windows CUDA sm_61 release binary
         shell: pwsh
         env:
           OKTIN_VERSION: ${{ github.event.release.tag_name || github.event.inputs.tag }}
         run: |
           cargo build --release --locked -p oktin-daemon --features cuda --bin oktin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p oktin-edge --bin oktin-edge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package archive (Windows CUDA 12.9 sm_61)
         shell: pwsh
         run: |
