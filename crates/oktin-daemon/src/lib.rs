@@ -545,6 +545,12 @@ impl DaemonState {
     }
 
     pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
+        if !ResidentPrefixBridge::is_enabled(&zdr) || !zdr.allow_kv_spill {
+            self.snapshots.take();
+            if let Some(service) = self.batching.get() {
+                service.revoke_snapshots();
+            }
+        }
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
         }

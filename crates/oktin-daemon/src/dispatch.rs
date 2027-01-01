@@ -791,6 +791,8 @@ pub(crate) fn dispatch_request(
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
                     let prefill = if cfg!(feature = "kv-ssd")
+                        && state.zdr.allow_kv_spill
+                        && ResidentPrefixBridge::is_enabled(&state.zdr)
                         && let Some(cache) = state.snapshots.get()
                     {
                         cache.prefill(be.as_mut(), token_ids)

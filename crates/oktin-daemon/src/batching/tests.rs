@@ -408,3 +408,37 @@ fn losing_the_owner_rejects_new_work_and_flushes_waiters() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg(feature = "kv-ssd")]
+fn revoking_persistence_stops_publication_before_returning() {
+    use oktin_protocol::{ZdrMode, ZdrPolicy};
+    let dir = std::env::temp_dir().join(format!(
+        "oktin-revoke-{}-{}",
+        std::process::id(),
+        oktin_kv::process_boot_nonce()
+    ));
+    let options = SnapshotConfig {
+        directory: dir.clone(),
+        scope: "test".into(),
+        fingerprint: [1; 32],
+        warm_bytes: 4096,
+        quota_bytes: 1 << 20,
+    };
+    let standard = ZdrPolicy::from_flags(ZdrMode::Standard, true, false, true, false, false);
+    let svc = BatchService::start(
+        config(),
+        Probe::default(),
+        |_| [0; 4],
+        Some((&options, standard)),
+    )
+    .unwrap();
+    svc.revoke_snapshots();
+    assert_eq!(collect(submit(&svc, &[1, 2, 3], 1)), vec![4]);
+    assert!(
+        std::fs::read_dir(dir.join("oktin-ssd-v1"))
+            .unwrap()
+            .all(|e| e.unwrap().path().extension().is_none())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
