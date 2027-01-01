@@ -110,7 +110,9 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         self.retire()?;
         let previous = self.active.len();
         self.admit();
-        self.restore(previous)?;
+        if cfg!(feature = "kv-ssd") {
+            self.restore(previous)?;
+        }
         if self.active.is_empty() {
             return Ok(());
         }
@@ -121,7 +123,9 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         let result = self.backend.forward_batch(&batch);
         oktin_protocol::zeroize_u32(&mut batch.tokens);
         let logits = result?;
-        self.publish(&batch);
+        if cfg!(feature = "kv-ssd") {
+            self.publish(&batch);
+        }
         self.sample_rows(&batch, logits)?;
         self.retire()?;
         self.update_memory();

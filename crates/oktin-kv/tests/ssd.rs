@@ -200,11 +200,15 @@ fn successful_reads_refresh_eviction_order() {
         .into_iter()
         .find(|p| p != &a_path)
         .unwrap();
-    fs::File::open(&a_path)
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&a_path)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5))
         .unwrap();
-    fs::File::open(&b_path)
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&b_path)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
         .unwrap();

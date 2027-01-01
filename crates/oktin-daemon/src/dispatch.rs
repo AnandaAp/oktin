@@ -787,7 +787,9 @@ pub(crate) fn dispatch_request(
                 {
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
-                    let prefill = if let Some(cache) = state.snapshots.get() {
+                    let prefill = if cfg!(feature = "kv-ssd")
+                        && let Some(cache) = state.snapshots.get()
+                    {
                         cache.prefill(be.as_mut(), token_ids)
                     } else {
                         be.trim();

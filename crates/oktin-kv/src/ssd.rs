@@ -217,6 +217,9 @@ impl SsdCache {
         }
         let mut options = OpenOptions::new();
         options.read(true);
+        // SetFileTime requires a handle with FILE_WRITE_ATTRIBUTES on Windows.
+        #[cfg(windows)]
+        options.write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

@@ -1,5 +1,10 @@
 # Persistent KV prefixes
 
+Build the daemon with `cargo build -p oktin-daemon --release --features kv-ssd`.
+Combine features for an accelerator build, for example `--features cuda,kv-ssd`.
+The SDK transfer API is available independently. The default CLI build
+keeps the existing small CPU binary budget.
+
 Use one private daemon per trust domain. A cache scope identifies **all**
 clients of that daemon across reconnects and restarts. Do not share that socket
 or Edge instance across untrusted tenants. The scope is a label, not a secret.
@@ -58,3 +63,5 @@ transfer fails the affected execution path instead of trusting partial KV.
 The first version writes an aligned prompt snapshot synchronously. Budget for
 temporary host memory proportional to the saved prefix. A warm hit saves
 prefill compute. It does not expand the active context window.
+
+Run the process suite with `cargo test --locked -p oktin-daemon --features kv-ssd --test paged_serving`.

@@ -130,7 +130,21 @@ fn cmd_up(args: &[String]) {
             _ => {}
         }
     }
-    let ssd = cli::ssd::Options::parse(args, zdr).unwrap_or_else(invalid_batch_config);
+    let ssd = if cfg!(feature = "kv-ssd") {
+        cli::ssd::Options::parse(args, zdr).unwrap_or_else(invalid_batch_config)
+    } else {
+        if args.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("--kv-cache-ssd" | "--kv-cache-ssd-mib" | "--kv-cache-scope")
+            )
+        }) {
+            invalid_batch_config::<()>(
+                "SSD snapshots require a build with --features kv-ssd".into(),
+            );
+        }
+        None
+    };
     let batch_options = oktin_daemon::batching::BatchOptions::parse(
         args,
         std::env::var("OKTIN_MAX_CONCURRENT").ok().as_deref(),
@@ -822,7 +836,9 @@ fn cmd_up(args: &[String]) {
             sc.block_size,
             (sc.total_kv_blocks / cfg.max_model_len.div_ceil(sc.block_size)).min(sc.max_num_seqs)
         );
-    } else if let Some(config) = snapshots {
+    } else if cfg!(feature = "kv-ssd")
+        && let Some(config) = snapshots
+    {
         let mut locked = state
             .backend_engine
             .lock()

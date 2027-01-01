@@ -225,6 +225,9 @@ impl BatchService {
         cache: Option<(&SnapshotConfig, oktin_protocol::ZdrPolicy)>,
     ) -> Result<Self, String> {
         let (service, mut runner) = Self::pair(config, backend)?;
+        if !cfg!(feature = "kv-ssd") && cache.is_some() {
+            return Err("rebuild with --features kv-ssd".into());
+        }
         runner.snapshots = cache
             .map(|(options, policy)| {
                 options.bind(policy, &runner.backend, config.scheduler.block_size)

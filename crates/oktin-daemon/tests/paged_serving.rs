@@ -441,6 +441,7 @@ fn real_daemon_mixed_streams_cancel_and_context_limits() {
     );
 }
 
+#[cfg(feature = "kv-ssd")]
 fn cached_turn(client: &mut IpcClient, id: &str, ch: &str) -> (usize, Vec<String>) {
     configure(client, id, 4);
     let prompt = std::iter::repeat_n(ch, 50).collect::<Vec<_>>().join(" ");
@@ -465,6 +466,7 @@ fn cached_turn(client: &mut IpcClient, id: &str, ch: &str) -> (usize, Vec<String
     }
 }
 
+#[cfg(feature = "kv-ssd")]
 #[test]
 fn ssd_restore_survives_process_restart_and_respects_scope() {
     let nonce = SystemTime::now()
