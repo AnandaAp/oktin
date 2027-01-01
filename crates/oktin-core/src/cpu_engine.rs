@@ -2043,13 +2043,15 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
 /// prepared with `q8_eo` for `m.in_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dot_q4_g64_vnni_4x4(
+unsafe fn dot_q4_g64_vnni_4x4<const PAIRED: bool>(
     m: &Q4Matrix,
     r0: usize,
     xs: [&[i8]; 4],
     panel: &[ActivationGroup],
     out: &mut [[f32; 4]; 4],
 ) {
+    // A paired load reads two 32-byte row slots at a time.
+    assert!(!PAIRED || (m.tiled_4row && r0.is_multiple_of(4) && r0 + 3 < m.out_dim));
     let ppr = m.in_dim / 2;
     let gpr = m.in_dim / Q4_GROUP_SIZE;
     debug_assert!(m.in_dim.is_multiple_of(Q4_GROUP_SIZE) && r0 + 3 < m.out_dim);
@@ -2115,10 +2117,21 @@ unsafe fn dot_q4_g64_vnni_4x4(
             macro_rules! row {
                 ($r:literal, $acc:ident) => {{
                     let (pp, sw) = r_ptrs[$r];
-                    let pv = _mm256_loadu_si256(pp.cast());
-                    let lo = _mm256_and_si256(pv, mask0f);
-                    let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
-                    let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                    let w64 = if PAIRED {
+                        // Each aligned tile has two full 64-byte pairs per group.
+                        let pair = _mm512_loadu_si512(r_ptrs[$r & !1].0.cast());
+                        let shifted = if $r % 2 == 0 {
+                            pair
+                        } else {
+                            _mm512_srli_epi16::<4>(pair)
+                        };
+                        _mm512_and_si512(shifted, _mm512_set1_epi8(15))
+                    } else {
+                        let pv = _mm256_loadu_si256(pp.cast());
+                        let lo = _mm256_and_si256(pv, mask0f);
+                        let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                        _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+                    };
                     b[$r] = _mm_add_ps(b[$r], _mm_mul_ps(_mm_set1_ps(sw), bias));
                     // Form all four token scales in one multiply. Repeat the
                     // four lanes across quarters before selecting a token.
@@ -2230,12 +2243,14 @@ unsafe fn dot_q4_g64_vnni(
 /// buffers for `m.in_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dot_q4_g64_vnni_4rows(
+unsafe fn dot_q4_g64_vnni_4rows<const PAIRED: bool>(
     m: &Q4Matrix,
     r0: usize,
     x: PreparedInputRef<'_>,
     out4: &mut [f32; 4],
 ) {
+    // A paired load reads two 32-byte row slots at a time.
+    assert!(!PAIRED || (m.tiled_4row && r0.is_multiple_of(4) && r0 + 3 < m.out_dim));
     let ppr = m.in_dim / 2;
     let gpr = m.in_dim / Q4_GROUP_SIZE;
     debug_assert!(m.in_dim.is_multiple_of(Q4_GROUP_SIZE));
@@ -2268,10 +2283,21 @@ unsafe fn dot_q4_g64_vnni_4rows(
                 let weights = $weights;
                 macro_rules! row {
                     ($r:literal, $acc:ident) => {{
-                        let pv = _mm256_loadu_si256(weights[$r].cast());
-                        let lo = _mm256_and_si256(pv, mask0f);
-                        let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
-                        let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                        let w64 = if PAIRED {
+                            // Each aligned tile has two full 64-byte pairs per group.
+                            let pair = _mm512_loadu_si512(weights[$r & !1].cast());
+                            let shifted = if $r % 2 == 0 {
+                                pair
+                            } else {
+                                _mm512_srli_epi16::<4>(pair)
+                            };
+                            _mm512_and_si512(shifted, _mm512_set1_epi8(15))
+                        } else {
+                            let pv = _mm256_loadu_si256(weights[$r].cast());
+                            let lo = _mm256_and_si256(pv, mask0f);
+                            let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                            _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+                        };
                         let dots = _mm512_dpbusd_epi32(zero, w64, x64);
                         // Repeat the selected two-bit lane index four times.
                         let factor = _mm_shuffle_ps::<{ $r * 0x55 }>(factors, factors);
@@ -2402,6 +2428,52 @@ impl CpuQuantPolicy {
     }
 }
 
+/// In-memory only. Each 64-byte pair holds two rows in low/high
+/// nibbles. Bytes 0..32 are even columns and 32..64 are odd.
+#[cfg(target_arch = "x86_64")]
+pub struct PairedQ4(Q4Matrix);
+
+#[cfg(target_arch = "x86_64")]
+impl PairedQ4 {
+    fn pack(mut m: Q4Matrix) -> Self {
+        for pair in m.packed.as_chunks_mut::<64>().0 {
+            let original = *pair;
+            for k in 0..32 {
+                pair[k] = (original[k] & 15) | (original[k + 32] << 4);
+                pair[k + 32] = (original[k] >> 4) | (original[k + 32] & 0xf0);
+            }
+        }
+        Self(m)
+    }
+
+    // Scalar access and unaligned tails must never interpret this layout
+    // as ordinary interleaved weights. Restore just the requested row.
+    fn row(&self, r: usize) -> Q4Matrix {
+        let m = &self.0;
+        assert!(r < m.out_dim);
+        let groups = m.in_dim / 64;
+        let mut packed = Vec::with_capacity(m.in_dim / 2);
+        let mut scales = Vec::with_capacity(groups);
+        let shift = (r & 1) * 4;
+        for g in 0..groups {
+            let tile = (r / 4) * groups + g;
+            let start = tile * 128 + (r & 2) * 32;
+            let pair = &m.packed[start..start + 64];
+            for k in 0..32 {
+                packed.push(((pair[k] >> shift) & 15) | ((pair[k + 32] >> shift) << 4));
+            }
+            scales.push(m.scales[tile * 4 + r % 4]);
+        }
+        Q4Matrix {
+            packed,
+            scales,
+            tiled_4row: false,
+            in_dim: m.in_dim,
+            out_dim: 1,
+        }
+    }
+}
+
 /// Host-resident weight matrix `[out_dim, in_dim]`.
 pub enum HostWeight {
     Bf16 {
@@ -2410,6 +2482,8 @@ pub enum HostWeight {
         in_dim: usize,
     },
     Q4(Q4Matrix),
+    #[cfg(target_arch = "x86_64")]
+    Paired(PairedQ4),
     Ladder(LadderMatrix),
     /// Native BitNet b1.58 ternary weights (`{-1, 0, +1}`, 2 bits/weight + per-row absmean scale).
     Ternary158 {
@@ -2535,8 +2609,51 @@ impl HostWeight {
         }
     }
 
+    fn prepack_ffn(self, name: &str) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if ["gate_proj.weight", "up_proj.weight", "down_proj.weight"]
+            .iter()
+            .any(|s| name.ends_with(s))
+            && has_avx512_vnni()
+            && std::env::var("OKTIN_Q4_PAIRS").as_deref() == Ok("1")
+        {
+            return self.pair_tiles();
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = name;
+        self
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn pair_tiles(self) -> Self {
+        match self {
+            Self::Q4(m)
+                if m.tiled_4row
+                    && m.out_dim.is_multiple_of(4)
+                    && Self::q4_buffers_valid(&m)
+                    && has_avx512_vnni() =>
+            {
+                Self::Paired(PairedQ4::pack(m))
+            }
+            w => w,
+        }
+    }
+
+    // Only the VNNI dispatch can consume paired tiles.
+    #[cfg(target_arch = "x86_64")]
+    fn vnni_matrix(&self) -> Option<&Q4Matrix> {
+        match self {
+            Self::Q4(m) | Self::Paired(PairedQ4(m)) => Some(m),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn needs_q4_prep(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self, Self::Paired(_)) {
+            return true;
+        }
         matches!(self, Self::Q4(_))
     }
 
@@ -2582,6 +2699,8 @@ impl HostWeight {
     pub fn out_dim(&self) -> usize {
         match self {
             Self::Bf16 { out_dim, .. } => *out_dim,
+            #[cfg(target_arch = "x86_64")]
+            Self::Paired(p) => p.0.out_dim,
             Self::Q4(m) => m.out_dim,
             Self::Ladder(m) => m.out_dim,
             Self::Ternary158 { out_dim, .. } => *out_dim,
@@ -2591,6 +2710,8 @@ impl HostWeight {
     pub fn in_dim(&self) -> usize {
         match self {
             Self::Bf16 { in_dim, .. } => *in_dim,
+            #[cfg(target_arch = "x86_64")]
+            Self::Paired(p) => p.0.in_dim,
             Self::Q4(m) => m.in_dim,
             Self::Ladder(m) => m.in_dim,
             Self::Ternary158 { in_dim, .. } => *in_dim,
@@ -2600,6 +2721,8 @@ impl HostWeight {
     pub fn memory_bytes(&self) -> usize {
         match self {
             Self::Bf16 { data, .. } => data.len(),
+            #[cfg(target_arch = "x86_64")]
+            Self::Paired(p) => p.0.memory_bytes(),
             Self::Q4(m) => m.memory_bytes(),
             Self::Ladder(m) => m.memory_bytes(),
             Self::Ternary158 { packed, scales, .. } => packed.len() + scales.len() * 4,
@@ -2609,6 +2732,8 @@ impl HostWeight {
     #[inline]
     fn dot_row(&self, r: usize, x: PreparedInputRef<'_>) -> f32 {
         match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Paired(p) => Self::Q4(p.row(r)).dot_row(0, x),
             Self::Q4(m) => {
                 if !Self::q4_buffers_valid(m) || r >= m.out_dim {
                     return 0.0;
@@ -2721,19 +2846,32 @@ impl HostWeight {
     #[inline]
     fn dot_chunk_1(&self, r0: usize, x: PreparedInputRef<'_>, chunk: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if let Self::Q4(m) = self
+        if let Some(m) = self.vnni_matrix()
             && Self::q4_buffers_valid(m)
         {
             let gpr = m.in_dim / Q4_GROUP_SIZE;
             let has_q8 =
                 x.q8_eo.len() >= m.in_dim && x.q8_scales.len() >= gpr && x.q8_bias.len() >= gpr;
             let n = chunk.len();
+            let paired = matches!(self, Self::Paired(_));
+            if paired && (!has_q8 || !r0.is_multiple_of(4) || !n.is_multiple_of(4)) {
+                for (i, y) in chunk.iter_mut().enumerate() {
+                    *y = self.dot_row(r0 + i, x);
+                }
+                return;
+            }
             if has_q8 && has_avx512_vnni() {
                 let mut i = 0usize;
                 while i + 4 <= n && r0 + i + 3 < m.out_dim {
                     let mut tmp = [0.0f32; 4];
                     // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim`.
-                    unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
+                    unsafe {
+                        if paired {
+                            dot_q4_g64_vnni_4rows::<true>(m, r0 + i, x, &mut tmp)
+                        } else {
+                            dot_q4_g64_vnni_4rows::<false>(m, r0 + i, x, &mut tmp)
+                        }
+                    };
                     chunk[i..i + 4].copy_from_slice(&tmp);
                     i += 4;
                 }
@@ -2841,6 +2979,8 @@ impl HostWeight {
     pub fn row_f32_into(&self, r: usize, out: &mut Vec<f32>) {
         out.clear();
         match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Paired(p) => p.row(r).dequant_row_into(0, out),
             Self::Q4(m) => {
                 m.dequant_row_into(r, out);
             }
@@ -2911,7 +3051,7 @@ impl HostWeight {
             && let Some((first, _)) = projections.first()
             && projections
                 .iter()
-                .all(|(w, _)| matches!(w, Self::Q4(m) if m.in_dim == first.in_dim()))
+                .all(|(w, _)| w.vnni_matrix().is_some_and(|m| m.in_dim == first.in_dim()))
         {
             let cache = std::sync::OnceLock::new();
             for (w, out) in projections {
@@ -2963,7 +3103,7 @@ impl HostWeight {
         let out_ptr = SendMutF32Ptr(out.as_mut_ptr());
 
         #[cfg(target_arch = "x86_64")]
-        let (vnni, avx2) = if let Self::Q4(m) = self {
+        let (vnni, avx2) = if let Some(m) = self.vnni_matrix() {
             let gpr = m.in_dim / Q4_GROUP_SIZE;
             let all_q8 = xs.iter().all(|x| {
                 let r = x.as_ref();
@@ -2998,7 +3138,7 @@ impl HostWeight {
             && od >= 4
             && (od > 128 || !shared_prefill_enabled() || cache.get().is_some())
             && t >= 4
-            && let Self::Q4(m) = self
+            && let Some(m) = self.vnni_matrix()
             && Self::q4_buffers_valid(m)
         {
             cache.get_or_init(|| pack_panels(xs, m.in_dim / Q4_GROUP_SIZE))
@@ -3019,9 +3159,10 @@ impl HostWeight {
                 let mut i = 0usize;
 
                 #[cfg(target_arch = "x86_64")]
-                if let Self::Q4(m) = self
+                if let Some(m) = self.vnni_matrix()
                     && Self::q4_buffers_valid(m)
                 {
+                    let paired = matches!(self, Self::Paired(_));
                     if vnni {
                         if !panels.is_empty() {
                             let groups = m.in_dim / Q4_GROUP_SIZE;
@@ -3039,13 +3180,23 @@ impl HostWeight {
                                         // SAFETY: VNNI and all Q8 lengths checked above.
                                         // Each block contains full four-row tiles only.
                                         unsafe {
-                                            dot_q4_g64_vnni_4x4(
-                                                m,
-                                                r0 + row,
-                                                inputs,
-                                                panel,
-                                                &mut tmp,
-                                            )
+                                            if paired {
+                                                dot_q4_g64_vnni_4x4::<true>(
+                                                    m,
+                                                    r0 + row,
+                                                    inputs,
+                                                    panel,
+                                                    &mut tmp,
+                                                )
+                                            } else {
+                                                dot_q4_g64_vnni_4x4::<false>(
+                                                    m,
+                                                    r0 + row,
+                                                    inputs,
+                                                    panel,
+                                                    &mut tmp,
+                                                )
+                                            }
                                         };
                                         for (k, vals) in tmp.iter().enumerate() {
                                             for (c, &v) in vals.iter().enumerate() {
@@ -3062,7 +3213,21 @@ impl HostWeight {
                                 let mut tmp4 = [0.0f32; 4];
                                 // SAFETY: AVX-512 VNNI and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
                                 unsafe {
-                                    dot_q4_g64_vnni_4rows(m, r0 + i, xs[j].as_ref(), &mut tmp4)
+                                    if paired {
+                                        dot_q4_g64_vnni_4rows::<true>(
+                                            m,
+                                            r0 + i,
+                                            xs[j].as_ref(),
+                                            &mut tmp4,
+                                        )
+                                    } else {
+                                        dot_q4_g64_vnni_4rows::<false>(
+                                            m,
+                                            r0 + i,
+                                            xs[j].as_ref(),
+                                            &mut tmp4,
+                                        )
+                                    }
                                 };
                                 for (k, &v) in tmp4.iter().enumerate() {
                                     write_out(j, r0 + i + k, v);
@@ -4149,7 +4314,7 @@ impl CpuLayer {
                         lt.cache_hits += 1;
                     }
                     cache.advise_dont_need(&name);
-                    return Ok(HostWeight::Q4(m));
+                    return Ok(HostWeight::Q4(m).prepack_ffn(&name));
                 }
                 let mut lt = local_timings.borrow_mut();
                 lt.mmap_read += hit_elapsed;
@@ -4179,6 +4344,7 @@ impl CpuLayer {
                 local_timings.borrow_mut().cache_write += t_cw.elapsed();
             }
             w.repack_q4_4row_tiles();
+            let w = w.prepack_ffn(&name);
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             Ok(w)
         };
@@ -7172,6 +7338,78 @@ mod v014_arch_tests {
                     "batch5 matmul mismatch at j={j} r={r}: batch={a} single={b}"
                 );
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn paired_q4_roundtrips_every_nibble_and_group() {
+        let m = Q4Matrix {
+            in_dim: 192,
+            out_dim: 8,
+            tiled_4row: true,
+            packed: (0..768)
+                .map(|i| ((i * 71 + i / 32 * 29) % 256) as u8)
+                .collect(),
+            scales: (1..=24).map(|i| i as f32 / 16.).collect(),
+        };
+        let bytes = m.memory_bytes();
+        let p = PairedQ4::pack(m.clone());
+        assert_eq!(p.0.memory_bytes(), bytes);
+        for r in 0..8 {
+            let row = p.row(r);
+            for g in 0..3 {
+                let idx = ((r / 4) * 3 + g) * 4 + r % 4;
+                assert_eq!(&row.packed[g * 32..][..32], &m.packed[idx * 32..][..32]);
+                assert_eq!(row.scales[g], m.scales[idx]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn paired_q4_matches_legacy_tiles_bitwise() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        for (id, od) in [(64, 4), (192, 131), (896, 132), (2048, 256), (6144, 136)] {
+            let raw: Vec<_> = (0..od * id)
+                .flat_map(|i| f32_to_bf16_bits(((i * 37 % 113) as f32 - 56.) / 47.).to_le_bytes())
+                .collect();
+            let mut m = Q4Matrix::from_bf16_bytes(&raw, od, id).unwrap();
+            assert!(matches!(
+                HostWeight::Q4(m.clone()).pair_tiles(),
+                HostWeight::Q4(_)
+            ));
+            m.repack_4row_tiles();
+            let plain = HostWeight::Q4(m.clone());
+            let paired = HostWeight::Q4(m).pair_tiles();
+            assert_eq!(matches!(paired, HostWeight::Paired(_)), od % 4 == 0);
+            assert_eq!(plain.memory_bytes(), paired.memory_bytes());
+            let xs: Vec<_> = (0..9)
+                .map(|j| {
+                    PreparedInput::new(
+                        (0..id)
+                            .map(|i| (i * 17 % 73) as f32 * j as f32 - 9.)
+                            .collect(),
+                    )
+                })
+                .collect();
+            for n in [1, 3, 4, 9] {
+                let mut a = vec![0.; od * n];
+                let mut b = vec![f32::NAN; od * n];
+                plain.matmul(&xs[..n], &mut a);
+                paired.matmul(&xs[..n], &mut b);
+                assert!(a.iter().zip(b).all(|(v, w)| v.to_bits() == w.to_bits()));
+            }
+            let mut a = vec![0.; od - 1];
+            let mut b = a.clone();
+            plain.dot_chunk_1(1, xs[1].as_ref(), &mut a);
+            paired.dot_chunk_1(1, xs[1].as_ref(), &mut b);
+            assert_eq!(a, b);
+            plain.row_f32_into(od - 1, &mut a);
+            paired.row_f32_into(od - 1, &mut b);
+            assert_eq!(a, b);
         }
     }
 

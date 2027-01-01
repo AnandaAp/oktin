@@ -251,6 +251,7 @@ impl CpuResidentEngine {
             let t_q = std::time::Instant::now();
             let mut w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
             w.repack_q4_4row_tiles();
+            let w = w.prepack_ffn(name);
             timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(w)
