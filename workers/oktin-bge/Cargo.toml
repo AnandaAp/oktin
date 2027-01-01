@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "oktin-bge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+cuda = []
+
+[dependencies]
+oktin-loader = { path = "../../crates/oktin-loader" }
+tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
+oktin-ipc = { path = "../../crates/oktin-ipc" }
+serde_json = "1"
+base64 = "=0.22.1"
+
+[[bin]]
+name = "oktin-bge"
+path = "src/main.rs"
+required-features = ["cuda"]

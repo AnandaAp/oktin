@@ -55,7 +55,7 @@ pub(crate) fn cmd_doctor() {
     );
     let cpu_pool_threads = oktin_core::cpu_engine::cpu_threads();
     println!(
-        "[✓] CPU Logical Cores  : {} (thread budget: {}, cpu pool: {})",
+        "[✓] CPU Logical Cores  : {} (policy budget: {}, cpu pool: {})",
         profile.logical_cores, profile.budget.thread_budget, cpu_pool_threads
     );
     println!(

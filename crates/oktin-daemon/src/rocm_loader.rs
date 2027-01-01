@@ -64,6 +64,7 @@ fn read_tensor_f32(
             ));
         }
     };
+    let _ = loader.advise_tensor(name, oktin_loader::AdviceHint::DontNeed);
     Ok((out, shape))
 }
 
@@ -163,6 +164,15 @@ fn quantize_and_upload_q4(
     name: &str,
 ) -> Result<RocmResidentWeight, String> {
     let (data, shape) = read_tensor_f32(loader, name)?;
+    upload_owned_q4(name, &data, &shape)
+}
+
+#[cfg(feature = "rocm")]
+fn upload_owned_q4(
+    name: &str,
+    data: &[f32],
+    shape: &[usize],
+) -> Result<RocmResidentWeight, String> {
     if shape.len() != 2 {
         return Err(format!(
             "expected 2D tensor for '{name}', got shape {shape:?}"
@@ -170,7 +180,7 @@ fn quantize_and_upload_q4(
     }
     let out_dim = shape[0];
     let in_dim = shape[1];
-    let (packed, scales) = pack_q4_g64_f32(&data, out_dim, in_dim, name)?;
+    let (packed, scales) = pack_q4_g64_f32(data, out_dim, in_dim, name)?;
     RocmResidentWeight::upload(&packed, &scales, out_dim, in_dim)
         .map_err(|e| format!("ROCm upload failed for '{name}': {e}"))
 }
@@ -231,16 +241,20 @@ pub fn load_rocm_model(loader: &dyn ModelFormatLoader) -> Result<RocmTransformer
 
     let final_norm_vec = read_tensor_f32(loader, "model.norm.weight")?.0;
     let final_norm = upload_vec_checked(&final_norm_vec, hidden, "model.norm.weight")?;
-    let lm_head_name = if loader
+    let lm_head = if loader
         .tensor_entries()
         .iter()
         .any(|e| e.name == "lm_head.weight")
     {
-        "lm_head.weight"
+        drop(embed_flat);
+        quantize_and_upload_q4(loader, "lm_head.weight")?
     } else {
-        "model.embed_tokens.weight"
+        // A tied head shares the embedding. Reuse its decoded data instead of
+        // faulting the entire embedding back into the file cache.
+        let head = upload_owned_q4("model.embed_tokens.weight", &embed_flat, &embed_shape)?;
+        drop(embed_flat);
+        head
     };
-    let lm_head = quantize_and_upload_q4(loader, lm_head_name)?;
 
     let (layer_count, num_heads, num_kv_heads, head_dim, rms_eps, rope_theta) =
         resolve_rocm_dims(meta, hidden);

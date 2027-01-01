@@ -265,6 +265,7 @@ pub fn cmd_bench(
         &str,
         &str,
         Option<usize>,
+        &super::speculative::Speculation,
     ) -> Result<IpcClient, String>,
 ) {
     let socket_path = parse_flag_value(args, "--socket")
@@ -280,6 +281,10 @@ pub fn cmd_bench(
         std::process::exit(1);
     };
     let bench_value_flags = [
+        "--speculative",
+        "--speculative-k",
+        "--draft-model",
+        "--ctx",
         "--model",
         "--device",
         "--quant",
@@ -290,6 +295,7 @@ pub fn cmd_bench(
         "--prompt",
         "--socket",
     ];
+    let speculation = super::speculative::Speculation::from_args(args, &bench_value_flags);
     let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &bench_value_flags) {
         Ok(c) => c,
         Err(msg) => {
@@ -428,6 +434,7 @@ pub fn cmd_bench(
     }
 
     let mut client = if let Some(c) = existing_client {
+        speculation.reused();
         c
     } else {
         if show_progress {
@@ -438,7 +445,14 @@ pub fn cmd_bench(
             };
             eprintln!("Benchmarking {model} ({device}, {quant}, {mode_desc}) — starting daemon...");
         }
-        match ensure_daemon(&socket_path, &model, device_norm, &quant, explicit_ctx) {
+        match ensure_daemon(
+            &socket_path,
+            &model,
+            device_norm,
+            &quant,
+            explicit_ctx,
+            &speculation,
+        ) {
             Ok(c) => c,
             Err(err) => {
                 oktin_protocol::oktin_log!(

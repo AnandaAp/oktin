@@ -313,7 +313,7 @@ fn detect_config_capabilities(cfg: &JsonValue) -> Result<DetectedCapabilities, L
 
 #[derive(Debug)]
 pub struct SafeTensorsLoader {
-    shards: Vec<ShardMap>,
+    shards: Vec<WeightMap>,
     metadata: ModelMetadata,
     entries: Vec<TensorEntry>,
     /// Maps tensor name -> (shard_idx, entry_idx)
@@ -322,10 +322,18 @@ pub struct SafeTensorsLoader {
 
 impl SafeTensorsLoader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, LoaderError> {
-        let path = path.as_ref();
+        Self::open_impl(path.as_ref(), false)
+    }
+
+    /// Only for the multimodal runner that handles the visual tower and M-RoPE.
+    pub fn open_qwen3_vl(path: &Path) -> Result<Self, LoaderError> {
+        Self::open_impl(path, true)
+    }
+
+    fn open_impl(path: &Path, vl: bool) -> Result<Self, LoaderError> {
         let format = detect_format(path);
         match format {
-            ModelFormat::SafeTensors => Self::open_shards(&[path.to_path_buf()], format),
+            ModelFormat::SafeTensors => Self::open_shards(&[path.to_path_buf()], format, vl),
             ModelFormat::SafeTensorsSharded => {
                 let text = fs::read_to_string(path)?;
                 let root = parse_json(&text).map_err(LoaderError::InvalidFormat)?;
@@ -362,7 +370,7 @@ impl SafeTensorsLoader {
                         "no shard files found in weight_map".to_string(),
                     ));
                 }
-                Self::open_shards(&shard_paths, format)
+                Self::open_shards(&shard_paths, format, vl)
             }
             _ => Err(LoaderError::InvalidFormat(format!(
                 "unsupported safetensors path: {}",
@@ -371,7 +379,11 @@ impl SafeTensorsLoader {
         }
     }
 
-    fn open_shards(shard_paths: &[PathBuf], format: ModelFormat) -> Result<Self, LoaderError> {
+    fn open_shards(
+        shard_paths: &[PathBuf],
+        format: ModelFormat,
+        vl: bool,
+    ) -> Result<Self, LoaderError> {
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut entries = Vec::new();
         let mut entry_index = HashMap::new();
@@ -417,7 +429,9 @@ impl SafeTensorsLoader {
                 if name == "__metadata__" {
                     continue;
                 }
-                let Some(canonical_name) = canonical_text_tensor_name(name) else {
+                let Some(canonical_name) = canonical_text_tensor_name(name)
+                    .or_else(|| (vl && name.starts_with("model.visual.")).then(|| name.clone()))
+                else {
                     // Vision tower / MTP draft tensors are outside text-only inference scope.
                     continue;
                 };
@@ -526,7 +540,7 @@ impl SafeTensorsLoader {
                 }
             }
 
-            shards.push(ShardMap { mmap });
+            shards.push(WeightMap::new(mmap, file));
         }
 
         let mut metadata = ModelMetadata {
@@ -541,7 +555,14 @@ impl SafeTensorsLoader {
             let config_path = parent.join("config.json");
             if config_path.exists() {
                 let cfg_text = fs::read_to_string(&config_path).map_err(LoaderError::Io)?;
-                let cfg_val = parse_json(&cfg_text).map_err(LoaderError::InvalidFormat)?;
+                let mut cfg_val = parse_json(&cfg_text).map_err(LoaderError::InvalidFormat)?;
+                if vl && let JsonValue::Object(cfg) = &mut cfg_val {
+                    if cfg.get("model_type").and_then(JsonValue::as_str) != Some("qwen3_vl") {
+                        return Err(LoaderError::InvalidFormat("expected Qwen3-VL".into()));
+                    }
+                    // The language tower uses Qwen3 weights. Position indices are supplied by the runner.
+                    cfg.insert("model_type".into(), JsonValue::String("qwen3".into()));
+                }
                 let detected = detect_config_capabilities(&cfg_val)?;
                 if let JsonValue::Object(cfg) = cfg_val {
                     let text_cfg = cfg.get("text_config").and_then(JsonValue::as_object);
@@ -692,6 +713,15 @@ impl SafeTensorsLoader {
             entry_index,
         })
     }
+    fn tensor_location(&self, name: &str) -> Result<(&WeightMap, &TensorEntry), LoaderError> {
+        let &(shard_idx, entry_idx) = self
+            .entry_index
+            .get(name)
+            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+        let shard = &self.shards[shard_idx];
+        let entry = &self.entries[entry_idx];
+        Ok((shard, entry))
+    }
 }
 
 impl ModelFormatLoader for SafeTensorsLoader {
@@ -708,30 +738,20 @@ impl ModelFormatLoader for SafeTensorsLoader {
     }
 
     fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
-        let &(shard_idx, entry_idx) = self
-            .entry_index
-            .get(name)
-            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
-        let shard = &self.shards[shard_idx];
-        let entry = &self.entries[entry_idx];
+        let (shard, entry) = self.tensor_location(name)?;
         let start = entry.data_offset as usize;
         let end = start + entry.byte_len;
         Ok(&shard.mmap[start..end])
     }
 
     fn advise_tensor(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
-        let &(shard_idx, entry_idx) = self
-            .entry_index
-            .get(name)
-            .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
-        let shard = &self.shards[shard_idx];
-        let entry = &self.entries[entry_idx];
-        apply_mmap_advice(
-            &shard.mmap,
-            entry.data_offset as usize,
-            entry.byte_len,
-            hint,
-        )?;
+        let (shard, entry) = self.tensor_location(name)?;
+        shard.advise(entry.data_offset as usize, entry.byte_len, hint)?;
+        Ok(())
+    }
+    fn advise_streaming(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
+        let (shard, entry) = self.tensor_location(name)?;
+        shard.advise_mapping(entry.data_offset as usize, entry.byte_len, hint)?;
         Ok(())
     }
 }
@@ -1058,6 +1078,9 @@ pub fn inspect_model_headers<P: AsRef<Path>>(
     }
 
     let arch = crate::arch::ModelArch::from_model_type(&model_type);
+    if !model_type.is_empty() && !arch.is_supported() {
+        reasons.push(format!("unsupported model_type '{model_type}'"));
+    }
     let has_fused_qkv = tensor_names.iter().any(|n| n.ends_with(".qkv_proj.weight"));
     let has_fused_gate_up = tensor_names
         .iter()
@@ -1294,6 +1317,48 @@ mod tests {
             .expect("advise");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn release_consumed_ranges_across_native_and_sharded_models() {
+        let dir = temp_model_dir("advice");
+        let bytes = vec![0x21; 256 * 1024];
+        let path = dir.join("weights.oktin");
+        let specs = [TensorSpec {
+            name: "w".into(),
+            dtype: TensorDtype::BF16,
+            shape: vec![bytes.len() / 2],
+            data: bytes.clone(),
+            quant_meta: None,
+        }];
+        fs::write(&path, build_oktin_file(2, 1, 16, &specs)).unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        fs::write(
+            &index,
+            r#"{"weight_map":{"w":"a.safetensors","v":"b.safetensors"}}"#,
+        )
+        .unwrap();
+        for (file, key, n) in [("a.safetensors", "w", 0x21), ("b.safetensors", "v", 0x42)] {
+            let header = format!(
+                r#"{{"{key}":{{"dtype":"BF16","shape":[131072],"data_offsets":[0,262144]}}}}"#
+            );
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.resize(out.len() + bytes.len(), n);
+            fs::write(dir.join(file), out).unwrap();
+        }
+        for file in [path, index] {
+            let model = open_model_auto(&file).unwrap();
+            assert_eq!(model.weights_slice("w").unwrap(), bytes);
+            model.advise_streaming("w", AdviceHint::DontNeed).unwrap();
+            assert_eq!(model.weights_slice("w").unwrap(), bytes);
+            model.advise_tensor("w", AdviceHint::DontNeed).unwrap();
+            assert_eq!(model.weights_slice("w").unwrap(), bytes);
+            if model.format() == ModelFormat::SafeTensorsSharded {
+                assert!(model.weights_slice("v").unwrap().iter().all(|&b| b == 0x42));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1588,6 +1653,58 @@ mod tests {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(&payload);
         fs::write(path, &buf).expect("write safetensors");
+    }
+
+    #[test]
+    fn qwen3_vl_keeps_vision_weights_and_normalizes_decoder_names() {
+        let dir = temp_model_dir("qwen3_vl");
+        let path = dir.join("model.safetensors");
+        fs::write(dir.join("config.json"),r#"{"model_type":"qwen3_vl","text_config":{"model_type":"qwen3_vl_text","hidden_size":4096},"vision_config":{}}"#).unwrap();
+        write_named_safetensors(
+            &path,
+            &[
+                ("model.visual.pos_embed.weight", &[1, 2, 3, 4]),
+                ("model.language_model.norm.weight", &[4, 3, 2, 1]),
+            ],
+        );
+        assert_unsupported(&path, &["qwen3_vl"]);
+        let loader = SafeTensorsLoader::open_qwen3_vl(&path).unwrap();
+        assert_eq!(
+            loader
+                .weights_slice("model.visual.pos_embed.weight")
+                .unwrap(),
+            &[1, 2, 3, 4]
+        );
+        assert_eq!(
+            loader.weights_slice("model.norm.weight").unwrap(),
+            &[4, 3, 2, 1]
+        );
+        assert_eq!(loader.metadata().hidden_size, 4096);
+        drop(loader);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inspect_rejects_unknown_arch_even_with_language_model_projections() {
+        let dir = temp_model_dir("inspect_unknown_vl");
+        let path = dir.join("model.safetensors");
+        write_named_safetensors(
+            &path,
+            &[
+                ("language_model.layers.0.self_attn.q_proj.weight", &[0; 4]),
+                ("language_model.layers.0.mlp.gate_proj.weight", &[0; 4]),
+            ],
+        );
+        let cfg = dir.join("config.json");
+        fs::write(&cfg, r#"{"model_type":"qwen3_vl","vision_config":{}}"#).unwrap();
+        assert_unsupported(&path, &["qwen3_vl"]);
+        let info = inspect_model_headers(&path, 2048).unwrap();
+        assert!(!info.supported);
+        assert!(info.reasons.iter().any(|r| r.contains("qwen3_vl")));
+
+        fs::write(&cfg, r#"{"model_type":"qwen3"}"#).unwrap();
+        assert!(inspect_model_headers(&path, 2048).unwrap().supported);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn assert_invalid_config(config: &str, fragments: &[&str]) {

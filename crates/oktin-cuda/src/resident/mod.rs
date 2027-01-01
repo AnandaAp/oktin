@@ -15,6 +15,39 @@ mod kv_store;
 #[cfg(feature = "cuda")]
 mod multi_gpu;
 #[cfg(feature = "cuda")]
+mod visual_graph;
+
+#[cfg(any(test, feature = "cuda"))]
+#[derive(Debug, PartialEq, Eq)]
+struct VisualGraphKey {
+    position: usize,
+    rows: usize,
+    image_start: usize,
+    gh: usize,
+    gw: usize,
+    planes: usize,
+}
+#[cfg(any(test, feature = "cuda"))]
+impl VisualGraphKey {
+    fn new(
+        position: usize,
+        rows: usize,
+        image_start: usize,
+        gh: usize,
+        gw: usize,
+        planes: usize,
+    ) -> Self {
+        Self {
+            position,
+            rows,
+            image_start,
+            gh,
+            gw,
+            planes,
+        }
+    }
+}
+#[cfg(feature = "cuda")]
 mod prefill;
 #[cfg(feature = "cuda")]
 mod speculative;
@@ -39,8 +72,8 @@ use ffi::*;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
-/// Maximum Split-K partitions per query head for FlashDecoding.
-pub const SPLITK_MAX: usize = 16;
+/// Maximum Split-K partitions per query/KV head for FlashDecoding.
+pub const SPLITK_MAX: usize = 64;
 /// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
 pub const SPLITK_MIN_SEQ: usize = 512;
 
@@ -56,11 +89,33 @@ pub fn choose_split_k_min_seq(sm_count: usize, num_heads: usize) -> usize {
 }
 
 /// Pure Split-K partition selector: targets ~4 blocks per SM when `num_heads < 4 * sm_count`
-/// so long-context decode saturates both mid-range (T4 40 SMs) and datacenter (L4 58 SMs) GPUs.
+/// so long-context decode saturates mid-range (T4 40 SMs) and datacenter (L4 58 SMs / A100 108 SMs) GPUs.
 /// Returns `1` (disabled) for unsupported `head_dim` or short `max_seq`.
 pub fn choose_split_k_raw(
     sm_count: usize,
     num_heads: usize,
+    head_dim: usize,
+    max_seq: usize,
+    kv_quant_supported: bool,
+) -> usize {
+    choose_split_k_raw_gqa(
+        sm_count,
+        num_heads,
+        num_heads,
+        head_dim,
+        max_seq,
+        kv_quant_supported,
+    )
+}
+
+/// GQA-aware Split-K partition selector matching `oktin_gqa_attention_kv_*_splitk_g`:
+/// when `gqa_ratio = num_heads / num_kv_heads` is in `2..=8`, the kernel launches
+/// `(num_kv_heads, split_k)` CTAs, so scaling against `num_kv_heads` avoids under-filling
+/// SMs at 4K–14K+ context (e.g. A100 14B and L4 8B both have `num_kv_heads == 8`).
+pub fn choose_split_k_raw_gqa(
+    sm_count: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
     head_dim: usize,
     max_seq: usize,
     kv_quant_supported: bool,
@@ -70,15 +125,22 @@ pub fn choose_split_k_raw(
         || head_dim != 128
         || max_seq < effective_min_seq
         || num_heads == 0
+        || num_kv_heads == 0
         || sm_count == 0
     {
         return 1;
     }
+    let gqa_ratio = num_heads / num_kv_heads;
+    let base_heads = if (2..=8).contains(&gqa_ratio) && num_heads.is_multiple_of(num_kv_heads) {
+        num_kv_heads
+    } else {
+        num_heads
+    };
     let target_blocks = sm_count.saturating_mul(4);
-    if num_heads >= target_blocks {
+    if base_heads >= target_blocks {
         return 1;
     }
-    let raw = target_blocks.div_ceil(num_heads);
+    let raw = target_blocks.div_ceil(base_heads);
     raw.next_power_of_two().clamp(2, SPLITK_MAX)
 }
 
@@ -94,9 +156,10 @@ pub fn choose_split_k(cfg: &ResidentConfig, kv_quant: oktin_protocol::KvMode) ->
     if sm <= 0 {
         return 1;
     }
-    choose_split_k_raw(
+    choose_split_k_raw_gqa(
         sm as usize,
         cfg.num_heads,
+        cfg.num_kv_heads,
         cfg.head_dim,
         cfg.max_seq,
         kv_mode_supports_splitk(kv_quant),
@@ -143,6 +206,9 @@ pub struct ResidentCudaEngine {
     d_argmax_vals: DeviceBuf,
     d_argmax_idxs: DeviceBuf,
     prefill_scratch: Option<PrefillScratch>,
+    ffn_scales: Vec<DeviceBuf>,
+    visual_graphs: visual_graph::VisualGraphs,
+    capture_visual: bool,
     governor_prefill_chunk: usize,
     governor_yield_ms: u64,
     verify_logits: Option<(usize, DeviceBuf)>,
@@ -190,6 +256,7 @@ impl Drop for ResidentCudaEngine {
                 // Ensure no async D2H/H2D DMA into pinned buffers or graphs is in flight before freeing.
                 let _ = oktin_cuda_stream_sync(self.decode_stream);
             }
+            self.visual_graphs.clear();
             if !self.cuda_graph.is_null() || !self.cuda_graph_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
                 self.cuda_graph = std::ptr::null_mut();
@@ -418,6 +485,9 @@ impl ResidentCudaEngine {
             d_x_bias: DeviceBuf::alloc(max_groups * 4)?,
             d_argmax_vals: DeviceBuf::alloc(64 * 4)?,
             d_argmax_idxs: DeviceBuf::alloc(64 * 4)?,
+            ffn_scales: Vec::new(),
+            visual_graphs: Default::default(),
+            capture_visual: std::env::var("OKTIN_VL_PREFILL_GRAPH").as_deref() != Ok("0"),
             prefill_scratch: Some(PrefillScratch::alloc(&cfg, 64.min(cfg.max_seq.max(1)))?),
             governor_prefill_chunk: 0,
             governor_yield_ms: 0,
@@ -482,6 +552,24 @@ impl ResidentCudaEngine {
             return Err(CudaError::KernelError(-3));
         }
         Ok(())
+    }
+
+    /// Snapshot the last completed prefill/decode logits for constrained sampling.
+    pub fn last_logits(&self) -> Result<Vec<f32>, CudaError> {
+        let n = self.d_logits.bytes() / std::mem::size_of::<f32>();
+        let mut logits = vec![0.0f32; n];
+        // The greedy pass synchronizes the selected token before returning.
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                logits.as_mut_ptr().cast(),
+                self.d_logits.as_ptr(),
+                std::mem::size_of_val(logits.as_slice()),
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(logits)
     }
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
@@ -2879,8 +2967,8 @@ mod pr_c_tests {
             assert_eq!(h_ref1, h_sk1, "split_k=1 must delegate with exact parity");
         }
 
-        // 4. Invalid bounds (split_k=0/17, head_dim!=128, null d_k_scales/d_v_scales).
-        for &bad_sk in &[0i32, 17] {
+        // 4. Invalid bounds (split_k=0/SPLITK_MAX+1, head_dim!=128, null d_k_scales/d_v_scales).
+        for &bad_sk in &[0i32, (SPLITK_MAX + 1) as i32] {
             assert_ne!(
                 unsafe {
                     oktin_gqa_attention_kv_k8v4_splitk_g(
@@ -3493,6 +3581,19 @@ mod splitk_policy_tests {
         assert_eq!(choose_split_k_raw(0, 40, 128, 4096, true), 1);
     }
 
+    #[test]
+    fn test_choose_split_k_raw_gqa_policy() {
+        // A100 (108 SMs), Qwen3-14B (40 heads, 8 kv_heads): ceil(432/8)=54 -> next_pow2=64
+        assert_eq!(choose_split_k_raw_gqa(108, 40, 8, 128, 20480, true), 64);
+        // L4 (58 SMs), Qwen3-8B (32 heads, 8 kv_heads): ceil(232/8)=29 -> next_pow2=32
+        assert_eq!(choose_split_k_raw_gqa(58, 32, 8, 128, 20480, true), 32);
+        // T4 (40 SMs), Qwen3-4B (32 heads, 8 kv_heads): ceil(160/8)=20 -> next_pow2=32
+        assert_eq!(choose_split_k_raw_gqa(40, 32, 8, 128, 20480, true), 32);
+        // Non-GQA / high-GQA falls back to num_heads
+        assert_eq!(choose_split_k_raw_gqa(108, 40, 40, 128, 20480, true), 16);
+        assert_eq!(choose_split_k_raw_gqa(108, 40, 0, 128, 20480, true), 1);
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn test_kv_mode_supports_splitk_variants() {
@@ -3504,4 +3605,46 @@ mod splitk_policy_tests {
         assert!(kv_mode_supports_splitk(KvMode::Affine8));
         assert!(kv_mode_supports_splitk(KvMode::Bf16));
     }
+}
+
+/// Keep the final uncached image chunk on the large tensor-core path.
+/// A short cached suffix still uses the normal small-batch dispatch.
+#[cfg(any(feature = "cuda", test))]
+fn visual_batch_len(left: usize, cap: usize) -> usize {
+    if left <= cap || cap < 256 {
+        return left.min(cap);
+    }
+    (left - 128).min(cap) / 64 * 64
+}
+
+#[cfg(test)]
+mod visual_batch_tests {
+    #[test]
+    fn large_image_batches_avoid_a_tiny_final_gemm() {
+        for cap in [256, 512, 768, 1024, 1152] {
+            for length in 1024..=2420 {
+                let mut left = length;
+                while left > 0 {
+                    let n = super::visual_batch_len(left, cap);
+                    assert!((128..=cap).contains(&n));
+                    if n != left {
+                        assert_eq!(n % 64, 0)
+                    }
+                    left -= n;
+                }
+            }
+        }
+        assert_eq!(super::visual_batch_len(23, 512), 23);
+        assert_eq!(super::visual_batch_len(4, 8), 4);
+    }
+}
+
+#[test]
+fn graph_key_separates_grids_positions_and_shape() {
+    let key = VisualGraphKey::new(0, 1152, 4, 39, 52, 101);
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 52, 39, 101));
+    assert_ne!(key, VisualGraphKey::new(1152, 1152, 4, 39, 52, 101));
+    assert_ne!(key, VisualGraphKey::new(0, 1100, 4, 39, 52, 101));
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 39, 52, 202));
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 5, 39, 52, 101));
 }
