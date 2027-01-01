@@ -112,7 +112,7 @@ class RegressionTests(unittest.TestCase):
 
     def test_decode_setting(self):
         self.assertEqual(run.decode_setting("main", 1), {})
-        for value in ("auto", "workload", "multi", "budget", "2"):
+        for value in ("auto", "workload", "multi", "budget", "empirical", "2"):
             self.assertEqual(
                 run.decode_setting(value, 4), {"OKTIN_DECODE_THREADS": value}
             )

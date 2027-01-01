@@ -134,7 +134,11 @@ pub fn cpu_threads() -> usize {
 static DECODE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
-    if matches!(value, Some("auto" | "workload" | "multi" | "budget")) && main_threads >= 2 {
+    if matches!(
+        value,
+        Some("auto" | "workload" | "multi" | "budget" | "empirical")
+    ) && main_threads >= 2
+    {
         return Some(main_threads / 2);
     }
     value?
@@ -150,19 +154,28 @@ enum DecodeMode {
     Workload,
     Multi,
     Budget,
+    Empirical,
 }
 
 static DECODE_MODE: OnceLock<DecodeMode> = OnceLock::new();
 
 pub(super) fn budget_decode() -> bool {
-    DECODE_MODE.get() == Some(&DecodeMode::Budget)
+    matches!(
+        DECODE_MODE.get(),
+        Some(DecodeMode::Budget | DecodeMode::Empirical)
+    )
 }
 
 pub(super) fn workload_decode() -> bool {
     decode_pool().is_some()
         && matches!(
             DECODE_MODE.get(),
-            Some(DecodeMode::Workload | DecodeMode::Multi | DecodeMode::Budget)
+            Some(
+                DecodeMode::Workload
+                    | DecodeMode::Multi
+                    | DecodeMode::Budget
+                    | DecodeMode::Empirical
+            )
         )
 }
 
@@ -171,6 +184,7 @@ fn decode_pool() -> Option<&'static rayon::ThreadPool> {
         .get_or_init(|| {
             let value = std::env::var("OKTIN_DECODE_THREADS").ok();
             DECODE_MODE.get_or_init(|| match value.as_deref() {
+                Some("empirical") => DecodeMode::Empirical,
                 Some("budget") => DecodeMode::Budget,
                 Some("multi") => DecodeMode::Multi,
                 Some("workload") => DecodeMode::Workload,
@@ -240,6 +254,38 @@ fn extra_pools(n: usize) -> &'static [rayon::ThreadPool] {
     })
 }
 
+// Last paired measurement against the current incumbent, in basis points.
+// Each history is local to one engine and KV bucket. No cross-device state.
+#[derive(Clone, Copy, Default)]
+struct ProbeEstimate {
+    savings: i16,
+    mad: u16,
+    ttl: u16,
+}
+
+impl ProbeEstimate {
+    fn new(median: i32, mad: i32) -> Self {
+        Self {
+            savings: median as i16,
+            mad: mad as u16,
+            ttl: 256,
+        }
+    }
+
+    fn permits(self, remaining: usize, probes: usize, prior_cost: u64) -> bool {
+        // Convert savings relative to the slower pool to a ratio relative
+        // to the incumbent. Bound extreme slowdowns at 10 incumbent calls.
+        let score = i64::from(self.savings) - i64::from(self.mad);
+        let gain = score.max(0) as u64;
+        let loss = (-score).clamp(0, 9090) as u64;
+        let cost = 10_000 * loss / (10_000 - loss);
+        // One prior and three measured pairs. The common divisor cancels.
+        let benefit = (remaining.saturating_sub(probes) as u128) * u128::from(1000 + 3 * gain);
+        let expense = (probes / 2) as u128 * u128::from(prior_cost + 3 * cost);
+        benefit > expense
+    }
+}
+
 // Sample each width once for warmup, then alternate the order of three pairs.
 // Keep separate state per engine and stage. Only extended holds time occasional checks.
 #[derive(Default)]
@@ -254,6 +300,7 @@ pub(crate) struct WorkerTuner {
     slow_check: bool,
     incumbent: usize,
     challenger: usize,
+    estimates: [ProbeEstimate; 4],
 }
 
 impl WorkerTuner {
@@ -302,6 +349,9 @@ impl WorkerTuner {
         };
         if decisive || (!self.refreshing && median.abs() > mad) {
             self.smaller = half;
+        }
+        if DECODE_MODE.get() == Some(&DecodeMode::Empirical) && self.incumbent != self.challenger {
+            self.learn_match(median, mad);
         }
         for row in &mut self.times {
             row.sort_unstable();
@@ -408,11 +458,41 @@ impl WorkerTuner {
         }
     }
 
+    fn learn_match(&mut self, median: i32, mad: i32) {
+        if self.smaller {
+            // The challenger won. Only the reverse comparison remains valid.
+            self.estimates = Default::default();
+            self.estimates[self.incumbent] = ProbeEstimate::new(-median, mad);
+        } else {
+            self.estimates[self.challenger] = ProbeEstimate::new(median, mad);
+        }
+    }
+
+    fn permits(
+        &self,
+        idx: usize,
+        remaining: usize,
+        probes: usize,
+        current: usize,
+        other: usize,
+    ) -> bool {
+        let estimate = self.estimates[idx];
+        if estimate.ttl == 0 {
+            return Self::affordable(remaining, probes, current, other);
+        }
+        let penalty = Self::penalty(current, other);
+        estimate.permits(remaining, probes, penalty as u64 * 1000)
+    }
+
+    fn penalty(current: usize, other: usize) -> usize {
+        (10 * current.saturating_sub(other)).div_ceil(other).max(5)
+    }
+
     // Model savings of 10% per post-match forward. Charge each challenger
     // call at least half an incumbent call, or the ideal scaling loss when
     // narrowing. Compare in tenths to avoid rounding near the boundary.
     fn affordable(remaining: usize, probes: usize, current: usize, other: usize) -> bool {
-        let penalty = (10 * current.saturating_sub(other)).div_ceil(other).max(5);
+        let penalty = Self::penalty(current, other);
         remaining.saturating_sub(probes) > probes / 2 * penalty
     }
 
@@ -426,7 +506,12 @@ impl WorkerTuner {
         if rayon::current_thread_index().is_some() {
             return run_in_cpu_pool(f);
         }
-        let budget = DECODE_MODE.get() == Some(&DecodeMode::Budget);
+        let budget = budget_decode();
+        if DECODE_MODE.get() == Some(&DecodeMode::Empirical) && self.step == Self::ORDER.len() {
+            for estimate in &mut self.estimates {
+                estimate.ttl = estimate.ttl.saturating_sub(1);
+            }
+        }
         // A cold request can skip both the sweep and creation of extra pools.
         if budget
             && self.step == 0
@@ -451,7 +536,8 @@ impl WorkerTuner {
         // the unfinished comparison on short requests; keep the incumbent.
         if budget
             && (1..Self::ORDER.len()).contains(&self.step)
-            && !Self::affordable(
+            && !self.permits(
+                self.challenger,
                 remaining.saturating_add(self.step - if self.refreshing { 2 } else { 0 }),
                 if self.refreshing { 6 } else { 8 },
                 pool_at(self.incumbent).current_num_threads(),
@@ -471,7 +557,8 @@ impl WorkerTuner {
                 .take_while(|&idx| refresh_due || idx >= self.challenger)
                 .find(|&idx| {
                     idx != self.incumbent
-                        && Self::affordable(
+                        && self.permits(
+                            idx,
                             remaining,
                             probes,
                             current.current_num_threads(),
@@ -513,7 +600,7 @@ impl WorkerTuner {
         {
             if matches!(
                 DECODE_MODE.get(),
-                Some(DecodeMode::Multi | DecodeMode::Budget)
+                Some(DecodeMode::Multi | DecodeMode::Budget | DecodeMode::Empirical)
             ) && let Some(main) = main_pool()
             {
                 return self.run_multi(main, pool, remaining, f);
@@ -1172,4 +1259,64 @@ fn budget_skips_short_sweeps_and_pauses_interrupted_matches() {
         t.run_remaining(left, cpu_threads);
     }
     assert_eq!(t.step, 8);
+}
+
+#[test]
+fn empirical_gate_accounts_for_gain_noise_and_cost() {
+    let mut t = WorkerTuner {
+        challenger: 1,
+        ..Default::default()
+    };
+    assert!(!t.permits(1, 36, 6, 4, 2));
+    t.learn_match(1000, 0);
+    // (remaining - 6) * 4000 must exceed 30000.
+    assert!(!t.permits(1, 13, 6, 4, 2));
+    assert!(t.permits(1, 14, 6, 4, 2));
+    t.learn_match(1000, 1000);
+    assert!(!t.permits(1, 14, 6, 4, 2));
+    t.learn_match(-5000, 0);
+    assert!(!t.permits(1, 63, 6, 4, 2));
+    assert!(t.permits(2, 63, 6, 4, 3));
+    assert!(t.permits(1, 127, 6, 4, 2));
+    t.learn_match(-9999, 9999);
+    assert!(!t.permits(1, 0, 6, 4, 2));
+    assert!(t.permits(1, usize::MAX, 6, 4, 2));
+}
+
+#[test]
+fn empirical_learning_reverses_and_expires() {
+    const CHILD: &str = "OKTIN_TEST_EMPIRICAL";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("empirical_learning_reverses_and_expires")
+                .env(CHILD, "1")
+                .env("OKTIN_THREADS", "4")
+                .env("OKTIN_DECODE_THREADS", "empirical")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    assert!(automatic_decode() && workload_decode() && budget_decode());
+    let mut t = WorkerTuner::default();
+    t.estimates[3] = ProbeEstimate::new(2000, 0);
+    for ms in [1, 1, 20, 10, 10, 20, 10, 1000] {
+        t.multi_sample(4);
+        t.multi_record(4, std::time::Duration::from_millis(ms));
+    }
+    assert_eq!(t.incumbent, 1);
+    assert_eq!(t.estimates[0].savings, -5000);
+    assert_eq!(t.estimates[0].mad, 0);
+    assert_eq!(t.estimates[3].ttl, 0);
+    assert!(!t.permits(0, 63, 6, 2, 4));
+    assert!(WorkerTuner::default().permits(0, 63, 6, 2, 4));
+    t.step = 8;
+    for _ in 0..255 {
+        assert_eq!(t.run_remaining(1, cpu_threads), 2);
+    }
+    assert_eq!(t.estimates[0].ttl, 1);
+    t.run_remaining(1, cpu_threads);
+    assert!(t.permits(0, 63, 6, 2, 4));
 }
