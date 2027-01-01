@@ -879,7 +879,11 @@ impl CpuResidentEngine {
             if !automatic_decode() {
                 return run_decode(|| self.forward_tokens_inner(tokens, start_pos, true));
             }
-            let bucket = decode_bucket(&self.cfg, start_pos);
+            let bucket = if workload_decode() {
+                decode_bucket(&self.cfg, start_pos)
+            } else {
+                0
+            };
             let mut tuner = std::mem::take(&mut self.decode_tuner[bucket]);
             let result = tuner.run(|| self.forward_tokens_inner(tokens, start_pos, true));
             self.decode_tuner[bucket] = tuner;
@@ -1729,6 +1733,24 @@ mod tests {
 
     #[test]
     fn decode_histories_survive_context_switches() {
+        const CHILD: &str = "OKTIN_TEST_DECODE_HISTORY";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["auto", "workload", "2"] {
+                assert!(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .arg("decode_histories_survive_context_switches")
+                        .env(CHILD, mode)
+                        .env("OKTIN_THREADS", "4")
+                        .env("OKTIN_DECODE_THREADS", mode)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            return;
+        };
+        assert_eq!(automatic_decode(), mode != "2");
+        assert_eq!(workload_decode(), mode == "workload");
         let mut e = decode_fixture_with_ffn(256)();
         let active = usize::from(automatic_decode());
         for (len, counts) in [
@@ -1738,7 +1760,12 @@ mod tests {
         ] {
             e.truncate_kv(0);
             e.generate_stream(&vec![2; len], 2, None, |_| true);
-            assert_eq!(e.decode_tuner.each_ref().map(|t| t.step), counts);
+            let expected = if workload_decode() {
+                counts
+            } else {
+                [counts.iter().sum(), 0]
+            };
+            assert_eq!(e.decode_tuner.each_ref().map(|t| t.step), expected);
         }
     }
 

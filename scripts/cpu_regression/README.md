@@ -98,7 +98,8 @@ python3 scripts/cpu_regression/run.py --baseline HEAD --candidate HEAD \
 ```
 
 Both decode flags default to main (no override). Choose auto to probe
-the half-width pool, or a positive integer smaller than --threads to
+the half-width pool with one history, workload for separate histories by
+relative KV traffic, or a positive integer smaller than --threads to
 request a fixed pool. The runner checks for the environment variable in
 the selected engine source. Verify that the revision implements the chosen
 mode. The JSON worker_overrides field records requests, not the actual

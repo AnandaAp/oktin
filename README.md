@@ -86,13 +86,16 @@ The pools are shared across requests, so concurrent requests can use both pools
 at once. Benchmark on the target machine before enabling the second pool.
 
 Experimental `OKTIN_DECODE_THREADS=auto` compares the main pool with half its
-worker count (rounded down) on each resident engine. Each engine keeps two
+worker count (rounded down) on each resident engine using one timing history.
+
+Experimental `OKTIN_DECODE_THREADS=workload` uses the same pools and keeps two
 independent timing histories. A token uses the second history when estimated
 K+V reads reach 1/32 of a layer’s dense Q4 projection bytes. This experimental
 split uses model dimensions and current position. It ignores scales, sparse
 routing and the output head. Both histories learn from actual latency and
 persist across requests, so crossing the boundary can incur extra calibration.
-Each history warms up both widths, then times
+
+In both modes each history warms up both widths, then times
 two pairs in opposite orders. If the same width cuts latency by at least 20%
 in both pairs, calibration ends after six forwards. Otherwise a third pair
 decides by median latency, with ties favoring the main pool. After 64 more

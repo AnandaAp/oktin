@@ -134,7 +134,7 @@ pub fn cpu_threads() -> usize {
 static DECODE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
-    if value == Some("auto") && main_threads >= 2 {
+    if matches!(value, Some("auto" | "workload")) && main_threads >= 2 {
         return Some(main_threads / 2);
     }
     value?
@@ -143,13 +143,28 @@ fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
         .filter(|&n| n > 0 && n < main_threads)
 }
 
-static AUTO: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy, PartialEq)]
+enum DecodeMode {
+    Fixed,
+    Auto,
+    Workload,
+}
+
+static DECODE_MODE: OnceLock<DecodeMode> = OnceLock::new();
+
+pub(super) fn workload_decode() -> bool {
+    decode_pool().is_some() && DECODE_MODE.get() == Some(&DecodeMode::Workload)
+}
 
 fn decode_pool() -> Option<&'static rayon::ThreadPool> {
     DECODE_POOL
         .get_or_init(|| {
             let value = std::env::var("OKTIN_DECODE_THREADS").ok();
-            AUTO.get_or_init(|| value.as_deref() == Some("auto"));
+            DECODE_MODE.get_or_init(|| match value.as_deref() {
+                Some("workload") => DecodeMode::Workload,
+                Some("auto") => DecodeMode::Auto,
+                _ => DecodeMode::Fixed,
+            });
             let n = decode_width(value.as_deref(), main_pool()?.current_num_threads())?;
             rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
@@ -161,7 +176,7 @@ fn decode_pool() -> Option<&'static rayon::ThreadPool> {
 }
 
 pub(super) fn automatic_decode() -> bool {
-    decode_pool().is_some() && AUTO.get() == Some(&true)
+    decode_pool().is_some() && DECODE_MODE.get() != Some(&DecodeMode::Fixed)
 }
 
 static PREFILL_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
@@ -253,7 +268,8 @@ impl WorkerTuner {
     }
 
     pub(crate) fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
-        if let Some(pool) = decode_pool().filter(|_| AUTO.get() == Some(&true)) {
+        if let Some(pool) = decode_pool().filter(|_| DECODE_MODE.get() != Some(&DecodeMode::Fixed))
+        {
             self.compare(pool, f)
         } else {
             run_decode(f)
@@ -311,6 +327,8 @@ fn worker_tuner_early_exit_and_recheck() {
 
 #[test]
 fn auto_uses_medians_and_keeps_main_on_ties() {
+    assert_eq!(decode_width(Some("workload"), 1), None);
+    assert_eq!(decode_width(Some("workload"), 5), Some(2));
     assert_eq!(decode_width(Some("auto"), 1), None);
     assert_eq!(decode_width(Some("auto"), 5), Some(2));
     for (small, expected) in [(9, true), (10, false), (11, false)] {
