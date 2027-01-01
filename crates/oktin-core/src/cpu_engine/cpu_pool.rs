@@ -213,6 +213,8 @@ pub(crate) struct WorkerTuner {
     smaller: bool,
     settled: usize,
     refreshing: bool,
+    adaptive: bool,
+    extra_hold: usize,
 }
 
 impl WorkerTuner {
@@ -222,7 +224,7 @@ impl WorkerTuner {
 
     fn next_sample(&mut self) -> Option<bool> {
         if self.step == Self::ORDER.len() {
-            if self.settled < Self::HOLD {
+            if self.settled < Self::HOLD + self.extra_hold {
                 self.settled += 1;
                 return None;
             }
@@ -249,10 +251,29 @@ impl WorkerTuner {
                     x < y && 5 * x <= 4 * y
                 })
             };
-            if faster(1, 0) {
-                self.smaller = true;
+            let winner = if faster(1, 0) {
+                Some(true)
             } else if faster(0, 1) {
-                self.smaller = false;
+                Some(false)
+            } else {
+                None
+            };
+            if self.refreshing && self.adaptive {
+                // Extend only after the incumbent wins again and both pools
+                // have repeatable timings. Never use the stale third pair.
+                let stable = self.times.iter().all(|row| {
+                    let a = row[0].as_nanos();
+                    let b = row[1].as_nanos();
+                    a.min(b) > 0 && 10 * a.abs_diff(b) <= a.min(b)
+                });
+                self.extra_hold = if winner == Some(self.smaller) && stable {
+                    (Self::HOLD + 2 * self.extra_hold).min(3 * Self::HOLD)
+                } else {
+                    0
+                };
+            }
+            if let Some(smaller) = winner {
+                self.smaller = smaller;
             } else if !self.refreshing {
                 return;
             }
@@ -270,6 +291,7 @@ impl WorkerTuner {
     pub(crate) fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
         if let Some(pool) = decode_pool().filter(|_| DECODE_MODE.get() != Some(&DecodeMode::Fixed))
         {
+            self.adaptive = workload_decode();
             self.compare(pool, f)
         } else {
             run_decode(f)
@@ -295,6 +317,60 @@ impl WorkerTuner {
             self.record(t.elapsed());
         }
         result
+    }
+}
+
+#[test]
+fn adaptive_hold_is_bounded_and_resets_on_noise_or_reversal() {
+    let mut tuner = WorkerTuner {
+        adaptive: true,
+        ..Default::default()
+    };
+    for ms in [1, 1, 20, 10, 10, 20] {
+        tuner.record(std::time::Duration::from_millis(ms));
+    }
+    for (hold, window, expected) in [
+        (64, [20, 10, 11, 22], true),
+        (128, [20, 10, 10, 20], true),
+        (256, [20, 10, 10, 20], true),
+        (256, [20, 10, 10, 23], true),
+        (64, [20, 10, 10, 20], true),
+        (128, [10, 20, 10, 20], true),
+        (64, [20, 10, 10, 20], true),
+        (128, [10, 20, 20, 10], false),
+        (64, [10, 20, 20, 10], false),
+    ] {
+        for _ in 0..hold {
+            assert_eq!(tuner.next_sample(), None);
+        }
+        for (ms, small) in window.into_iter().zip([false, true, true, false]) {
+            assert_eq!(tuner.next_sample(), Some(small));
+            tuner.record(std::time::Duration::from_millis(ms));
+        }
+        assert_eq!(tuner.smaller, expected);
+    }
+}
+
+#[test]
+fn stable_calibration_reduces_timed_calls_only_for_workload() {
+    for (adaptive, expected) in [(false, 64), (true, 26)] {
+        let mut tuner = WorkerTuner {
+            adaptive,
+            ..Default::default()
+        };
+        let mut timed = 0;
+        for _ in 0..1024 {
+            if let Some(small) = tuner.next_sample() {
+                timed += 1;
+                tuner.record(std::time::Duration::from_millis(if small {
+                    20
+                } else {
+                    10
+                }));
+            }
+        }
+        assert_eq!(timed, expected);
+        assert!(!tuner.smaller);
     }
 }
 

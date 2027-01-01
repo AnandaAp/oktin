@@ -103,6 +103,13 @@ eligible forwards the engine times two fresh pairs and switches only if the
 challenger clears the same 20% threshold twice. No tokens are replayed.
 A single worker or pool creation failure keeps the main path.
 
+Only `workload` extends the gap between probes. When the current pool wins
+both refresh pairs by at least 20% and each pool's slower sample is within
+10% of its faster sample, the gap doubles from 64 to 128, then 256 eligible
+forwards in that history. Any other refresh resets the gap to 64. This
+reduces sampling under steady load but a load change can go undetected
+for up to 256 eligible forwards before the next four-call probe.
+
 Experimental `OKTIN_SHARED_PREFILL=1` shares packed activation scales and
 biases across compatible resident Q4 QKV and gate/up projections on x86-64
 with AVX-512 VNNI. It uses the direct four-row kernel for up to 128 output
