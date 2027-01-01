@@ -13,7 +13,8 @@ pub struct CpuResidentEngine {
     rope: Rope,
     cached_tokens: Vec<u32>,
     logits_scratch: Vec<f32>,
-    decode_tuner: DecodeTuner,
+    decode_tuner: WorkerTuner,
+    prefill_tuner: WorkerTuner,
     decode_scratch: CpuDecodeScratch,
     pub repetition_penalty: f32,
     pub repetition_window: usize,
@@ -381,7 +382,8 @@ impl CpuResidentEngine {
             rope,
             cached_tokens: Vec::new(),
             logits_scratch: Vec::new(),
-            decode_tuner: DecodeTuner::default(),
+            decode_tuner: WorkerTuner::default(),
+            prefill_tuner: WorkerTuner::default(),
             decode_scratch: CpuDecodeScratch::default(),
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
             repetition_window: DEFAULT_REPETITION_WINDOW,
@@ -512,11 +514,15 @@ impl CpuResidentEngine {
     }
 
     pub fn set_governor_hints(&mut self, prefill_chunk: usize, yield_ms: u64) {
-        self.prefill_chunk = if prefill_chunk == 0 {
+        let chunk = if prefill_chunk == 0 {
             PREFILL_CHUNK
         } else {
             prefill_chunk.clamp(8, 256)
         };
+        if chunk != self.prefill_chunk {
+            self.prefill_tuner = WorkerTuner::default();
+            self.prefill_chunk = chunk;
+        }
         self.yield_ms = yield_ms.min(10);
     }
 
@@ -835,6 +841,17 @@ impl CpuResidentEngine {
 
     // A final single-token prompt chunk must not train the decode tuner.
     fn forward_prompt(&mut self, tokens: &[u32], pos: usize, logits: bool) -> u32 {
+        // Compare equal work. The final chunk includes the head and may be shorter.
+        if !logits
+            && tokens.len() == self.prefill_chunk
+            && tokens.len() > 1
+            && let Some(pool) = prefill_candidate()
+        {
+            let mut tuner = std::mem::take(&mut self.prefill_tuner);
+            let result = tuner.compare(pool, || self.forward_tokens_inner(tokens, pos, false));
+            self.prefill_tuner = tuner;
+            return result;
+        }
         if tokens.len() == 1 && logits && automatic_decode() {
             return run_in_cpu_pool(|| self.forward_tokens_inner(tokens, pos, true));
         }
@@ -1662,7 +1679,8 @@ mod tests {
                 repetition_penalty: 1.15,
                 repetition_window: 8,
                 cached_tokens: Vec::new(),
-                decode_tuner: DecodeTuner::default(),
+                decode_tuner: WorkerTuner::default(),
+                prefill_tuner: WorkerTuner::default(),
                 decode_scratch: CpuDecodeScratch::default(),
                 logits_scratch: Vec::new(),
                 prefill_chunk: 8,
@@ -1675,6 +1693,20 @@ mod tests {
                 has_linear_attention: false,
             }
         }
+    }
+
+    #[test]
+    fn prefill_training_excludes_tail_and_resets_on_chunk_change() {
+        let mut e = decode_fixture()();
+        e.prefill_chunk = 2;
+        e.generate_stream(&[2, 3, 4, 5, 6], 1, None, |_| true);
+        assert_eq!(
+            e.prefill_tuner.step,
+            if prefill_candidate().is_some() { 2 } else { 0 }
+        );
+        assert_eq!(e.decode_tuner.step, 0);
+        e.set_governor_hints(16, 0);
+        assert_eq!(e.prefill_tuner.step, 0);
     }
 
     #[test]

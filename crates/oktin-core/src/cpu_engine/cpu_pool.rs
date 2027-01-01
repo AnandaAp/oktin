@@ -164,16 +164,41 @@ pub(super) fn automatic_decode() -> bool {
     decode_pool().is_some() && AUTO.get() == Some(&true)
 }
 
+static PREFILL_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+pub(super) fn prefill_candidate() -> Option<&'static rayon::ThreadPool> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("OKTIN_PREFILL_THREADS").as_deref() == Ok("auto")) {
+        return None;
+    }
+    let width = main_pool()?.current_num_threads() / 2;
+    if width == 0 {
+        return None;
+    }
+    if let Some(pool) = decode_pool().filter(|p| p.current_num_threads() == width) {
+        return Some(pool);
+    }
+    PREFILL_POOL
+        .get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .thread_name(|i| format!("oktin-prefill-{i}"))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 // Sample each width once for warmup, then alternate the order of three pairs.
 // Keep timing local to one model and stop reading the clock after calibration.
 #[derive(Default)]
-pub(crate) struct DecodeTuner {
+pub(crate) struct WorkerTuner {
     pub(super) step: usize,
     times: [[std::time::Duration; 3]; 2],
     smaller: bool,
 }
 
-impl DecodeTuner {
+impl WorkerTuner {
     const ORDER: [bool; 8] = [false, true, false, true, true, false, false, true];
 
     fn record(&mut self, elapsed: std::time::Duration) {
@@ -190,13 +215,25 @@ impl DecodeTuner {
     }
 
     pub(crate) fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
-        if !automatic_decode() || rayon::current_thread_index().is_some() {
-            return run_decode(f);
+        if let Some(pool) = decode_pool().filter(|_| AUTO.get() == Some(&true)) {
+            self.compare(pool, f)
+        } else {
+            run_decode(f)
+        }
+    }
+
+    pub(super) fn compare<R: Send>(
+        &mut self,
+        candidate: &rayon::ThreadPool,
+        f: impl FnOnce() -> R + Send,
+    ) -> R {
+        if rayon::current_thread_index().is_some() {
+            return run_in_cpu_pool(f);
         }
         let sample = Self::ORDER.get(self.step);
         let start = sample.map(|_| std::time::Instant::now());
         let result = if sample.copied().unwrap_or(self.smaller) {
-            run_decode(f)
+            candidate.install(f)
         } else {
             run_in_cpu_pool(f)
         };
@@ -212,7 +249,7 @@ fn auto_uses_medians_and_keeps_main_on_ties() {
     assert_eq!(decode_width(Some("auto"), 1), None);
     assert_eq!(decode_width(Some("auto"), 5), Some(2));
     for (small, expected) in [(9, true), (10, false), (11, false)] {
-        let mut tuner = DecodeTuner::default();
+        let mut tuner = WorkerTuner::default();
         for ms in [0, 100, 10, small, 1000, 10, 1, small] {
             tuner.record(std::time::Duration::from_millis(ms));
         }
@@ -231,6 +268,11 @@ pub(crate) fn run_decode<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
     if let Some(Some(pool)) = DECODE_POOL.get()
+        && pool.current_thread_index().is_some()
+    {
+        return Some(pool);
+    }
+    if let Some(Some(pool)) = PREFILL_POOL.get()
         && pool.current_thread_index().is_some()
     {
         return Some(pool);
@@ -271,7 +313,7 @@ fn auto_calibration_is_bounded_and_skips_nested_work() {
         );
         return;
     }
-    let mut t = DecodeTuner::default();
+    let mut t = WorkerTuner::default();
     assert_eq!(run_in_cpu_pool(|| t.run(cpu_threads)), 4);
     assert_eq!(t.step, 0);
     for width in [4, 2, 4, 2, 2, 4, 4, 2] {
@@ -280,6 +322,46 @@ fn auto_calibration_is_bounded_and_skips_nested_work() {
     let selected = if t.smaller { 2 } else { 4 };
     for _ in 0..10 {
         assert_eq!(t.run(cpu_threads), selected);
+    }
+    assert_eq!(t.step, 8);
+}
+
+#[test]
+fn prefill_selects_half_and_respects_nested_work() {
+    const CHILD: &str = "OKTIN_TEST_PREFILL_POOL";
+    if std::env::var_os(CHILD).is_none() {
+        for (main, decode) in [("1", "auto"), ("4", "2"), ("5", "1"), ("4", "")] {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("prefill_selects_half_and_respects_nested_work")
+                    .env(CHILD, "1")
+                    .env("OKTIN_THREADS", main)
+                    .env("OKTIN_PREFILL_THREADS", "auto")
+                    .env("OKTIN_DECODE_THREADS", decode)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        return;
+    }
+    let n = cpu_threads();
+    if n == 1 {
+        assert!(prefill_candidate().is_none());
+        return;
+    }
+    let pool = prefill_candidate().unwrap();
+    if let Some(other) = decode_pool() {
+        assert_eq!(
+            std::ptr::eq(pool, other),
+            other.current_num_threads() == n / 2
+        );
+    }
+    let mut t = WorkerTuner::default();
+    assert_eq!(run_in_cpu_pool(|| t.compare(pool, cpu_threads)), n);
+    assert_eq!(t.step, 0);
+    for width in [n, n / 2, n, n / 2, n / 2, n, n, n / 2] {
+        assert_eq!(t.compare(pool, || run_in_cpu_pool(cpu_threads)), width);
     }
     assert_eq!(t.step, 8);
 }

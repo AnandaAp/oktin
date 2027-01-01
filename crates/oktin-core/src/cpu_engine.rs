@@ -1981,7 +1981,7 @@ unsafe fn dot_q4_g64_vnni_4x4(
         let mask0f = _mm256_set1_epi8(0x0F);
         let zero = _mm512_setzero_si512();
         let mut a = [[_mm512_setzero_ps(); 4]; 4];
-        let mut b = [[0.0f32; 4]; 4];
+        let mut b = [_mm_setzero_ps(); 4];
         let tiled = m.tiled_4row && (r0 & 3) == 0 && r0 + 3 < (m.out_dim & !3);
         let (p0, ps0, s0, ss0) = if tiled {
             let tile = r0 >> 2;
@@ -2011,11 +2011,7 @@ unsafe fn dot_q4_g64_vnni_4x4(
         };
 
         for g in 0..gpr {
-            if tiled && g + 3 < gpr {
-                let np = p0.add((g + 3) * 128);
-                _mm_prefetch(np as *const i8, _MM_HINT_NTA);
-                _mm_prefetch(np.add(64) as *const i8, _MM_HINT_NTA);
-            }
+            // Consecutive token tiles reuse the same packed weights.
             let x64 = [
                 _mm512_loadu_si512(xs[0].q8_eo.as_ptr().add(g * 64) as *const __m512i),
                 _mm512_loadu_si512(xs[1].q8_eo.as_ptr().add(g * 64) as *const __m512i),
@@ -2034,6 +2030,7 @@ unsafe fn dot_q4_g64_vnni_4x4(
                 *xs[2].q8_bias.get_unchecked(g),
                 *xs[3].q8_bias.get_unchecked(g),
             ];
+            let bias = _mm_loadu_ps(xbs.as_ptr());
             let r_ptrs = [
                 (p0.add(g * ps0), *s0.add(g * ss0)),
                 (p1.add(g * ps1), *s1.add(g * ss1)),
@@ -2046,6 +2043,7 @@ unsafe fn dot_q4_g64_vnni_4x4(
                 let lo = _mm256_and_si256(pv, mask0f);
                 let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
                 let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                b[r] = _mm_add_ps(b[r], _mm_mul_ps(_mm_set1_ps(sw), bias));
                 for j in 0..4 {
                     let d16 = _mm512_dpbusd_epi32(zero, w64, x64[j]);
                     a[r][j] = _mm512_fmadd_ps(
@@ -2053,13 +2051,14 @@ unsafe fn dot_q4_g64_vnni_4x4(
                         _mm512_set1_ps(sw * xsc[j]),
                         a[r][j],
                     );
-                    b[r][j] += sw * xbs[j];
                 }
             }
         }
         for r in 0..4 {
+            let mut bias = [0.0f32; 4];
+            _mm_storeu_ps(bias.as_mut_ptr(), b[r]);
             for j in 0..4 {
-                out[r][j] = _mm512_reduce_add_ps(a[r][j]) + b[r][j];
+                out[r][j] = _mm512_reduce_add_ps(a[r][j]) + bias[j];
             }
         }
     }

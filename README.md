@@ -93,7 +93,18 @@ pool. No tokens are replayed. A single worker or pool creation failure keeps
 the main path. Short requests pay calibration costs and changes in CPU load
 or context length can make the initial choice suboptimal.
 
-Both settings are read once per process as the pools initialize. Leave
+Experimental `OKTIN_PREFILL_THREADS=auto` tunes CPU resident prompt processing
+independently. For example, set `OKTIN_THREADS=4 OKTIN_PREFILL_THREADS=auto
+OKTIN_DECODE_THREADS=auto` to compare four workers with two for each stage.
+The prefill tuner uses the same eight-sample schedule across requests, counting
+only full non-final chunks. Final chunks keep their previous routing. Changing
+the governor's chunk size resets prefill calibration. With one main worker,
+unavailable workers or an unset prefill option, prefill uses its usual pool.
+The half-width pool is shared with decode when the widths match. Otherwise
+prefill can create an additional process-wide pool. Calibration adds latency
+when a candidate is slower. Measure on representative prompts before enabling it.
+
+Thread settings are read once per process as the pools initialize. Leave
 `OKTIN_DECODE_THREADS` unset to use the main pool for all stages. Invalid values,
 zero, counts at least as large as the main pool, and worker creation failures
 also use the main pool. Work already running in an Oktin pool stays there.
