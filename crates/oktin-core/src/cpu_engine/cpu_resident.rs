@@ -1852,7 +1852,7 @@ mod tests {
         e.generate_stream(&[2, 3, 4], 2, None, |_| true);
         assert_eq!(
             e.decode_tuner.iter().map(|t| t.step).sum::<usize>(),
-            usize::from(automatic_decode())
+            usize::from(automatic_decode() && !budget_decode())
         );
     }
 

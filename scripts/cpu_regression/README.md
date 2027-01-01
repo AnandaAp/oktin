@@ -100,6 +100,7 @@ python3 scripts/cpu_regression/run.py --baseline HEAD --candidate HEAD \
 Both decode flags default to main (no override). Choose auto to probe
 the half-width pool with one history, workload for separate histories by
 relative KV traffic, multi to compare up to four widths in each history,
+budget to skip matches with insufficient remaining decode work,
 or a positive integer smaller than --threads to
 request a fixed pool. The runner checks for the environment variable in
 the selected engine source. Verify that the revision implements the chosen

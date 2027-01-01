@@ -134,6 +134,23 @@ A switch requires 20% median savings and MAD at most 10 percentage points.
 This mode uses a fixed refresh interval instead of workload's extended gaps.
 Short requests may spend most of their time calibrating a new history.
 
+Experimental `OKTIN_DECODE_THREADS=budget` gates the same multi-width
+matches by the number of decode forwards still possible in this KV
+history. The estimate uses the generation limit, remaining context space
+and the next workload boundary. EOS, cancellation and speculative acceptance
+can reduce actual opportunities. Calls without a generation horizon use
+a one-forward budget.
+
+The gate assumes a 10% gain on calls after a match. It charges each
+challenger call at least half an incumbent call in extra cost, or the
+estimated slowdown from reducing width (current / challenger − 1,
+rounded up to tenths), whichever is greater. These are heuristics.
+With four threads, the initial four-versus-two match needs at least 49
+eligible calls including the eight calibration calls. A cold 16-token
+request therefore stays on the main pool. Later short requests keep
+the incumbent. A partially completed match can resume on a later request
+with sufficient budget. An unaffordable refresh is deferred.
+
 Experimental `OKTIN_SHARED_PREFILL=1` shares packed activation scales and
 biases across compatible resident Q4 QKV and gate/up projections on x86-64
 with AVX-512 VNNI. It uses the direct four-row kernel for up to 128 output
