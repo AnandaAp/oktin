@@ -1735,7 +1735,7 @@ mod tests {
     fn decode_histories_survive_context_switches() {
         const CHILD: &str = "OKTIN_TEST_DECODE_HISTORY";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["auto", "workload", "2"] {
+            for mode in ["auto", "workload", "multi", "2"] {
                 assert!(
                     std::process::Command::new(std::env::current_exe().unwrap())
                         .arg("decode_histories_survive_context_switches")
@@ -1750,7 +1750,10 @@ mod tests {
             return;
         };
         assert_eq!(automatic_decode(), mode != "2");
-        assert_eq!(workload_decode(), mode == "workload");
+        assert_eq!(
+            workload_decode(),
+            matches!(mode.as_str(), "workload" | "multi")
+        );
         let mut e = decode_fixture_with_ffn(256)();
         let active = usize::from(automatic_decode());
         for (len, counts) in [

@@ -134,7 +134,7 @@ pub fn cpu_threads() -> usize {
 static DECODE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
-    if matches!(value, Some("auto" | "workload")) && main_threads >= 2 {
+    if matches!(value, Some("auto" | "workload" | "multi")) && main_threads >= 2 {
         return Some(main_threads / 2);
     }
     value?
@@ -148,12 +148,17 @@ enum DecodeMode {
     Fixed,
     Auto,
     Workload,
+    Multi,
 }
 
 static DECODE_MODE: OnceLock<DecodeMode> = OnceLock::new();
 
 pub(super) fn workload_decode() -> bool {
-    decode_pool().is_some() && DECODE_MODE.get() == Some(&DecodeMode::Workload)
+    decode_pool().is_some()
+        && matches!(
+            DECODE_MODE.get(),
+            Some(DecodeMode::Workload | DecodeMode::Multi)
+        )
 }
 
 fn decode_pool() -> Option<&'static rayon::ThreadPool> {
@@ -161,6 +166,7 @@ fn decode_pool() -> Option<&'static rayon::ThreadPool> {
         .get_or_init(|| {
             let value = std::env::var("OKTIN_DECODE_THREADS").ok();
             DECODE_MODE.get_or_init(|| match value.as_deref() {
+                Some("multi") => DecodeMode::Multi,
                 Some("workload") => DecodeMode::Workload,
                 Some("auto") => DecodeMode::Auto,
                 _ => DecodeMode::Fixed,
@@ -204,6 +210,30 @@ pub(super) fn prefill_candidate() -> Option<&'static rayon::ThreadPool> {
         .as_ref()
 }
 
+// All engines share at most two additional pools. The main and half pools
+// already exist. Never enter the initializer from nested Rayon work.
+static EXTRA_POOLS: OnceLock<Vec<rayon::ThreadPool>> = OnceLock::new();
+
+fn extra_widths(n: usize) -> impl Iterator<Item = usize> {
+    [n - n.div_ceil(4), (n / 4).max(1)]
+        .into_iter()
+        .filter(move |&w| w < n && w != n / 2 && w != 0)
+}
+
+fn extra_pools(n: usize) -> &'static [rayon::ThreadPool] {
+    EXTRA_POOLS.get_or_init(|| {
+        extra_widths(n)
+            .filter_map(|width| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(width)
+                    .thread_name(move |i| format!("oktin-multi-{width}-{i}"))
+                    .build()
+                    .ok()
+            })
+            .collect()
+    })
+}
+
 // Sample each width once for warmup, then alternate the order of three pairs.
 // Keep separate state per engine and stage. Only extended holds time occasional checks.
 #[derive(Default)]
@@ -216,6 +246,8 @@ pub(crate) struct WorkerTuner {
     adaptive: bool,
     extra_hold: usize,
     slow_check: bool,
+    incumbent: usize,
+    challenger: usize,
 }
 
 impl WorkerTuner {
@@ -329,9 +361,80 @@ impl WorkerTuner {
         }
     }
 
+    // A sequence of two-pool matches reuses the paired MAD estimator.
+    // During the first sweep every available challenger gets one match.
+    // Later, challenge the incumbent once per 64 eligible forwards.
+    fn multi_sample(&mut self, count: usize) -> (usize, bool) {
+        if self.step == Self::ORDER.len() {
+            if self.settled < Self::HOLD {
+                self.settled += 1;
+                return (self.incumbent, false);
+            }
+            self.step = 2;
+            self.settled = 0;
+            self.refreshing = true;
+        }
+        if self.challenger == self.incumbent {
+            self.challenger = (self.challenger + 1) % count;
+        }
+        let index = if Self::ORDER[self.step] {
+            self.challenger
+        } else {
+            self.incumbent
+        };
+        (index, true)
+    }
+
+    fn multi_record(&mut self, count: usize, elapsed: std::time::Duration) {
+        self.adaptive = true;
+        self.record(elapsed);
+        if self.step != Self::ORDER.len() {
+            return;
+        }
+        if self.smaller {
+            self.incumbent = self.challenger;
+        }
+        self.smaller = false;
+        self.extra_hold = 0;
+        self.challenger = (self.challenger + 1) % count;
+        if !self.refreshing && self.challenger != 0 {
+            self.step = 0;
+        }
+    }
+
+    fn run_multi<R: Send>(
+        &mut self,
+        main: &rayon::ThreadPool,
+        half: &rayon::ThreadPool,
+        f: impl FnOnce() -> R + Send,
+    ) -> R {
+        if rayon::current_thread_index().is_some() {
+            return run_in_cpu_pool(f);
+        }
+        let extra = extra_pools(main.current_num_threads());
+        let count = 2 + extra.len();
+        let (index, probe) = self.multi_sample(count);
+        let pool = match index {
+            0 => main,
+            1 => half,
+            _ => &extra[index - 2],
+        };
+        let start = probe.then(std::time::Instant::now);
+        let result = pool.install(f);
+        if let Some(start) = start {
+            self.multi_record(count, start.elapsed());
+        }
+        result
+    }
+
     pub(crate) fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
         if let Some(pool) = decode_pool().filter(|_| DECODE_MODE.get() != Some(&DecodeMode::Fixed))
         {
+            if DECODE_MODE.get() == Some(&DecodeMode::Multi)
+                && let Some(main) = main_pool()
+            {
+                return self.run_multi(main, pool, f);
+            }
             self.adaptive = workload_decode();
             self.compare(pool, f)
         } else {
@@ -502,6 +605,11 @@ pub(crate) fn run_decode<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
+    if let Some(pools) = EXTRA_POOLS.get()
+        && let Some(pool) = pools.iter().find(|p| p.current_thread_index().is_some())
+    {
+        return Some(pool);
+    }
     if let Some(Some(pool)) = DECODE_POOL.get()
         && pool.current_thread_index().is_some()
     {
@@ -840,4 +948,85 @@ pub(crate) fn has_avx2_fma() -> bool {
     *FLAG.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
+}
+
+#[test]
+fn multi_widths_are_distinct_and_bounded() {
+    for n in 1..=128 {
+        let extra: Vec<_> = extra_widths(n).collect();
+        assert_eq!(extra.len(), n.saturating_sub(2).min(2));
+        assert!(extra.iter().all(|&w| w > 0 && w < n && w != n / 2));
+        assert!(extra.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+    assert_eq!(extra_widths(4).collect::<Vec<_>>(), [3, 1]);
+}
+
+#[test]
+fn multi_eliminates_then_revisits_all_challengers() {
+    for count in 2..=4 {
+        for best in 0..count {
+            let mut tuner = WorkerTuner::default();
+            let mut seen = [false; 4];
+            for _ in 0..8 * (count - 1) {
+                let (index, probe) = tuner.multi_sample(count);
+                assert!(probe);
+                seen[index] = true;
+                tuner.multi_record(
+                    count,
+                    std::time::Duration::from_millis(if index == best { 5 } else { 10 }),
+                );
+            }
+            assert!(seen[..count].iter().all(|v| *v));
+            assert_eq!(tuner.incumbent, best);
+            let new_best = (best + count - 1) % count;
+            for _ in 0..count - 1 {
+                for _ in 0..64 {
+                    assert_eq!(tuner.multi_sample(count), (tuner.incumbent, false));
+                }
+                for _ in 0..6 {
+                    let (index, probe) = tuner.multi_sample(count);
+                    assert!(probe);
+                    tuner.multi_record(
+                        count,
+                        std::time::Duration::from_millis(if index == new_best { 5 } else { 10 }),
+                    );
+                }
+            }
+            assert_eq!(tuner.incumbent, new_best);
+        }
+    }
+}
+
+#[test]
+fn multi_preserves_nested_width_and_runs_each_forward_once() {
+    const CHILD: &str = "OKTIN_TEST_MULTI";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("multi_preserves_nested_width_and_runs_each_forward_once")
+                .env(CHILD, "1")
+                .env("OKTIN_THREADS", "4")
+                .env("OKTIN_DECODE_THREADS", "multi")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let mut tuner = WorkerTuner::default();
+    assert_eq!(run_in_cpu_pool(|| tuner.run(cpu_threads)), 4);
+    assert_eq!(tuner.step, 0);
+    let mut seen = [false; 4];
+    let mut calls = 0;
+    for _ in 0..24 {
+        let width = tuner.run(|| {
+            calls += 1;
+            let outer = cpu_threads();
+            assert_eq!(run_in_cpu_pool(cpu_threads), outer);
+            outer
+        });
+        seen[width - 1] = true;
+    }
+    assert_eq!(calls, 24);
+    assert_eq!(seen, [true; 4]);
 }

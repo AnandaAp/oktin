@@ -118,6 +118,22 @@ calibration median trigger a fresh comparison on the next eligible call.
 Checks alone never change the thread count. Changes affecting only the
 other pool may go unseen until the next scheduled comparison.
 
+Experimental `OKTIN_DECODE_THREADS=multi` uses the same two workload
+histories. It compares the main pool against half width, then challenges
+the winner with three quarters and one quarter of the main width (rounded
+down, minimum one, skipping duplicates and unavailable pools). For four
+threads the order is 4, 2, 3, 1. Up to two extra Rayon pools are shared
+across engines, increasing the number of resident threads. Only one pool
+runs each forward. A missing half-width pool keeps the main path.
+
+Each initial match takes two warmups and three paired measurements, using
+the initial workload rule above. This costs up to 24 eligible forwards per
+history. No tokens are replayed. After each 64 subsequent forwards one
+challenger returns in rotation for three fresh pairs without warmup.
+A switch requires 20% median savings and MAD at most 10 percentage points.
+This mode uses a fixed refresh interval instead of workload's extended gaps.
+Short requests may spend most of their time calibrating a new history.
+
 Experimental `OKTIN_SHARED_PREFILL=1` shares packed activation scales and
 biases across compatible resident Q4 QKV and gate/up projections on x86-64
 with AVX-512 VNNI. It uses the direct four-row kernel for up to 128 output
