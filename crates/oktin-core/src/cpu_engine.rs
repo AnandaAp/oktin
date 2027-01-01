@@ -2196,21 +2196,38 @@ unsafe fn dot_q4_g64_vnni_4rows(
         let mut a1 = _mm512_setzero_ps();
         let mut a2 = _mm512_setzero_ps();
         let mut a3 = _mm512_setzero_ps();
-        let mut b0 = 0.0f32;
-        let mut b1 = 0.0f32;
-        let mut b2 = 0.0f32;
-        let mut b3 = 0.0f32;
+        let mut bias = _mm_setzero_ps();
 
-        macro_rules! step_ptr {
-            ($pp:expr, $sw:expr, $x64:expr, $xs:expr, $xb:expr, $acc:expr, $bacc:expr) => {{
-                let pv = _mm256_loadu_si256($pp as *const __m256i);
-                let lo = _mm256_and_si256(pv, mask0f);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
-                let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-                let d16 = _mm512_dpbusd_epi32(zero, w64, $x64);
-                let sw = $sw;
-                $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d16), _mm512_set1_ps(sw * $xs), $acc);
-                $bacc += sw * $xb;
+        // Keep group boundaries intact. Each lane carries the scale and
+        // zero-point correction for one row, with no cross-row reduction.
+        macro_rules! group {
+            ($g:expr, $weights:expr, $scales:expr) => {{
+                let x64 = _mm512_loadu_si512(xp.add($g * Q4_GROUP_SIZE).cast());
+                let sw = $scales;
+                let factors = _mm_mul_ps(sw, _mm_set1_ps(*x.q8_scales.get_unchecked($g)));
+                let correction = _mm_mul_ps(sw, _mm_set1_ps(*x.q8_bias.get_unchecked($g)));
+                bias = _mm_add_ps(bias, correction);
+                let weights = $weights;
+                macro_rules! row {
+                    ($r:literal, $acc:ident) => {{
+                        let pv = _mm256_loadu_si256(weights[$r].cast());
+                        let lo = _mm256_and_si256(pv, mask0f);
+                        let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                        let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                        let dots = _mm512_dpbusd_epi32(zero, w64, x64);
+                        // Repeat the selected two-bit lane index four times.
+                        let factor = _mm_shuffle_ps::<{ $r * 0x55 }>(factors, factors);
+                        $acc = _mm512_fmadd_ps(
+                            _mm512_cvtepi32_ps(dots),
+                            _mm512_broadcastss_ps(factor),
+                            $acc,
+                        );
+                    }};
+                }
+                row!(0, a0);
+                row!(1, a1);
+                row!(2, a2);
+                row!(3, a3);
             }};
         }
 
@@ -2220,19 +2237,11 @@ unsafe fn dot_q4_g64_vnni_4rows(
             let ts = m.scales.as_ptr().add(tile * (4 * gpr));
             for g in 0..gpr {
                 let tpg = tp.add(g * 128);
-                if g + 3 < gpr {
-                    _mm_prefetch(tpg.add(384) as *const i8, _MM_HINT_NTA);
-                    _mm_prefetch(tpg.add(448) as *const i8, _MM_HINT_NTA);
-                }
-                let tsg = ts.add(g * 4);
-                let x64 = _mm512_loadu_si512(xp.add(g * 64) as *const __m512i);
-                let xs = *x.q8_scales.get_unchecked(g);
-                let xb = *x.q8_bias.get_unchecked(g);
-
-                step_ptr!(tpg, *tsg, x64, xs, xb, a0, b0);
-                step_ptr!(tpg.add(32), *tsg.add(1), x64, xs, xb, a1, b1);
-                step_ptr!(tpg.add(64), *tsg.add(2), x64, xs, xb, a2, b2);
-                step_ptr!(tpg.add(96), *tsg.add(3), x64, xs, xb, a3, b3);
+                group!(
+                    g,
+                    [tpg, tpg.add(32), tpg.add(64), tpg.add(96)],
+                    _mm_loadu_ps(ts.add(g * 4))
+                );
             }
         } else {
             let (p0, ps0, s0, ss0) = q4_row_ptrs(m, r0);
@@ -2240,21 +2249,30 @@ unsafe fn dot_q4_g64_vnni_4rows(
             let (p2, ps2, s2, ss2) = q4_row_ptrs(m, r0 + 2);
             let (p3, ps3, s3, ss3) = q4_row_ptrs(m, r0 + 3);
             for g in 0..gpr {
-                let x64 = _mm512_loadu_si512(xp.add(g * 64) as *const __m512i);
-                let xs = *x.q8_scales.get_unchecked(g);
-                let xb = *x.q8_bias.get_unchecked(g);
-
-                step_ptr!(p0.add(g * ps0), *s0.add(g * ss0), x64, xs, xb, a0, b0);
-                step_ptr!(p1.add(g * ps1), *s1.add(g * ss1), x64, xs, xb, a1, b1);
-                step_ptr!(p2.add(g * ps2), *s2.add(g * ss2), x64, xs, xb, a2, b2);
-                step_ptr!(p3.add(g * ps3), *s3.add(g * ss3), x64, xs, xb, a3, b3);
+                group!(
+                    g,
+                    [
+                        p0.add(g * ps0),
+                        p1.add(g * ps1),
+                        p2.add(g * ps2),
+                        p3.add(g * ps3)
+                    ],
+                    _mm_setr_ps(
+                        *s0.add(g * ss0),
+                        *s1.add(g * ss1),
+                        *s2.add(g * ss2),
+                        *s3.add(g * ss3)
+                    )
+                );
             }
         }
-
-        out4[0] = _mm512_reduce_add_ps(a0) + b0;
-        out4[1] = _mm512_reduce_add_ps(a1) + b1;
-        out4[2] = _mm512_reduce_add_ps(a2) + b2;
-        out4[3] = _mm512_reduce_add_ps(a3) + b3;
+        let sums = _mm_setr_ps(
+            _mm512_reduce_add_ps(a0),
+            _mm512_reduce_add_ps(a1),
+            _mm512_reduce_add_ps(a2),
+            _mm512_reduce_add_ps(a3),
+        );
+        _mm_storeu_ps(out4.as_mut_ptr(), _mm_add_ps(sums, bias));
     }
 }
 
@@ -6861,6 +6879,48 @@ mod v014_arch_tests {
             let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
             assert_eq!(group.scales, expected);
             assert_eq!(group.bias, expected.map(|x| -x));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_decode_lanes_match_single_rows_across_tile_boundaries() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        let rows = 11;
+        for id in [64, 192, 896, 6144] {
+            let raw: Vec<_> = (0..rows * id)
+                .flat_map(|i| {
+                    let scale = (1 + i / id * 5 + i / 64 % 7) as f32;
+                    f32_to_bf16_bits(scale * ((i % 31) as f32 - 15.) * 0.017).to_le_bytes()
+                })
+                .collect();
+            let mut w = HostWeight::from_bf16(&raw, rows, id, true);
+            let input = PreparedInput::new(
+                (0..id)
+                    .map(|i| (i / 64 % 5) as f32 * ((i % 29) as f32 - 9.) * 0.031)
+                    .collect(),
+            );
+            for tiled in [false, true] {
+                if tiled {
+                    w.repack_q4_4row_tiles();
+                }
+                for start in 0..=rows - 4 {
+                    let mut actual = [f32::NAN; 4];
+                    w.dot_chunk_1(start, input.as_ref(), &mut actual);
+                    for (lane, value) in actual.into_iter().enumerate() {
+                        let mut expected = [f32::NAN];
+                        w.dot_chunk_1(start + lane, input.as_ref(), &mut expected);
+                        assert!(value.is_finite());
+                        assert_eq!(
+                            value.to_bits(),
+                            expected[0].to_bits(),
+                            "id={id} tiled={tiled} start={start} lane={lane}"
+                        );
+                    }
+                }
+            }
         }
     }
 
