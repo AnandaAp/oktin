@@ -2009,7 +2009,8 @@ fn shared_prefill_enabled() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 struct ActivationGroup {
-    q8: [[u8; Q4_GROUP_SIZE]; 4],
+    // Native words keep the byte order and allow word-wise zeroization.
+    q8: [[u32; Q4_GROUP_SIZE / 4]; 4],
     scales: [f32; 4],
     bias: [f32; 4],
 }
@@ -2017,7 +2018,7 @@ struct ActivationGroup {
 #[cfg(target_arch = "x86_64")]
 impl Drop for ActivationGroup {
     fn drop(&mut self) {
-        oktin_protocol::zeroize_bytes(self.q8.as_flattened_mut());
+        oktin_protocol::zeroize_u32(self.q8.as_flattened_mut());
         oktin_protocol::zeroize_f32(&mut self.scales);
         oktin_protocol::zeroize_f32(&mut self.bias);
     }
@@ -2031,7 +2032,9 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
             packed.push(ActivationGroup {
                 // Preserve the signed Q8 bit pattern for the second VNNI operand.
                 q8: std::array::from_fn(|j| {
-                    tile[j].prep.q8_eo.as_chunks::<Q4_GROUP_SIZE>().0[g].map(i8::cast_unsigned)
+                    let bytes = &tile[j].prep.q8_eo.as_chunks::<Q4_GROUP_SIZE>().0[g];
+                    let words = bytes.as_chunks::<4>().0;
+                    std::array::from_fn(|k| u32::from_ne_bytes(words[k].map(i8::cast_unsigned)))
                 }),
                 scales: std::array::from_fn(|j| tile[j].prep.q8_scales[g]),
                 bias: std::array::from_fn(|j| tile[j].prep.q8_bias[g]),
@@ -7230,11 +7233,13 @@ mod v014_arch_tests {
         assert_eq!(std::mem::align_of::<ActivationGroup>(), 64);
         for (i, group) in groups.iter().enumerate() {
             let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
-            for (j, bytes) in group.q8.iter().enumerate() {
+            for (j, words) in group.q8.iter().enumerate() {
                 let token = i / 2 * 4 + j;
                 assert_eq!(
-                    *bytes,
-                    std::array::from_fn(|k| (token * 37 + i % 2 * 64 + k) as u8)
+                    words.map(u32::to_ne_bytes).as_flattened(),
+                    &std::array::from_fn::<_, Q4_GROUP_SIZE, _>(
+                        |k| (token * 37 + i % 2 * 64 + k) as u8
+                    )
                 );
             }
             assert_eq!(group.scales, expected);
