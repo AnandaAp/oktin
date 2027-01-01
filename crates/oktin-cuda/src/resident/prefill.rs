@@ -1912,8 +1912,8 @@ mod prefill_chunk_tests {
                     let mut sum = 0.0f64;
                     let w_row = &w_q4[col * (k / 2)..(col + 1) * (k / 2)];
                     let s_row = &w_scales[col * groups_k..(col + 1) * groups_k];
-                    for g in 0..groups_k {
-                        let sc = bf16_to_f32(s_row[g]) as f64;
+                    for (g, &s_bits) in s_row.iter().enumerate().take(groups_k) {
+                        let sc = bf16_to_f32(s_bits) as f64;
                         let mut gsum = 0.0f64;
                         let x_off = g * 64;
                         let w_off = g * 32;
