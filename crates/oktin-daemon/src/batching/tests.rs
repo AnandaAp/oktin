@@ -408,3 +408,77 @@ fn losing_the_owner_rejects_new_work_and_flushes_waiters() {
             .is_err()
     );
 }
+
+#[test]
+fn common_prefill_is_computed_once_and_survives_leader_retirement() {
+    let (svc, mut runner) = BatchService::pair(config(), Probe::default()).unwrap();
+    let turn = |scope, last, limit| {
+        svc.submit_scoped(
+            &[1, 2, 3, 4, last],
+            SamplingConfig {
+                max_tokens: limit,
+                ..Default::default()
+            },
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(scope),
+        )
+        .unwrap()
+    };
+    let first = turn(1, 5, 1);
+    let next = turn(1, 7, 3);
+    for _ in 0..10 {
+        runner.step().unwrap();
+    }
+    assert_eq!(next.output.cached.load(Ordering::Acquire), 4);
+    assert_eq!(collect(first), vec![6]);
+    assert_eq!(collect(next), vec![8, 9, 10]);
+    assert_eq!(
+        runner
+            .backend
+            .seen
+            .iter()
+            .flatten()
+            .filter(|&&id| id == 1)
+            .count(),
+        1
+    );
+    assert_eq!(runner.backend.cleared.len(), 5);
+    assert_eq!(runner.pages.free_count(), 12);
+    let a = turn(2, 5, 1);
+    let b = turn(3, 5, 1);
+    for _ in 0..8 {
+        runner.step().unwrap();
+    }
+    assert_eq!(b.output.cached.load(Ordering::Acquire), 0);
+    assert_eq!(collect(a), collect(b));
+}
+
+#[test]
+fn abandoned_leader_unblocks_follower_before_publication() {
+    let (svc, mut runner) = BatchService::pair(config(), Probe::default()).unwrap();
+    let turn = || {
+        svc.submit_scoped(
+            &[1, 2, 3, 4, 5, 6, 7],
+            SamplingConfig {
+                max_tokens: 1,
+                ..Default::default()
+            },
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(1),
+        )
+        .unwrap()
+    };
+    let leader = turn();
+    let follower = turn();
+    runner.step().unwrap();
+    assert!(runner.active[1].follow.is_some());
+    drop(leader);
+    for _ in 0..4 {
+        runner.step().unwrap();
+    }
+    assert_eq!(follower.output.cached.load(Ordering::Acquire), 0);
+    assert_eq!(collect(follower), vec![8]);
+    assert_eq!(runner.pages.free_count(), 12);
+}

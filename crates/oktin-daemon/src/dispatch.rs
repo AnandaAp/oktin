@@ -449,7 +449,9 @@ pub(crate) fn dispatch_request(
                 let json = req_json_mode
                     .unwrap_or(false)
                     .then(oktin_core::grammar::JsonConstraint::object);
-                match service.submit(token_ids, effective_cfg, eos_id, cancel_flag) {
+                let scope = (state.zdr.mode == ZdrMode::Standard && state.zdr.allow_prefix_cache)
+                    .then_some(session_key);
+                match service.submit_scoped(token_ids, effective_cfg, eos_id, cancel_flag, scope) {
                     Ok(stream) => stream.emit(
                         state,
                         writer,
