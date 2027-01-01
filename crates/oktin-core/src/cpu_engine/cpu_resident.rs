@@ -1606,7 +1606,11 @@ mod tests {
     }
 
     fn decode_fixture() -> impl Fn() -> CpuResidentEngine {
-        let (hidden, q_dim, kv_dim, inter_dim, vocab) = (16usize, 16, 8, 8, 16);
+        decode_fixture_with_ffn(8)
+    }
+
+    fn decode_fixture_with_ffn(inter_dim: usize) -> impl Fn() -> CpuResidentEngine {
+        let (hidden, q_dim, kv_dim, vocab) = (16usize, 16, 8, 16);
         let (n_h, n_kv, hd) = (4usize, 2, 4);
         let cfg = CpuModelConfig {
             hidden,
@@ -1721,6 +1725,21 @@ mod tests {
         assert_eq!(e.decode_tuner.iter().map(|t| t.step).sum::<usize>(), 0);
         e.set_governor_hints(16, 0);
         assert_eq!(e.prefill_tuner.step, 0);
+    }
+
+    #[test]
+    fn decode_histories_survive_context_switches() {
+        let mut e = decode_fixture_with_ffn(256)();
+        let active = usize::from(automatic_decode());
+        for (len, counts) in [
+            (2, [active, 0]),
+            (8, [active, active]),
+            (2, [2 * active, active]),
+        ] {
+            e.truncate_kv(0);
+            e.generate_stream(&vec![2; len], 2, None, |_| true);
+            assert_eq!(e.decode_tuner.each_ref().map(|t| t.step), counts);
+        }
     }
 
     #[test]
