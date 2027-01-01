@@ -1,5 +1,17 @@
 use super::*;
 
+// Approximate per-layer K+V reads (two 16-bit vectors per position)
+// relative to dense Q4 projection bytes. This only separates timing histories;
+// observed latency chooses the pool. Ignore scales, the head and sparse routing.
+fn decode_bucket(cfg: &CpuModelConfig, pos: usize) -> usize {
+    let kv = cfg.kv_dim as u128;
+    let columns = 2 * (cfg.q_dim as u128 + kv) + 3 * cfg.inter_dim as u128;
+    let weights = (cfg.hidden as u128).saturating_mul(columns);
+    let traffic = kv.saturating_mul(pos as u128 + 1).saturating_mul(256);
+    // 4 * kv * context >= (weights / 2) / 32.
+    usize::from(weights != 0 && traffic >= weights)
+}
+
 /// Full CPU-resident decoder: embedding, all layers and LM head live in RAM.
 pub struct CpuResidentEngine {
     pub cfg: CpuModelConfig,
@@ -13,7 +25,7 @@ pub struct CpuResidentEngine {
     rope: Rope,
     cached_tokens: Vec<u32>,
     logits_scratch: Vec<f32>,
-    decode_tuner: WorkerTuner,
+    decode_tuner: [WorkerTuner; 2],
     prefill_tuner: WorkerTuner,
     decode_scratch: CpuDecodeScratch,
     pub repetition_penalty: f32,
@@ -382,7 +394,7 @@ impl CpuResidentEngine {
             rope,
             cached_tokens: Vec::new(),
             logits_scratch: Vec::new(),
-            decode_tuner: WorkerTuner::default(),
+            decode_tuner: Default::default(),
             prefill_tuner: WorkerTuner::default(),
             decode_scratch: CpuDecodeScratch::default(),
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
@@ -867,9 +879,10 @@ impl CpuResidentEngine {
             if !automatic_decode() {
                 return run_decode(|| self.forward_tokens_inner(tokens, start_pos, true));
             }
-            let mut tuner = std::mem::take(&mut self.decode_tuner);
+            let bucket = decode_bucket(&self.cfg, start_pos);
+            let mut tuner = std::mem::take(&mut self.decode_tuner[bucket]);
             let result = tuner.run(|| self.forward_tokens_inner(tokens, start_pos, true));
-            self.decode_tuner = tuner;
+            self.decode_tuner[bucket] = tuner;
             result
         } else {
             run_in_cpu_pool(|| self.forward_tokens_inner(tokens, start_pos, compute_logits))
@@ -1680,7 +1693,7 @@ mod tests {
                 repetition_penalty: 1.15,
                 repetition_window: 8,
                 cached_tokens: Vec::new(),
-                decode_tuner: WorkerTuner::default(),
+                decode_tuner: Default::default(),
                 prefill_tuner: WorkerTuner::default(),
                 decode_scratch: CpuDecodeScratch::default(),
                 logits_scratch: Vec::new(),
@@ -1705,9 +1718,27 @@ mod tests {
             e.prefill_tuner.step,
             if prefill_candidate().is_some() { 2 } else { 0 }
         );
-        assert_eq!(e.decode_tuner.step, 0);
+        assert_eq!(e.decode_tuner.iter().map(|t| t.step).sum::<usize>(), 0);
         e.set_governor_hints(16, 0);
         assert_eq!(e.prefill_tuner.step, 0);
+    }
+
+    #[test]
+    fn decode_history_tracks_relative_kv_traffic() {
+        let mut e = decode_fixture()();
+        let cfg = &mut e.cfg;
+        cfg.hidden = 1024;
+        cfg.q_dim = 1024;
+        cfg.kv_dim = 256;
+        cfg.inter_dim = 512;
+        // 1024 * 4096 weights, threshold 64 positions.
+        assert_eq!(decode_bucket(cfg, 62), 0);
+        assert_eq!(decode_bucket(cfg, 63), 1);
+        cfg.inter_dim *= 2;
+        assert_eq!(decode_bucket(cfg, 63), 0);
+        assert_eq!(decode_bucket(cfg, usize::MAX), 1);
+        cfg.kv_dim = 0;
+        assert_eq!(decode_bucket(cfg, usize::MAX), 0);
     }
 
     #[test]
@@ -1715,9 +1746,12 @@ mod tests {
         let mut e = decode_fixture()();
         e.prefill_chunk = 2;
         e.generate_stream(&[2, 3, 4], 1, None, |_| true);
-        assert_eq!(e.decode_tuner.step, 0);
+        assert_eq!(e.decode_tuner.iter().map(|t| t.step).sum::<usize>(), 0);
         e.generate_stream(&[2, 3, 4], 2, None, |_| true);
-        assert_eq!(e.decode_tuner.step, usize::from(automatic_decode()));
+        assert_eq!(
+            e.decode_tuner.iter().map(|t| t.step).sum::<usize>(),
+            usize::from(automatic_decode())
+        );
     }
 
     #[test]
