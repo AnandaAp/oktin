@@ -85,6 +85,8 @@ oktin-edge --bind 127.0.0.1:8080 --no-auth-loopback
 
 Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `GET /v1/models/{id}`, `/tokenize`, `/detokenize`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify`, `/v1/audio/transcriptions`, `/v1/mode`, `/v1/trim`, `/health`, `/metrics`. *(Non-loopback bind requires an API key; Oktin only parses wire envelopes and never executes tools or agent loops.)*
 
+To enable the optional loop guard, add `"loop_guard": true` at the top level of an inference request. It stops four or more exact cycles of 1–16 generated token IDs spanning at least 32 tokens, and reports `loop_guard` as the finish reason (`incomplete_details.reason` for Responses). For chat or Messages history it also rejects three identical completed tool call/result pairs, or three alternating pairs, with HTTP 409 and error code `loop_guard`. It matches complete, single tool calls and their associated results exactly; a new user turn or a changed result clears the pattern. The guard is disabled by default and may stop intentional repetition when enabled. Direct UDS clients can opt in with `loop_guard=1` in `session.config`, setting `target_id` to the subsequent inference request ID.
+
 #### Model IDs and aliases
 
 Use the exact daemon ID from `GET /v1/models` as the target. For a daemon listing `qwen3-1.7b`, the following command also exposes `org/chat` and `legacy`.

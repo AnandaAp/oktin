@@ -410,6 +410,15 @@ pub(crate) fn dispatch_request(
                 per_req_spec.as_deref().unwrap_or_default(),
                 base_cfg,
             );
+            let guard_enabled = per_req_spec
+                .as_deref()
+                .unwrap_or_default()
+                .split(';')
+                .filter_map(|pair| pair.split_once('='))
+                .filter(|(k, _)| k.trim() == "loop_guard")
+                .map(|(_, v)| matches!(v.trim(), "1" | "true"))
+                .next_back()
+                .unwrap_or(false);
             let role_end = state.arch_desc.chat_role_end;
             let eos_id = state
                 .tokenizer
@@ -446,7 +455,7 @@ pub(crate) fn dispatch_request(
                 let json = req_json_mode
                     .unwrap_or(false)
                     .then(oktin_core::grammar::JsonConstraint::object);
-                match service.submit(token_ids, effective_cfg, eos_id, cancel_flag) {
+                match service.submit(token_ids, effective_cfg, eos_id, guard_enabled, cancel_flag) {
                     Ok(stream) => stream.emit(
                         state,
                         writer,
@@ -500,7 +509,8 @@ pub(crate) fn dispatch_request(
                 let use_json_mode = req_json_mode.unwrap_or(global_json_mode);
                 let json_constraint =
                     use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
-                let mut emitter = StreamEmitter::new(json_constraint);
+                let mut emitter =
+                    StreamEmitter::new(json_constraint).with_loop_guard(guard_enabled);
                 #[cfg(feature = "cuda")]
                 {
                     let avail_ram_mb = oktin_hw::available_ram_mb();
@@ -682,6 +692,11 @@ pub(crate) fn dispatch_request(
                         }
                         match gpu_res {
                             Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                let output_tokens = if emitter.loop_stopped() {
+                                    emitter.output_count()
+                                } else {
+                                    output_tokens
+                                };
                                 if ResidentPrefixBridge::is_enabled(&state.zdr) {
                                     if let Ok(mut rp) = state.resident_prefix.lock() {
                                         rp.commit(
@@ -745,13 +760,18 @@ pub(crate) fn dispatch_request(
                                         weights_mb,
                                         kv_cache_mb,
                                         scratch_mb,
-                                        stop_reason: "completed".to_string(),
+                                        stop_reason: if emitter.loop_stopped() {
+                                            "loop_guard"
+                                        } else {
+                                            "completed"
+                                        }
+                                        .to_string(),
                                     },
                                 );
                                 continuous_guard.mark_completed();
                                 let _ = write_ndjson_line(
                                     writer,
-                                    &format_done(
+                                    &format_guarded_done(
                                         &req.id,
                                         TokenUsage {
                                             prompt_tokens: token_ids.len() as u64,
@@ -759,6 +779,7 @@ pub(crate) fn dispatch_request(
                                             output_tokens: output_tokens as u64,
                                             ttft_ms,
                                         },
+                                        emitter.loop_stopped(),
                                     ),
                                 );
                             }
@@ -810,7 +831,7 @@ pub(crate) fn dispatch_request(
                                     state.tokenizer.as_ref(),
                                     next_id,
                                 ) {
-                                    cancelled = true;
+                                    cancelled = !emitter.loop_stopped();
                                     break;
                                 }
                                 match be.decode_step(next_id, pos) {
@@ -837,7 +858,7 @@ pub(crate) fn dispatch_request(
                                 continuous_guard.mark_completed();
                                 let _ = write_ndjson_line(
                                     writer,
-                                    &format_done(
+                                    &format_guarded_done(
                                         &req.id,
                                         TokenUsage {
                                             prompt_tokens: token_ids.len() as u64,
@@ -845,6 +866,7 @@ pub(crate) fn dispatch_request(
                                             output_tokens: output_tokens as u64,
                                             ttft_ms,
                                         },
+                                        emitter.loop_stopped(),
                                     ),
                                 );
                             }
@@ -1029,6 +1051,11 @@ pub(crate) fn dispatch_request(
                             ce.generate_stream(token_ids, max_new, eos_id, &mut on_cpu_tok)
                         }
                     };
+                    let output_tokens = if emitter.loop_stopped() {
+                        emitter.output_count()
+                    } else {
+                        output_tokens
+                    };
                     state.unregister_request(&req.id);
                     if cancelled {
                         if let Ok(mut rp) = state.resident_prefix.lock() {
@@ -1085,7 +1112,12 @@ pub(crate) fn dispatch_request(
                                 weights_mb: ce.weights_bytes() as f64 / (1024.0 * 1024.0),
                                 kv_cache_mb: ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0),
                                 scratch_mb: ce.scratch_bytes() as f64 / (1024.0 * 1024.0),
-                                stop_reason: "completed".to_string(),
+                                stop_reason: if emitter.loop_stopped() {
+                                    "loop_guard"
+                                } else {
+                                    "completed"
+                                }
+                                .to_string(),
                             },
                         );
                         if !ResidentPrefixBridge::is_enabled(&state.zdr) {
@@ -1094,7 +1126,7 @@ pub(crate) fn dispatch_request(
                         continuous_guard.mark_completed();
                         let _ = write_ndjson_line(
                             writer,
-                            &format_done(
+                            &format_guarded_done(
                                 &req.id,
                                 TokenUsage {
                                     prompt_tokens: token_ids.len() as u64,
@@ -1102,6 +1134,7 @@ pub(crate) fn dispatch_request(
                                     output_tokens: output_tokens as u64,
                                     ttft_ms,
                                 },
+                                emitter.loop_stopped(),
                             ),
                         );
                     }
@@ -1160,11 +1193,16 @@ pub(crate) fn dispatch_request(
 
                 match stream_res {
                     Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                        let output_tokens = if emitter.loop_stopped() {
+                            emitter.output_count()
+                        } else {
+                            output_tokens
+                        };
                         let _ = emitter.flush(writer, &req.id);
                         continuous_guard.mark_completed();
                         let _ = write_ndjson_line(
                             writer,
-                            &format_done(
+                            &format_guarded_done(
                                 &req.id,
                                 TokenUsage {
                                     prompt_tokens: token_ids.len() as u64,
@@ -1172,6 +1210,7 @@ pub(crate) fn dispatch_request(
                                     output_tokens: output_tokens as u64,
                                     ttft_ms,
                                 },
+                                emitter.loop_stopped(),
                             ),
                         );
                     }

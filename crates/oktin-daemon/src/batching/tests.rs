@@ -54,6 +54,7 @@ fn submit(svc: &BatchService, prompt: &[u32], count: usize) -> Stream {
             ..Default::default()
         },
         None,
+        false,
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap()
@@ -102,6 +103,7 @@ fn cancellation_during_prefill_reclaims_pages_and_queue_is_bounded() {
                     ..Default::default()
                 },
                 None,
+                false,
                 Arc::default()
             )
             .err()
@@ -131,6 +133,7 @@ fn context_includes_output_and_prevents_overflow() {
                         ..Default::default()
                     },
                     None,
+                    false,
                     Arc::default()
                 )
                 .err()
@@ -219,6 +222,7 @@ fn failed_kernel_fails_closed_and_notifies_waiting_clients() {
                     ..Default::default()
                 },
                 None,
+                false,
                 Arc::default()
             )
             .is_err()
@@ -238,6 +242,7 @@ fn independent_rng_matches_solo_and_eos_is_not_emitted() {
                     ..Default::default()
                 },
                 None,
+                false,
                 Arc::default(),
             )
             .unwrap()
@@ -263,6 +268,7 @@ fn independent_rng_matches_solo_and_eos_is_not_emitted() {
                 ..Default::default()
             },
             Some(7),
+            false,
             Arc::default(),
         )
         .unwrap();
@@ -388,8 +394,61 @@ fn losing_the_owner_rejects_new_work_and_flushes_waiters() {
                     ..Default::default()
                 },
                 None,
+                false,
                 Arc::default()
             )
             .is_err()
     );
+}
+
+#[test]
+fn paged_guard_stops_repeated_generation_only_when_enabled() {
+    struct Repeater;
+    impl PagedBackend for Repeater {
+        fn prepare_paged(&mut self, _: usize, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn forward_batch(&mut self, batch: &PagedBatch) -> Result<Vec<Vec<f32>>, String> {
+            Ok(batch.logits_rows.iter().map(|_| vec![0., 1.]).collect())
+        }
+        fn trim_paged_scratch(&mut self) -> usize {
+            0
+        }
+        fn clear_pages(&mut self, _: usize, _: &[usize]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    for enabled in [false, true] {
+        let mut cfg = config();
+        cfg.max_model_len = 64;
+        cfg.scheduler.total_kv_blocks = 64;
+        let (service, mut runner) = BatchService::pair(cfg, Repeater).unwrap();
+        let stream = service
+            .submit(
+                &[0],
+                SamplingConfig {
+                    max_tokens: 40,
+                    ..Default::default()
+                },
+                None,
+                enabled,
+                Arc::default(),
+            )
+            .unwrap();
+        for _ in 0..45 {
+            runner.step().unwrap();
+            if runner.active.is_empty() {
+                break;
+            }
+        }
+        let mut tokens = Vec::new();
+        let terminal = loop {
+            match stream.output.recv() {
+                Ok(t) => tokens.push(t),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(tokens.len(), if enabled { 32 } else { 40 });
+        assert_eq!(terminal, if enabled { End::LoopGuard } else { End::Done });
+    }
 }

@@ -44,6 +44,7 @@ pub struct BatchService {
 #[derive(Debug, PartialEq)]
 pub(crate) enum End {
     Done,
+    LoopGuard,
     Cancelled,
     Failed(String),
 }
@@ -146,6 +147,7 @@ struct Job {
     output: Arc<Delivery>,
     table: PagedBlockTable,
     finished: Option<End>,
+    loop_guard: crate::loop_guard::TokenLoopGuard,
 }
 
 impl Job {
@@ -176,7 +178,9 @@ impl Job {
         }
         if self.output.push(next) {
             self.tokens.push(next);
-            if self.tokens.len() - self.prompt_len == self.cfg.max_tokens {
+            if self.loop_guard.observe(next) {
+                self.finished = Some(End::LoopGuard);
+            } else if self.tokens.len() - self.prompt_len == self.cfg.max_tokens {
                 self.finished = Some(End::Done);
             }
         } else {
@@ -236,6 +240,7 @@ impl BatchService {
         prompt: &[u32],
         cfg: SamplingConfig,
         eos: Option<u32>,
+        guard_enabled: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Stream, (&'static str, String)> {
         let limit = self.config.max_model_len;
@@ -272,6 +277,7 @@ impl BatchService {
                 total_tokens: 0,
             },
             finished: None,
+            loop_guard: crate::loop_guard::TokenLoopGuard::new(guard_enabled),
         });
         self.inbox.wake.notify_one();
         Ok(Stream { output, cancel })
