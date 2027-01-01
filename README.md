@@ -86,17 +86,25 @@ The pools are shared across requests, so concurrent requests can use both pools
 at once. Benchmark on the target machine before enabling the second pool.
 
 Experimental `OKTIN_DECODE_THREADS=auto` compares the main pool with half its
-worker count (rounded down) on each resident engine. The first eight eligible
-single-token forwards include one warmup per width and three timed pairs.
-The lower median wins for the engine lifetime, with ties favoring the main
-pool. No tokens are replayed. A single worker or pool creation failure keeps
-the main path. Short requests pay calibration costs and changes in CPU load
-or context length can make the initial choice suboptimal.
+worker count (rounded down) on each resident engine. Each engine warms up both widths, then times
+two pairs in opposite orders. If the same width cuts latency by at least 20%
+in both pairs, calibration ends after six forwards. Otherwise a third pair
+decides by median latency, with ties favoring the main pool. After 64 more
+eligible forwards the engine times two fresh pairs and switches only if the
+challenger clears the same 20% threshold twice. No tokens are replayed.
+A single worker or pool creation failure keeps the main path.
+
+Experimental `OKTIN_SHARED_PREFILL=1` shares packed activation scales and
+biases across compatible resident Q4 QKV and gate/up projections on x86-64
+with AVX-512 VNNI. It uses the direct four-row kernel for up to 128 output
+rows when no shared panel exists. The setting is off by default because
+some prompt lengths regressed in CPU tests. Benchmark with fixed thread
+counts first to isolate the effect of sharing.
 
 Experimental `OKTIN_PREFILL_THREADS=auto` tunes CPU resident prompt processing
 independently. For example, set `OKTIN_THREADS=4 OKTIN_PREFILL_THREADS=auto
 OKTIN_DECODE_THREADS=auto` to compare four workers with two for each stage.
-The prefill tuner uses the same eight-sample schedule across requests, counting
+The prefill tuner uses the same calibration schedule across requests, counting
 only full non-final chunks. Final chunks keep their previous routing. Changing
 the governor's chunk size resets prefill calibration. With one main worker,
 unavailable workers or an unset prefill option, prefill uses its usual pool.

@@ -1958,6 +1958,12 @@ unsafe fn dot_q4_g64_avx2_4x2_tiled(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn shared_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OKTIN_SHARED_PREFILL").as_deref() == Ok("1"))
+}
+
 // Pack only scales and biases in reduction order. The four Q8 streams
 // already have contiguous groups and stay in their original buffers.
 #[cfg(target_arch = "x86_64")]
@@ -2787,11 +2793,45 @@ impl HostWeight {
         });
     }
 
+    /// Projects one batch through several weights, sharing one metadata panel
+    /// across compatible VNNI projections. Each matrix parallelizes over rows.
+    fn project_many(xs: &[PreparedInput], projections: &mut [(&Self, &mut [f32])]) {
+        #[cfg(target_arch = "x86_64")]
+        if xs.len() >= 4
+            && shared_prefill_enabled()
+            && has_avx512_vnni()
+            && let Some((first, _)) = projections.first()
+            && projections
+                .iter()
+                .all(|(w, _)| matches!(w, Self::Q4(m) if m.in_dim == first.in_dim()))
+        {
+            let cache = std::sync::OnceLock::new();
+            for (w, out) in projections {
+                w.matmul_cached(xs, out, &cache);
+            }
+            return;
+        }
+        for (w, out) in projections {
+            w.matmul(xs, out);
+        }
+    }
+
     /// Computes `out[t * out_dim + r] = W[r] · xs[t]` for every token `t`.
-    ///
-    /// Each weight row is streamed from RAM once and applied to all tokens while it sits in L1,
-    /// which turns the prefill from `T` full weight sweeps into one.
     pub fn matmul(&self, xs: &[PreparedInput], out: &mut [f32]) {
+        self.matmul_cached(
+            xs,
+            out,
+            #[cfg(target_arch = "x86_64")]
+            &std::sync::OnceLock::new(),
+        )
+    }
+
+    fn matmul_cached(
+        &self,
+        xs: &[PreparedInput],
+        out: &mut [f32],
+        #[cfg(target_arch = "x86_64")] cache: &std::sync::OnceLock<Vec<ActivationGroup>>,
+    ) {
         #[derive(Clone, Copy)]
         struct SendMutF32Ptr(*mut f32);
         // SAFETY: Each Rayon task writes strictly to disjoint column indices
@@ -2844,15 +2884,18 @@ impl HostWeight {
         };
 
         #[cfg(target_arch = "x86_64")]
-        let panels = if vnni
+        let panels: &[ActivationGroup] = if vnni
+            // A narrow projection rarely amortizes panel setup. Use the
+            // existing four-row kernel for every token below this cutoff.
             && od >= 4
+            && (od > 128 || !shared_prefill_enabled() || cache.get().is_some())
             && t >= 4
             && let Self::Q4(m) = self
             && Self::q4_buffers_valid(m)
         {
-            pack_panels(xs, m.in_dim / Q4_GROUP_SIZE)
+            cache.get_or_init(|| pack_panels(xs, m.in_dim / Q4_GROUP_SIZE))
         } else {
-            Vec::new()
+            &[]
         };
 
         run_in_cpu_pool(|| {
@@ -2906,7 +2949,7 @@ impl HostWeight {
                             }
                         }
                         while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
-                            let mut j = t & !3;
+                            let mut j = if panels.is_empty() { 0 } else { t & !3 };
                             while j < t {
                                 let mut tmp4 = [0.0f32; 4];
                                 // SAFETY: AVX-512 VNNI and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
@@ -4713,8 +4756,10 @@ impl CpuLayer {
                 .collect();
             let mut gate = vec![0.0f32; t * id];
             let mut up = vec![0.0f32; t * id];
-            self.gate_w.matmul(&post, &mut gate);
-            self.up_w.matmul(&post, &mut up);
+            HostWeight::project_many(
+                &post,
+                &mut [(&self.gate_w, &mut gate), (&self.up_w, &mut up)],
+            );
             let act: Vec<PreparedInput> = gate
                 .chunks_exact(id)
                 .zip(up.chunks_exact(id))
@@ -4777,9 +4822,14 @@ impl CpuLayer {
                     PreparedInput::new_for(v, need_qkv_prep)
                 })
                 .collect();
-            self.q_w.matmul(&normed, &mut q);
-            self.k_w.matmul(&normed, &mut k);
-            self.v_w.matmul(&normed, &mut v);
+            HostWeight::project_many(
+                &normed,
+                &mut [
+                    (&self.q_w, &mut q),
+                    (&self.k_w, &mut k),
+                    (&self.v_w, &mut v),
+                ],
+            );
         }
 
         for (buf, bias, dim) in [
@@ -5068,8 +5118,10 @@ impl CpuLayer {
                 .collect();
             let mut gate = vec![0.0f32; t * id];
             let mut up = vec![0.0f32; t * id];
-            self.gate_w.matmul(&post, &mut gate);
-            self.up_w.matmul(&post, &mut up);
+            HostWeight::project_many(
+                &post,
+                &mut [(&self.gate_w, &mut gate), (&self.up_w, &mut up)],
+            );
             let act: Vec<PreparedInput> = gate
                 .chunks_exact(id)
                 .zip(up.chunks_exact(id))
@@ -6724,6 +6776,49 @@ mod v014_arch_tests {
                     (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
                     "batch5 matmul mismatch at j={j} r={r}: batch={a} single={b}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_prefill_matches_separate_projections() {
+        let make = |rows, q4| {
+            let raw: Vec<_> = (0..rows * 128)
+                .flat_map(|i| f32_to_bf16_bits((i % 37) as f32 / 32.0 - 0.5).to_le_bytes())
+                .collect();
+            let mut w = HostWeight::from_bf16(&raw, rows, 128, q4);
+            w.repack_q4_4row_tiles();
+            w
+        };
+        let inputs: Vec<_> = (0..17)
+            .map(|j| {
+                PreparedInput::new(
+                    (0..128)
+                        .map(|i| ((i + j * 11) % 29) as f32 / 32.0 - 0.5)
+                        .collect(),
+                )
+            })
+            .collect();
+        for weights in [
+            vec![make(163, true), make(16, true), make(16, true)],
+            vec![make(189, true), make(189, true)],
+            vec![make(19, true), make(11, false)],
+        ] {
+            for t in [1, 3, 4, 9, 16, 17] {
+                let mut outputs: Vec<_> = weights
+                    .iter()
+                    .map(|w| vec![f32::NAN; t * w.out_dim()])
+                    .collect();
+                let mut pairs: Vec<_> = weights
+                    .iter()
+                    .zip(outputs.iter_mut().map(Vec::as_mut_slice))
+                    .collect();
+                HostWeight::project_many(&inputs[..t], &mut pairs);
+                for (w, actual) in weights.iter().zip(outputs) {
+                    let mut expected = vec![0.; actual.len()];
+                    w.matmul(&inputs[..t], &mut expected);
+                    assert_eq!(actual, expected);
+                }
             }
         }
     }

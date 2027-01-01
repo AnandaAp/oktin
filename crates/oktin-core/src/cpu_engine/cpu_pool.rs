@@ -190,22 +190,60 @@ pub(super) fn prefill_candidate() -> Option<&'static rayon::ThreadPool> {
 }
 
 // Sample each width once for warmup, then alternate the order of three pairs.
-// Keep timing local to one model and stop reading the clock after calibration.
+// Keep separate state per engine and stage. Skip timing between probe windows.
 #[derive(Default)]
 pub(crate) struct WorkerTuner {
     pub(super) step: usize,
     times: [[std::time::Duration; 3]; 2],
     smaller: bool,
+    settled: usize,
+    refreshing: bool,
 }
 
 impl WorkerTuner {
     const ORDER: [bool; 8] = [false, true, false, true, true, false, false, true];
+
+    const HOLD: usize = 64;
+
+    fn next_sample(&mut self) -> Option<bool> {
+        if self.step == Self::ORDER.len() {
+            if self.settled < Self::HOLD {
+                self.settled += 1;
+                return None;
+            }
+            // Both pools are warm. Recheck in ABBA order to limit drift.
+            self.step = 2;
+            self.settled = 0;
+            self.refreshing = true;
+        }
+        Some(Self::ORDER[self.step])
+    }
 
     fn record(&mut self, elapsed: std::time::Duration) {
         if self.step >= 2 {
             self.times[Self::ORDER[self.step] as usize][(self.step - 2) / 2] = elapsed;
         }
         self.step += 1;
+        if self.step == 6 {
+            // A clear winner must take both pairs by at least 20% in latency.
+            // On a noisy refresh, retain the current selection.
+            let faster = |a: usize, b: usize| {
+                (0..2).all(|i| {
+                    let x = self.times[a][i].as_nanos();
+                    let y = self.times[b][i].as_nanos();
+                    x < y && 5 * x <= 4 * y
+                })
+            };
+            if faster(1, 0) {
+                self.smaller = true;
+            } else if faster(0, 1) {
+                self.smaller = false;
+            } else if !self.refreshing {
+                return;
+            }
+            self.step = Self::ORDER.len();
+            return;
+        }
         if self.step == Self::ORDER.len() {
             for row in &mut self.times {
                 row.sort_unstable();
@@ -230,9 +268,9 @@ impl WorkerTuner {
         if rayon::current_thread_index().is_some() {
             return run_in_cpu_pool(f);
         }
-        let sample = Self::ORDER.get(self.step);
+        let sample = self.next_sample();
         let start = sample.map(|_| std::time::Instant::now());
-        let result = if sample.copied().unwrap_or(self.smaller) {
+        let result = if sample.unwrap_or(self.smaller) {
             candidate.install(f)
         } else {
             run_in_cpu_pool(f)
@@ -241,6 +279,33 @@ impl WorkerTuner {
             self.record(t.elapsed());
         }
         result
+    }
+}
+
+#[test]
+fn worker_tuner_early_exit_and_recheck() {
+    let mut t = WorkerTuner::default();
+    for (window, expected) in [
+        ([10, 8, 7, 10], true),
+        ([10, 8, 11, 9], true),
+        ([7, 10, 10, 8], false),
+    ] {
+        if t.step == 0 {
+            for _ in 0..2 {
+                assert!(t.next_sample().is_some());
+                t.record(std::time::Duration::ZERO);
+            }
+        } else {
+            for _ in 0..WorkerTuner::HOLD {
+                assert_eq!(t.next_sample(), None);
+            }
+        }
+        for (ms, small) in window.into_iter().zip([false, true, true, false]) {
+            assert_eq!(t.next_sample(), Some(small));
+            t.record(std::time::Duration::from_millis(ms));
+        }
+        assert_eq!(t.step, 8);
+        assert_eq!(t.smaller, expected);
     }
 }
 
@@ -317,6 +382,9 @@ fn auto_calibration_is_bounded_and_skips_nested_work() {
     assert_eq!(run_in_cpu_pool(|| t.run(cpu_threads)), 4);
     assert_eq!(t.step, 0);
     for width in [4, 2, 4, 2, 2, 4, 4, 2] {
+        if t.step == 8 {
+            break;
+        }
         assert_eq!(t.run(|| run_in_cpu_pool(cpu_threads)), width);
     }
     let selected = if t.smaller { 2 } else { 4 };
@@ -361,6 +429,9 @@ fn prefill_selects_half_and_respects_nested_work() {
     assert_eq!(run_in_cpu_pool(|| t.compare(pool, cpu_threads)), n);
     assert_eq!(t.step, 0);
     for width in [n, n / 2, n, n / 2, n / 2, n, n, n / 2] {
+        if t.step == 8 {
+            break;
+        }
         assert_eq!(t.compare(pool, || run_in_cpu_pool(cpu_threads)), width);
     }
     assert_eq!(t.step, 8);
