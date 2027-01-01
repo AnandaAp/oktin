@@ -2651,6 +2651,15 @@ impl HostWeight {
         }
     }
 
+    // Eight rows reuse Q8 loads across two tiles. For wider inputs the
+    // four-row kernel avoids a second weight stream and eight live accumulators.
+    // The crossover is a CPU benchmark heuristic, not a layout requirement.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prefer_avx2_eight_rows(m: &Q4Matrix, r0: usize) -> bool {
+        m.tiled_4row && r0.is_multiple_of(8) && m.in_dim < 2048
+    }
+
     #[inline]
     fn dot_chunk_1(&self, r0: usize, x: PreparedInputRef<'_>, chunk: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
@@ -2681,7 +2690,7 @@ impl HostWeight {
             if has_q8 && has_avx2_fma() {
                 let mut i = 0usize;
                 let full_rows = m.out_dim & !3;
-                if m.tiled_4row && (r0 & 7) == 0 {
+                if Self::prefer_avx2_eight_rows(m, r0) {
                     while i + 8 <= n && r0 + i + 7 < full_rows {
                         let mut tmp = [0.0f32; 8];
                         // SAFETY: AVX2+FMA verified, `m.tiled_4row`, `((r0 + i) & 7) == 0`,
@@ -6651,6 +6660,51 @@ mod v014_arch_tests {
         assert_eq!(t_miss.cache_misses, 7);
         drop(miss_cache);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_decode_width_boundary_preserves_four_and_eight_row_bits() {
+        if !has_avx2_fma() {
+            return;
+        }
+        for id in [896, 1984, 2048, 4864, 6144] {
+            let raw: Vec<_> = (0..19 * id)
+                .flat_map(|i| f32_to_bf16_bits(((i * 13 % 101) as f32 - 50.) * 0.023).to_le_bytes())
+                .collect();
+            let mut w = HostWeight::from_bf16(&raw, 19, id, true);
+            let HostWeight::Q4(m) = &w else {
+                panic!("expected Q4")
+            };
+            assert!(!HostWeight::prefer_avx2_eight_rows(m, 0));
+            w.repack_q4_4row_tiles();
+            let HostWeight::Q4(m) = &w else {
+                unreachable!()
+            };
+            assert!(m.tiled_4row);
+            assert!(!HostWeight::prefer_avx2_eight_rows(m, 4));
+            let x = PreparedInput::new(
+                (0..id)
+                    .map(|i| (i / 64 % 5) as f32 * ((i % 29) as f32 - 9.) * 0.031)
+                    .collect(),
+            );
+            for start in [0, 8] {
+                assert_eq!(HostWeight::prefer_avx2_eight_rows(m, start), id < 2048);
+                let mut eight = [0.; 8];
+                let mut four = [[0.; 4]; 2];
+                // SAFETY: AVX2+FMA checked, valid prepared groups of 64 and
+                // two complete, aligned tiles in the 19-row packed matrix.
+                unsafe {
+                    dot_q4_g64_avx2_8rows(m, start, x.as_ref(), &mut eight);
+                    dot_q4_g64_avx2_4rows(m, start, x.as_ref(), &mut four[0]);
+                    dot_q4_g64_avx2_4rows(m, start + 4, x.as_ref(), &mut four[1]);
+                }
+                for (a, b) in eight.into_iter().zip(four.into_iter().flatten()) {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
     }
 
     #[test]
