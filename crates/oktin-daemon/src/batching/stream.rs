@@ -40,6 +40,7 @@ impl Stream {
                 break End::Done;
             }
         };
+        usage.cached_tokens = self.output.cached.load(Ordering::Acquire) as u64;
         let line = match terminal {
             End::Done => {
                 let _ = emitter.flush(writer, id);

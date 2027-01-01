@@ -6,6 +6,20 @@ struct Probe {
     cleared: Vec<usize>,
     fail: bool,
 }
+impl KvTransfer for Probe {
+    fn kv_layout(&self) -> Result<String, String> {
+        Ok("probe-u32".into())
+    }
+    fn kv_block_bytes(&self, block: usize) -> Result<usize, String> {
+        Ok(block * 4)
+    }
+    fn export_kv(&mut self, _: usize, _: &[usize]) -> Result<Vec<u8>, String> {
+        unreachable!()
+    }
+    fn import_kv(&mut self, _: usize, _: &[usize], _: &[u8]) -> Result<(), String> {
+        unreachable!()
+    }
+}
 impl PagedBackend for Probe {
     fn prepare_paged(&mut self, _: usize, _: usize) -> Result<(), String> {
         Ok(())
@@ -272,7 +286,8 @@ fn independent_rng_matches_solo_and_eos_is_not_emitted() {
 
 #[test]
 fn owner_wakes_when_idle_for_trim_and_new_requests() {
-    let service = BatchService::start(config(), Probe::default(), |_| [10, 20, 30, 40]).unwrap();
+    let service =
+        BatchService::start(config(), Probe::default(), |_| [10, 20, 30, 40], None).unwrap();
 
     assert_eq!(*service.request_trim().wait(), 777);
     assert_eq!(service.memory(), [10, 20, 30, 40]);

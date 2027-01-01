@@ -1467,6 +1467,221 @@ impl CpuResidentEngine {
     }
 }
 
+impl CpuResidentEngine {
+    fn validate_snapshot_shape(&self, block_size: usize) -> Result<usize, String> {
+        self.validate_paged_architecture()?;
+        self.validate_paged_features()?;
+        self.validate_paged_dimensions()?;
+        if self.layers.is_empty() || block_size == 0 || block_size > self.cfg.max_seq {
+            return Err("invalid KV snapshot dimensions".into());
+        }
+        if let Some(paged) = &self.paged
+            && (paged.block_size != block_size || paged.layers.len() != self.layers.len())
+        {
+            return Err("paged KV block size or layer count mismatch".into());
+        }
+        block_size
+            .checked_mul(self.cfg.kv_dim)
+            .and_then(|v| v.checked_mul(self.layers.len()))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    fn validate_snapshot_blocks(
+        &self,
+        block_size: usize,
+        blocks: &[usize],
+    ) -> Result<usize, String> {
+        let block_bytes = self.validate_snapshot_shape(block_size)?;
+        let tokens = blocks
+            .len()
+            .checked_mul(block_size)
+            .ok_or("KV prefix size overflow")?;
+        if tokens > self.cfg.max_seq {
+            return Err("KV prefix exceeds context capacity".into());
+        }
+        if let Some(paged) = &self.paged {
+            let mut ids = std::collections::HashSet::new();
+            for &id in blocks {
+                if id >= paged.num_blocks || !ids.insert(id) {
+                    return Err("invalid or duplicate KV page".into());
+                }
+            }
+        } else if blocks.iter().copied().ne(0..blocks.len()) {
+            return Err("contiguous KV snapshots require consecutive block IDs".into());
+        }
+        block_bytes
+            .checked_mul(blocks.len())
+            .ok_or_else(|| "KV snapshot size overflow".into())
+    }
+
+    fn export_contiguous_blocks(
+        &self,
+        block_size: usize,
+        blocks: &[usize],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let hd = self.cfg.head_dim;
+        let head_values = blocks
+            .len()
+            .checked_mul(block_size)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or("KV prefix size overflow")?;
+        for layer in &self.layers {
+            if layer.kv.head_dim != hd
+                || layer.kv.k.len() != self.cfg.num_kv_heads
+                || layer.kv.v.len() != self.cfg.num_kv_heads
+                || layer
+                    .kv
+                    .k
+                    .iter()
+                    .chain(&layer.kv.v)
+                    .any(|head| head.len() < head_values)
+            {
+                return Err("contiguous KV prefix is not initialized".into());
+            }
+        }
+        for &block in blocks {
+            for layer in &self.layers {
+                for heads in [&layer.kv.k, &layer.kv.v] {
+                    for pos in block * block_size..(block + 1) * block_size {
+                        for head in heads {
+                            for value in &head[pos * hd..(pos + 1) * hd] {
+                                out.extend_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn import_contiguous_blocks(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let hd = self.cfg.head_dim;
+        let head_values = blocks
+            .len()
+            .checked_mul(block_size)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or("KV prefix size overflow")?;
+        let make_heads = || -> Result<Vec<Vec<u16>>, String> {
+            let mut heads = Vec::new();
+            heads
+                .try_reserve_exact(self.cfg.num_kv_heads)
+                .map_err(|_| "KV allocation failed")?;
+            for _ in 0..self.cfg.num_kv_heads {
+                let mut head = Vec::new();
+                head.try_reserve_exact(head_values)
+                    .map_err(|_| "KV allocation failed")?;
+                head.resize(head_values, 0);
+                heads.push(head);
+            }
+            Ok(heads)
+        };
+        let mut caches = Vec::new();
+        caches
+            .try_reserve_exact(self.layers.len())
+            .map_err(|_| "KV allocation failed")?;
+        for _ in &self.layers {
+            caches.push(HeadMajorKv {
+                k: make_heads()?,
+                v: make_heads()?,
+                head_dim: hd,
+            });
+        }
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        let mut input = chunks.iter();
+        for &block in blocks {
+            for cache in &mut caches {
+                for heads in [&mut cache.k, &mut cache.v] {
+                    for pos in block * block_size..(block + 1) * block_size {
+                        for head in heads.iter_mut() {
+                            for value in &mut head[pos * hd..(pos + 1) * hd] {
+                                let raw = input.next().ok_or("invalid KV snapshot size")?;
+                                *value = u16::from_le_bytes([raw[0], raw[1]]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !remainder.is_empty() || input.next().is_some() {
+            return Err("invalid KV snapshot size".into());
+        }
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+        self.cached_tokens.clear();
+        for (layer, cache) in self.layers.iter_mut().zip(caches) {
+            layer.clear();
+            layer.kv = cache;
+        }
+        Ok(())
+    }
+}
+
+impl oktin_backend::KvTransfer for CpuResidentEngine {
+    fn kv_layout(&self) -> Result<String, String> {
+        // Architecture-specific recurrent/positional state is not represented by KV pages.
+        self.validate_snapshot_shape(self.paged.as_ref().map_or(1, |p| p.block_size))?;
+        let c = &self.cfg;
+        Ok(format!(
+            "cpu:{}:bf16:v1:layers={}:hidden={}:q={}:kv={}:heads={}:kv_heads={}:head_dim={}:rotary={}:rope={:08x}",
+            if self.paged.is_some() {
+                "paged"
+            } else {
+                "head-major"
+            },
+            self.layers.len(),
+            c.hidden,
+            c.q_dim,
+            c.kv_dim,
+            c.num_heads,
+            c.num_kv_heads,
+            c.head_dim,
+            c.rotary_dim,
+            c.rope_theta.to_bits()
+        ))
+    }
+
+    fn kv_block_bytes(&self, block_size: usize) -> Result<usize, String> {
+        self.validate_snapshot_shape(block_size)
+    }
+
+    fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
+        let len = self.validate_snapshot_blocks(block_size, blocks)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| "KV snapshot allocation failed")?;
+        if let Some(paged) = &self.paged {
+            paged.export_blocks(blocks, &mut out)?;
+        } else if !blocks.is_empty() {
+            self.export_contiguous_blocks(block_size, blocks, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn import_kv(
+        &mut self,
+        block_size: usize,
+        blocks: &[usize],
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let len = self.validate_snapshot_blocks(block_size, blocks)?;
+        if bytes.len() != len {
+            return Err("invalid KV snapshot size".into());
+        }
+        if let Some(paged) = &mut self.paged {
+            paged.import_blocks(blocks, self.cfg.kv_dim, bytes)
+        } else {
+            self.import_contiguous_blocks(block_size, blocks, bytes)
+        }
+    }
+}
+
 impl oktin_backend::PagedBackend for CpuResidentEngine {
     fn prepare_paged(&mut self, block_size: usize, num_blocks: usize) -> Result<(), String> {
         self.validate_paged_capacity(block_size, num_blocks)?;
@@ -1523,6 +1738,41 @@ impl oktin_backend::PagedBackend for CpuResidentEngine {
 }
 
 impl oktin_backend::ComputeBackend for CpuResidentEngine {
+    fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
+        Some(self)
+    }
+
+    fn restore_prefix_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if self.paged.is_some() || tokens.len() > self.cfg.max_seq {
+            return Err("invalid contiguous KV token history".into());
+        }
+        let count = tokens
+            .len()
+            .checked_mul(self.cfg.head_dim)
+            .ok_or("KV prefix size overflow")?;
+        if self.layers.iter().any(|layer| {
+            layer.kv.head_dim != self.cfg.head_dim
+                || layer.kv.k.len() != self.cfg.num_kv_heads
+                || layer.kv.v.len() != self.cfg.num_kv_heads
+                || layer
+                    .kv
+                    .k
+                    .iter()
+                    .chain(&layer.kv.v)
+                    .any(|head| head.len() != count)
+        }) {
+            return Err("token history does not match the contiguous KV prefix".into());
+        }
+        let mut history = Vec::new();
+        history
+            .try_reserve_exact(tokens.len())
+            .map_err(|_| "token history allocation failed")?;
+        history.extend_from_slice(tokens);
+        oktin_protocol::zeroize_u32(&mut self.cached_tokens);
+        self.cached_tokens = history;
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "cpu"
     }
@@ -1535,7 +1785,9 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
             ));
         }
         self.clear_kv();
-        Ok(self.forward_logits(tokens, 0))
+        let logits = self.forward_logits(tokens, 0);
+        self.cached_tokens.extend_from_slice(tokens);
+        Ok(logits)
     }
 
     fn decode_step(
@@ -1543,7 +1795,11 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
         token_id: u32,
         pos: usize,
     ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
-        Ok(self.forward_logits(&[token_id], pos))
+        let logits = self.forward_logits(&[token_id], pos);
+        if self.cached_tokens.len() == pos {
+            self.cached_tokens.push(token_id);
+        }
+        Ok(logits)
     }
 
     fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
@@ -1909,6 +2165,104 @@ mod tests {
                 paged: None,
             }
         }
+    }
+
+    #[test]
+    fn snapshot_restores_a_prefix_on_different_pages() {
+        use oktin_backend::{KvTransfer, PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |tokens: Vec<u32>, positions: Vec<usize>, pages: Vec<usize>| PagedBatch {
+            block_size: 2,
+            seq_indices: vec![0; tokens.len()],
+            tokens,
+            positions,
+            block_tables: vec![pages],
+            logits_rows: vec![],
+        };
+        engine
+            .forward_batch(&batch(vec![1, 2, 3, 4], vec![0, 1, 2, 3], vec![4, 1]))
+            .unwrap();
+        engine
+            .forward_batch(&batch(vec![8, 9], vec![0, 1], vec![6]))
+            .unwrap();
+        let unrelated = engine.export_kv(2, &[6]).unwrap();
+        let snapshot = engine.export_kv(2, &[4, 1]).unwrap();
+        assert_eq!(snapshot.len(), 2 * engine.kv_block_bytes(2).unwrap());
+        engine.import_kv(2, &[5, 2], &snapshot).unwrap();
+        assert_eq!(engine.export_kv(2, &[5, 2]).unwrap(), snapshot);
+        assert_eq!(engine.export_kv(2, &[6]).unwrap(), unrelated);
+        let continuation = PagedBatch {
+            logits_rows: vec![0],
+            ..batch(vec![5], vec![4], vec![5, 2, 7])
+        };
+        let got = engine.forward_batch(&continuation).unwrap();
+        let expected = make_test_engine().forward_logits(&[1, 2, 3, 4, 5], 0);
+        assert_logits_close(&got, &[expected]);
+    }
+
+    #[test]
+    fn snapshot_rejects_bad_pages_and_bytes_without_modifying_live_pages() {
+        use oktin_backend::{KvTransfer, PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        engine.prepare_paged(2, 8).unwrap();
+        engine
+            .forward_batch(&PagedBatch {
+                block_size: 2,
+                tokens: vec![1, 2, 3],
+                positions: vec![0, 1, 2],
+                seq_indices: vec![0, 0, 0],
+                block_tables: vec![vec![4, 1]],
+                logits_rows: vec![],
+            })
+            .unwrap();
+        let good = engine.export_kv(2, &[4]).unwrap();
+        assert!(engine.export_kv(2, &[1]).is_err());
+        assert!(engine.export_kv(2, &[8]).is_err());
+        assert!(engine.export_kv(1, &[4]).is_err());
+        assert!(engine.import_kv(2, &[4], &good[..good.len() - 1]).is_err());
+        assert!(
+            engine
+                .import_kv(2, &[4, 4], &[good.clone(), good.clone()].concat())
+                .is_err()
+        );
+        assert!(engine.import_kv(2, &[8], &good).is_err());
+        assert_eq!(engine.export_kv(2, &[4]).unwrap(), good);
+    }
+
+    #[test]
+    fn snapshot_restores_contiguous_cpu_cache_and_reset() {
+        use oktin_backend::KvTransfer;
+        let mut source = make_test_engine();
+        source.forward_logits(&[1, 2, 3, 4], 0);
+        let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let mut restored = make_test_engine();
+        restored.import_kv(2, &[0, 1], &snapshot).unwrap();
+        let got = restored.forward_logits(&[5], 4);
+        let expected = make_test_engine().forward_logits(&[1, 2, 3, 4, 5], 0);
+        assert_logits_close(&[got], &[expected]);
+        assert!(source.export_kv(2, &[1, 0]).is_err());
+        assert!(
+            source
+                .import_kv(2, &[1], &snapshot[..snapshot.len() / 2])
+                .is_err()
+        );
+        restored.import_kv(2, &[], &[]).unwrap();
+        assert!(restored.export_kv(2, &[0]).is_err());
+    }
+
+    #[test]
+    fn snapshot_restores_cpu_token_history_for_continued_decoding() {
+        use oktin_backend::{ComputeBackend, KvTransfer};
+        let mut source = make_test_engine();
+        source.prefill(&[1, 2, 3, 4]).unwrap();
+        let snapshot = source.export_kv(2, &[0, 1]).unwrap();
+        let mut restored = make_test_engine();
+        restored.import_kv(2, &[0, 1], &snapshot).unwrap();
+        assert!(restored.restore_prefix_tokens(&[1, 2]).is_err());
+        restored.restore_prefix_tokens(&[1, 2, 3, 4]).unwrap();
+        restored.decode_step(5, 4).unwrap();
+        assert_eq!(restored.cached_tokens, vec![1, 2, 3, 4, 5]);
     }
 
     #[test]

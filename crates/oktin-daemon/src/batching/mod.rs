@@ -8,7 +8,7 @@ mod tests;
 
 pub use config::{BatchConfig, BatchOptions};
 use oktin_backend::{
-    PagedBackend, PagedBatch,
+    KvTransfer, PagedBackend, PagedBatch, PrefixSnapshots, SnapshotConfig,
     math::{SamplingConfig, sample_logits},
 };
 use oktin_kv::paged::{PagedBlockTable, PagedKvAllocator};
@@ -52,6 +52,7 @@ pub(crate) enum End {
 /// is independent of buffer space, even with 128 unread tokens.
 #[derive(Default)]
 struct Delivery {
+    cached: AtomicUsize,
     state: Mutex<Pending>,
     ready: Condvar,
 }
@@ -206,6 +207,7 @@ impl BatchService {
         let inbox = Arc::new(Inbox::default());
         inbox.free.store(cfg.total_kv_blocks, Ordering::Relaxed);
         let runner = Runner {
+            snapshots: None,
             config: cfg,
             inbox: Arc::clone(&inbox),
             backend,
@@ -216,12 +218,18 @@ impl BatchService {
         Ok((Self { inbox, config }, runner))
     }
 
-    pub(crate) fn start<B: PagedBackend + 'static>(
+    pub(crate) fn start<B: PagedBackend + KvTransfer + 'static>(
         config: BatchConfig,
         backend: B,
         measure: fn(&B) -> [usize; 4],
+        cache: Option<(&SnapshotConfig, oktin_protocol::ZdrPolicy)>,
     ) -> Result<Self, String> {
         let (service, mut runner) = Self::pair(config, backend)?;
+        runner.snapshots = cache
+            .map(|(options, policy)| {
+                options.bind(policy, &runner.backend, config.scheduler.block_size)
+            })
+            .transpose()?;
         runner.measure = measure;
         runner.update_memory();
         std::thread::Builder::new()
@@ -323,25 +331,41 @@ impl crate::DaemonState {
     /// Move the resident engine into a dedicated model thread. Legacy trim,
     /// prefix reuse, and per-connection sampling must not modify its cache.
     pub fn start_batching(&self, config: BatchConfig) -> Result<(), String> {
+        self.start_batching_with_snapshots(config, None)
+    }
+
+    pub fn start_batching_with_snapshots(
+        &self,
+        config: BatchConfig,
+        snapshots: Option<&SnapshotConfig>,
+    ) -> Result<(), String> {
         if self.batching.get().is_some() {
             return Err("batching already initialized".into());
         }
-        let service = self.take_batch_engine(config)?;
+        let service = self.take_batch_engine(config, snapshots)?;
         self.batching
             .set(service)
             .map_err(|_| "batching already initialized".into())
     }
 
-    fn take_batch_engine(&self, config: BatchConfig) -> Result<BatchService, String> {
+    fn take_batch_engine(
+        &self,
+        config: BatchConfig,
+        snapshots: Option<&SnapshotConfig>,
+    ) -> Result<BatchService, String> {
+        let cache = snapshots.map(|s| (s, self.zdr));
         let cpu = self
             .cpu_q4_engine
             .lock()
             .map_err(|_| "CPU engine lock failed")?
             .take();
         if let Some(engine) = cpu {
-            return BatchService::start(config, engine, |e| {
-                [e.weights_bytes(), e.kv_cache_bytes(), e.scratch_bytes(), 0]
-            });
+            return BatchService::start(
+                config,
+                engine,
+                |e| [e.weights_bytes(), e.kv_cache_bytes(), e.scratch_bytes(), 0],
+                cache,
+            );
         }
         #[cfg(feature = "cuda")]
         {
@@ -352,14 +376,19 @@ impl crate::DaemonState {
                 .map_err(|_| "CUDA engine lock failed")?
                 .take()
                 .ok_or("paged batching needs a loaded CPU or full CUDA resident model")?;
-            BatchService::start(config, engine, |e| {
-                [
-                    e.weights_bytes(),
-                    e.kv_cache_bytes(),
-                    e.scratch_bytes(),
-                    e.total_vram_bytes(),
-                ]
-            })
+            BatchService::start(
+                config,
+                engine,
+                |e| {
+                    [
+                        e.weights_bytes(),
+                        e.kv_cache_bytes(),
+                        e.scratch_bytes(),
+                        e.total_vram_bytes(),
+                    ]
+                },
+                cache,
+            )
         }
         #[cfg(not(feature = "cuda"))]
         Err("paged batching needs a loaded CPU resident model".into())

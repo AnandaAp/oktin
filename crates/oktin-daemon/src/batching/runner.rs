@@ -5,12 +5,13 @@ pub(super) struct Runner<B> {
     pub(super) config: ContinuousSchedulerConfig,
     pub(super) inbox: Arc<Inbox>,
     pub(super) backend: B,
+    pub(super) snapshots: Option<PrefixSnapshots>,
     pub(super) measure: fn(&B) -> [usize; 4],
     pub(super) active: Vec<Job>,
     pub(super) pages: PagedKvAllocator,
 }
 
-impl<B: PagedBackend> Runner<B> {
+impl<B: PagedBackend + KvTransfer> Runner<B> {
     pub(super) fn update_memory(&self) {
         let values = (self.measure)(&self.backend);
         *self.inbox.memory.lock().unwrap_or_else(|e| e.into_inner()) = values;
@@ -107,7 +108,9 @@ impl<B: PagedBackend> Runner<B> {
 
     pub(super) fn step(&mut self) -> Result<(), String> {
         self.retire()?;
+        let previous = self.active.len();
         self.admit();
+        self.restore(previous)?;
         if self.active.is_empty() {
             return Ok(());
         }
@@ -117,10 +120,46 @@ impl<B: PagedBackend> Runner<B> {
             .fetch_max(batch.block_tables.len(), Ordering::Relaxed);
         let result = self.backend.forward_batch(&batch);
         oktin_protocol::zeroize_u32(&mut batch.tokens);
-        self.sample_rows(&batch, result?)?;
+        let logits = result?;
+        self.publish(&batch);
+        self.sample_rows(&batch, logits)?;
         self.retire()?;
         self.update_memory();
         Ok(())
+    }
+
+    fn restore(&mut self, previous: usize) -> Result<(), String> {
+        let Some(cache) = &self.snapshots else {
+            return Ok(());
+        };
+        for job in &mut self.active[previous..] {
+            if let Some((count, bytes)) = cache.lookup(&job.tokens) {
+                job.table = self.pages.allocate_seq(count)?;
+                self.backend
+                    .import_kv(self.config.block_size, &job.table.block_ids, &bytes)?;
+                job.output.cached.store(count, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, batch: &PagedBatch) {
+        let Some(cache) = &self.snapshots else { return };
+        for &row in &batch.logits_rows {
+            let job = &self.active[batch.seq_indices[row]];
+            // Publish only evaluated prompt rows. Decode rows may include
+            // an uncommitted sampled token, and the final page is private.
+            if job.tokens.len() != job.prompt_len || job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            let end = cache.cacheable(job.prompt_len);
+            if end > job.output.cached.load(Ordering::Acquire) {
+                let ids = &job.table.block_ids[..end / self.config.block_size];
+                if let Err(e) = cache.publish(&mut self.backend, &job.tokens[..end], ids) {
+                    eprintln!("KV snapshot skipped: {e}");
+                }
+            }
+        }
     }
 
     fn sample_rows(&mut self, batch: &PagedBatch, mut logits: Vec<Vec<f32>>) -> Result<(), String> {

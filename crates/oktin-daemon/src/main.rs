@@ -130,6 +130,7 @@ fn cmd_up(args: &[String]) {
             _ => {}
         }
     }
+    let ssd = cli::ssd::Options::parse(args, zdr).unwrap_or_else(invalid_batch_config);
     let batch_options = oktin_daemon::batching::BatchOptions::parse(
         args,
         std::env::var("OKTIN_MAX_CONCURRENT").ok().as_deref(),
@@ -161,6 +162,9 @@ fn cmd_up(args: &[String]) {
         "--zdr-mode",
         "--devices",
         "--gpu-split",
+        "--kv-cache-ssd",
+        "--kv-cache-ssd-mib",
+        "--kv-cache-scope",
     ];
     let speculation = Speculation::from_args(args, &serve_value_flags);
     if speculation.mode == Some(SpeculativeMode::Draft) && device_mode == DeviceMode::Cpu {
@@ -336,7 +340,10 @@ fn cmd_up(args: &[String]) {
         );
     }
 
-    let use_paging = batch_options.enabled;
+    // CPU and CUDA attach snapshots to the paged executor, including for
+    // a single sequence. ROCm uses the contiguous ComputeBackend path.
+    let use_paging = batch_options.enabled
+        || (ssd.is_some() && (device_mode == DeviceMode::Cpu || cfg!(feature = "cuda")));
     let default_context = if cfg!(feature = "cuda")
         && device_mode != DeviceMode::Cpu
         && matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16)
@@ -787,9 +794,20 @@ fn cmd_up(args: &[String]) {
         }
     }
 
+    let snapshots = ssd
+        .map(|options| {
+            let model = state
+                .model
+                .as_deref()
+                .ok_or("SSD cache requires a loaded model")?;
+            let profile = format!("{}:{:?}", quant_policy.label(), explicit_kv_quant_str);
+            options.config(model, &profile)
+        })
+        .transpose()
+        .unwrap_or_else(invalid_batch_config);
     if let Some(cfg) = batch {
         state
-            .start_batching(cfg)
+            .start_batching_with_snapshots(cfg, snapshots.as_ref())
             .unwrap_or_else(invalid_batch_config);
         loaded_max_seq = Some(cfg.max_model_len);
         let sc = cfg.scheduler;
@@ -804,6 +822,19 @@ fn cmd_up(args: &[String]) {
             sc.block_size,
             (sc.total_kv_blocks / cfg.max_model_len.div_ceil(sc.block_size)).min(sc.max_num_seqs)
         );
+    } else if let Some(config) = snapshots {
+        let mut locked = state
+            .backend_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let transfer = locked
+            .as_mut()
+            .and_then(|b| b.kv_transfer())
+            .unwrap_or_else(|| invalid_batch_config("no snapshot-capable resident backend".into()));
+        let bound = config
+            .bind(zdr, transfer, 16)
+            .unwrap_or_else(invalid_batch_config);
+        let _ = state.snapshots.set(bound);
     }
     if let Some(limit) = loaded_max_seq {
         state
