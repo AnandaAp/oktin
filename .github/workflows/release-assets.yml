@@ -262,7 +262,7 @@ jobs:
         with:
           cuda: "12.9.0"
           method: "network"
-          sub-packages: '["nvcc", "cudart", "cuda_cccl"]'
+          sub-packages: '["nvcc", "cudart"]'
       - name: Build Windows CUDA sm_61 release binary
         shell: pwsh
         env:
