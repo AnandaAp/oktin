@@ -3337,10 +3337,24 @@ impl CpuModelConfig {
             } else {
                 (kvd / hd).max(1)
             };
-            if qd != nh * hd {
+            let expected_qd = nh * hd;
+            let gated_qd = meta
+                .linear_attention
+                .is_some_and(|config| config.attn_output_gate)
+                .then(|| expected_qd.saturating_mul(2));
+            let q_dim = if gated_qd == Some(qd) {
+                expected_qd
+            } else {
+                qd
+            };
+            if q_dim != expected_qd {
                 return Err(format!(
-                    "q_proj row mismatch: got {qd}, expected {} ({nh}*{hd})",
-                    nh * hd
+                    "q_proj row mismatch: got {qd}, expected {expected_qd} ({nh}*{hd}){}",
+                    if gated_qd.is_some() {
+                        " or fused Q/gate rows"
+                    } else {
+                        ""
+                    }
                 ));
             }
             if kvd != nkv * hd {
@@ -3349,7 +3363,7 @@ impl CpuModelConfig {
                     nkv * hd
                 ));
             }
-            (qd, kvd, nh, nkv, hd)
+            (q_dim, kvd, nh, nkv, hd)
         } else if let (Some(qd), Some(kvd)) = (
             shape0_opt(&format!("{layer_prefix}0.attention.self.query.weight")),
             shape0_opt(&format!("{layer_prefix}0.attention.self.key.weight")),
@@ -3889,6 +3903,8 @@ pub struct CpuLayer {
     pub down_w: HostWeight,
     pub down_b: Option<Vec<f32>>,
     pub has_gate: bool,
+    /// Qwen3.5 full attention fuses per-head Q and sigmoid output-gate projections.
+    pub attn_output_gate: bool,
     pub moe: Option<CpuMoeBlock>,
     pub linear_attn: Option<CpuLinearAttn>,
     kv: HeadMajorKv,
@@ -4159,6 +4175,7 @@ impl CpuLayer {
                 down_w: weight("output.dense.weight")?,
                 down_b: vec_opt("output.dense.bias")?,
                 has_gate: false,
+                attn_output_gate: false,
                 moe: None,
                 linear_attn: None,
                 kv: HeadMajorKv::default(),
@@ -4393,6 +4410,26 @@ impl CpuLayer {
             (qw, qb, kw, kb, vw, vb)
         };
 
+        let attn_output_gate = !has_gdn
+            && meta
+                .linear_attention
+                .is_some_and(|config| config.attn_output_gate);
+        if attn_output_gate {
+            let head_dim = meta.head_dim.unwrap_or_else(|| {
+                (meta.hidden_size as usize / (meta.num_attention_heads as usize).max(1)).max(1)
+            });
+            let expected = (meta.num_attention_heads as usize)
+                .checked_mul(head_dim)
+                .and_then(|dim| dim.checked_mul(2))
+                .ok_or_else(|| "Qwen3.5 gated q_proj dimension overflow".to_string())?;
+            if q_w.out_dim() != expected {
+                return Err(format!(
+                    "Qwen3.5 attn_output_gate requires fused q_proj out_dim={expected}, got {} in layer {l}",
+                    q_w.out_dim()
+                ));
+            }
+        }
+
         // Load MLP: Dense (gate/up/down), Phi-3/4 fused (gate_up_proj), or Sparse MoE (Mixtral/Qwen-MoE)
         let mixtral_router = format!("{layer_base}block_sparse_moe.gate.weight");
         let qwen_router = format!("{layer_base}mlp.gate.weight");
@@ -4550,6 +4587,7 @@ impl CpuLayer {
             down_w,
             down_b: None,
             has_gate: true,
+            attn_output_gate,
             moe,
             linear_attn,
             kv: HeadMajorKv::default(),
@@ -4836,8 +4874,9 @@ impl CpuLayer {
 
         let need_qkv_prep =
             self.q_w.needs_q4_prep() || self.k_w.needs_q4_prep() || self.v_w.needs_q4_prep();
+        let projected_q_dim = if self.attn_output_gate { qd * 2 } else { qd };
         let mut q = std::mem::take(&mut scratch.q);
-        q.resize(t * qd, 0.0);
+        q.resize(t * projected_q_dim, 0.0);
         let mut k = std::mem::take(&mut scratch.k);
         k.resize(t * kvd, 0.0);
         let mut v = std::mem::take(&mut scratch.v);
@@ -4886,11 +4925,25 @@ impl CpuLayer {
                 }
             }
         }
+        if self.attn_output_gate {
+            let mut q_gate = std::mem::take(&mut scratch.q_gate);
+            q_gate.resize(t * qd, 0.0);
+            for (token, projected) in q.chunks_exact_mut(projected_q_dim).enumerate() {
+                let split = crate::linear_attn::split_qwen35_q_gate(
+                    projected,
+                    &mut q_gate[token * qd..(token + 1) * qd],
+                    cfg.num_heads,
+                    hd,
+                );
+                assert!(split, "invalid fused Qwen3.5 Q/gate projection layout");
+            }
+            scratch.q_gate = q_gate;
+        }
         // Optional per-head QK-Norm (Qwen3, Gemma 3) applied before RoPE.
         if let Some(ref qn) = self.q_norm
             && qn.len() == hd
         {
-            for head_slice in q.chunks_exact_mut(hd) {
+            for head_slice in q[..t * qd].chunks_exact_mut(hd) {
                 rmsnorm_inplace(head_slice, qn, cfg.rms_eps);
             }
         }
@@ -5030,6 +5083,16 @@ impl CpuLayer {
             }
         }
 
+        if self.attn_output_gate {
+            for token in 0..t {
+                let attn_base = token * qd;
+                let applied = crate::linear_attn::apply_sigmoid_gate_inplace(
+                    &mut attn[attn_base..attn_base + qd],
+                    &scratch.q_gate[attn_base..attn_base + qd],
+                );
+                assert!(applied, "invalid Qwen3.5 attention output-gate layout");
+            }
+        }
         let need_o_prep = self.o_w.needs_q4_prep();
         let mut proj = std::mem::take(&mut scratch.proj);
         proj.resize(t * h, 0.0);
@@ -5245,6 +5308,7 @@ impl oktin_backend::HybridCpuOverflow for CpuOverflowRunner {
 #[derive(Default)]
 pub struct CpuDecodeScratch {
     q: Vec<f32>,
+    q_gate: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
     attn: Vec<f32>,
@@ -5278,6 +5342,7 @@ impl CpuDecodeScratch {
     pub fn zeroize_and_clear(&mut self) {
         for buf in [
             &mut self.q,
+            &mut self.q_gate,
             &mut self.k,
             &mut self.v,
             &mut self.attn,
@@ -5295,6 +5360,7 @@ impl CpuDecodeScratch {
 
     pub fn memory_bytes(&self) -> usize {
         (self.q.capacity()
+            + self.q_gate.capacity()
             + self.k.capacity()
             + self.v.capacity()
             + self.attn.capacity()
@@ -5498,6 +5564,7 @@ mod v014_arch_tests {
             down_w: make_w(hidden, inter_dim, 7),
             down_b: None,
             has_gate: true,
+            attn_output_gate: false,
             moe: None,
             linear_attn: None,
             kv: HeadMajorKv::default(),
@@ -6032,6 +6099,7 @@ mod v014_arch_tests {
             down_w: mk_w(),
             down_b: None,
             has_gate: true,
+            attn_output_gate: false,
             moe: None,
             linear_attn: None,
             kv: HeadMajorKv::default(),
@@ -6231,6 +6299,162 @@ mod v014_arch_tests {
         assert_eq!(layer.memory_bytes(), b0);
         assert!(hidden.iter().all(|v| v.is_finite()));
         assert!(hidden.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-4));
+    }
+
+    #[test]
+    fn test_qwen35_full_attention_output_gate_forward() {
+        use oktin_loader::{
+            LinearAttentionConfig, LoaderError, ModelFormat, ModelMetadata, TensorDtype,
+            TensorEntry,
+        };
+        struct MockGatedAttention {
+            meta: ModelMetadata,
+            entries: Vec<TensorEntry>,
+            data: Vec<u8>,
+        }
+        impl ModelFormatLoader for MockGatedAttention {
+            fn format(&self) -> ModelFormat {
+                ModelFormat::SafeTensors
+            }
+            fn metadata(&self) -> &ModelMetadata {
+                &self.meta
+            }
+            fn tensor_entries(&self) -> &[TensorEntry] {
+                &self.entries
+            }
+            fn weights_slice(&self, name: &str) -> Result<&[u8], LoaderError> {
+                let e = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
+                let start = e.data_offset as usize;
+                Ok(&self.data[start..start + e.byte_len])
+            }
+            fn advise_tensor(&self, _name: &str, _hint: AdviceHint) -> Result<(), LoaderError> {
+                Ok(())
+            }
+        }
+
+        let h = 8usize;
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>, values: &[f32]| {
+            assert_eq!(values.len(), shape.iter().product::<usize>());
+            let offset = data.len() as u64;
+            for value in values {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: TensorDtype::F32,
+                shape,
+                data_offset: offset,
+                byte_len: values.len() * 4,
+                quant_meta: None,
+            });
+        };
+        push(
+            "model.layers.0.input_layernorm.weight",
+            vec![h],
+            &vec![1.0; h],
+        );
+        push(
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![h],
+            &vec![1.0; h],
+        );
+        // Fused per-head Q/gate projection: Q rows followed by their gate rows (one head).
+        let q_gate_values: Vec<f32> = (0..2 * h)
+            .flat_map(|row| {
+                let value = if row < h {
+                    0.25
+                } else if (row - h) % 2 == 0 {
+                    2.0
+                } else {
+                    -2.0
+                };
+                std::iter::repeat_n(value, h)
+            })
+            .collect();
+        push(
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![2 * h, h],
+            &q_gate_values,
+        );
+        push(
+            "model.layers.0.self_attn.k_proj.weight",
+            vec![h, h],
+            &vec![0.125; h * h],
+        );
+        push(
+            "model.layers.0.self_attn.v_proj.weight",
+            vec![h, h],
+            &vec![0.125; h * h],
+        );
+        let identity: Vec<f32> = (0..h)
+            .flat_map(|row| (0..h).map(move |col| if row == col { 1.0 } else { 0.0 }))
+            .collect();
+        push(
+            "model.layers.0.self_attn.o_proj.weight",
+            vec![h, h],
+            &identity,
+        );
+        push(
+            "model.layers.0.mlp.gate_proj.weight",
+            vec![h, h],
+            &vec![0.0; h * h],
+        );
+        push(
+            "model.layers.0.mlp.up_proj.weight",
+            vec![h, h],
+            &vec![0.0; h * h],
+        );
+        push(
+            "model.layers.0.mlp.down_proj.weight",
+            vec![h, h],
+            &vec![0.0; h * h],
+        );
+        let loader = MockGatedAttention {
+            meta: ModelMetadata {
+                format: ModelFormat::SafeTensors,
+                model_type: "qwen3_5".to_string(),
+                hidden_size: h as u32,
+                layer_count: 1,
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
+                head_dim: Some(h),
+                intermediate_size: h as u32,
+                rms_norm_eps: 1e-6,
+                layer_types: vec!["full_attention".to_string()],
+                linear_attention: Some(LinearAttentionConfig {
+                    conv_kernel_dim: 4,
+                    num_key_heads: 1,
+                    num_value_heads: 1,
+                    key_head_dim: h,
+                    value_head_dim: h,
+                    full_attention_interval: 1,
+                    attn_output_gate: true,
+                }),
+                ..ModelMetadata::default()
+            },
+            entries,
+            data,
+        };
+        let mut layer = CpuLayer::load(&loader, 0, false).expect("gated attention layer");
+        assert!(layer.attn_output_gate);
+        let cfg = CpuModelConfig::from_loader(&loader, 8).expect("cfg");
+        let rope = Rope::new_partial(h, h, 10_000_000.0);
+        let mut hidden = vec![1.0; h];
+        layer.forward(&mut hidden, 0, &cfg, &rope);
+        for (i, value) in hidden.iter().enumerate() {
+            let gate = if i % 2 == 0 { 16.0f32 } else { -16.0 };
+            let expected = 1.0 + 1.0 / (1.0 + (-gate).exp());
+            assert!(
+                (value - expected).abs() < 1e-5,
+                "i={i}: {value} vs {expected}"
+            );
+        }
     }
 
     #[test]

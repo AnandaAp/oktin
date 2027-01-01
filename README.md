@@ -1,5 +1,5 @@
 <p>
-  <img src="assets/oktin-banner.svg?v=0.1.4.4" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
+  <img src="assets/oktin-banner.svg?v=0.1.4.5" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
 </p>
 
 # Oktin
@@ -10,7 +10,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Rust" height="20" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4.4-0969DA?style=flat-square" alt="Release v0.1.4.4" height="20" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4.5-0969DA?style=flat-square" alt="Release v0.1.4.5" height="20" /></a>
   <a href="https://github.com/oktin-labs/oktin/releases"><img src="https://img.shields.io/github/downloads/oktin-labs/oktin/total?style=flat-square&color=2DA44E&label=Downloads" alt="GitHub Downloads" height="20" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-BF8700?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-2DA44E?style=flat-square" alt="Security Audit" height="20" /></a>
@@ -33,7 +33,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 ## Quick Start
 
 ```bash
-# Linux / macOS — installs latest release (v0.1.4.4)
+# Linux / macOS — installs latest release (v0.1.4.5)
 curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash
 
 # Check hardware & run a model directly from Hugging Face
@@ -41,7 +41,7 @@ oktin doctor
 oktin run Qwen/Qwen3-1.7B "Explain Rust ownership in two sentences."
 ```
 
-**Windows (PowerShell) — installs latest release (`v0.1.4.4`):**
+**Windows (PowerShell) — installs latest release (`v0.1.4.5`):**
 ```powershell
 irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
 ```
@@ -151,7 +151,7 @@ The gateway handles HTTP, loopback and API-key policy, admission and metering. P
 
 Dedicated workers receive a standard IPC request with the original JSON in `prompt` and the gateway tenant in `system`. They reply through `oktin_ipc::worker` with bounded delta frames and a final status and usage event. This mode handles non-streaming requests on supported routes only. Regular daemon and streaming routes keep their default behavior when worker mode is off.
 
-## Measured Benchmarks (`v0.1.4.4`, Q4)
+## Measured Benchmarks (`v0.1.4.5`, Q4)
 
 | Model | Hardware / Backend | Load | TTFT | Decode | Peak RSS / VRAM |
 | :--- | :--- | ---: | ---: | ---: | :---: |

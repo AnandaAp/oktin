@@ -621,8 +621,17 @@ pub fn cmd_bench(
     let p99_ttft = percentile(&ttfts, 0.99);
     let median_tps = percentile(&tps_vals, 0.50);
 
-    let power_w = p_after.gpu_power_w.or(p_before.gpu_power_w).unwrap_or(0.0);
-    let gpu_temp_c = p_after.gpu_temp_c.or(p_before.gpu_temp_c).unwrap_or(0.0);
+    let is_cpu_only = device.eq_ignore_ascii_case("cpu");
+    let power_w = if is_cpu_only {
+        0.0
+    } else {
+        p_after.gpu_power_w.or(p_before.gpu_power_w).unwrap_or(0.0)
+    };
+    let gpu_temp_c = if is_cpu_only {
+        0.0
+    } else {
+        p_after.gpu_temp_c.or(p_before.gpu_temp_c).unwrap_or(0.0)
+    };
     let cpu_temp_c = p_after.cpu_temp_c.or(p_before.cpu_temp_c).unwrap_or(0.0);
     let (tps_per_w, mj_per_mtok) = compute_efficiency(median_tps, power_w);
 

@@ -1035,10 +1035,14 @@ pub(crate) fn dispatch_request(
                     oktin_hw::MadviseHint::Sequential
                 );
 
+                // Match the connection scope used by the resident CPU and CUDA paths.
+                let scope = engine_guard
+                    .allow_prefix_cache()
+                    .then(|| session_key.to_string());
                 let stream_res = engine_guard.generate_stream_with_loader(
                     loader.as_ref(),
                     oktin_core::GenerateStreamParams {
-                        tenant_id: None,
+                        tenant_id: scope.as_deref(),
                         model_id: &state.model_name,
                         prompt_tokens: token_ids,
                         max_new_tokens: effective_max_tokens,
