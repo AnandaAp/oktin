@@ -1354,6 +1354,7 @@ unsafe fn bf16_scale_axpy_avx2(o: &mut [f32], corr: f32, w: f32, v: &[u16]) {
 /// `q8_eo.len() >= n_groups * 64`, `q8_scales.len() >= n_groups`, `q8_bias.len() >= n_groups`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn pack_q8_eo_avx2(
     x: &[f32],
     n_groups: usize,
@@ -2034,16 +2035,89 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
     packed
 }
 
+// Full four-token tiles only. Store Q8 in [tile][group][token][even/odd]
+// order, with metadata in a separate dense stream.
+#[cfg(target_arch = "x86_64")]
+struct DirectPanels {
+    data: Vec<i8>,
+    offset: usize,
+    meta: Vec<ActivationGroup>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for DirectPanels {
+    fn drop(&mut self) {
+        for byte in &mut self.data {
+            // SAFETY: exclusive reference to an initialized byte.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl DirectPanels {
+    fn pack(xs: &[PreparedInput], width: usize) -> Option<Self> {
+        if !has_avx2_fma()
+            || width == 0
+            || !width.is_multiple_of(64)
+            || xs.is_empty()
+            || !xs.len().is_multiple_of(4)
+            || xs.iter().any(|x| x.x.len() != width)
+        {
+            return None;
+        }
+        let size = xs.len().checked_mul(width)?;
+        let data = vec![0i8; size.checked_add(63)?];
+        let offset = data.as_ptr().align_offset(64);
+        let mut dst = Self {
+            data,
+            offset,
+            meta: Vec::with_capacity(size / 256),
+        };
+        // SAFETY: AVX2+FMA checked above.
+        unsafe { dst.quantize(xs) };
+        Some(dst)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn quantize(&mut self, xs: &[PreparedInput]) {
+        for tile in xs.as_chunks::<4>().0 {
+            for g in 0..tile[0].x.len() / 64 {
+                let base = self.offset + self.meta.len() * 256;
+                let mut m = ActivationGroup {
+                    scales: [0.; 4],
+                    bias: [0.; 4],
+                };
+                for (j, x) in tile.iter().enumerate() {
+                    let start = base + j * 64;
+                    // SAFETY: one full group and exactly one scale/bias slot.
+                    unsafe {
+                        pack_q8_eo_avx2(
+                            &x.x[g * 64..g * 64 + 64],
+                            1,
+                            &mut self.data[start..start + 64],
+                            std::slice::from_mut(&mut m.scales[j]),
+                            std::slice::from_mut(&mut m.bias[j]),
+                        )
+                    };
+                }
+                self.meta.push(m);
+            }
+        }
+    }
+}
+
 /// Processes 4 output rows × 4 tokens simultaneously in AVX-512 VNNI (`vpdpbusd`), loading and
 /// unpacking each Q4 weight group once per 4 tokens within the 32-ZMM register file.
 ///
 /// # Safety
 /// Caller must guarantee AVX-512 VNNI support, `r0 + 3 < m.out_dim`,
 /// `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, valid `m.packed`/`m.scales`, and all 4 inputs
-/// prepared with `q8_eo` for `m.in_dim`.
+/// prepared with 64 Q8 bytes at each group offset `g * STRIDE`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dot_q4_g64_vnni_4x4(
+unsafe fn dot_q4_g64_vnni_4x4<const STRIDE: usize>(
     m: &Q4Matrix,
     r0: usize,
     xs: [&[i8]; 4],
@@ -2096,10 +2170,10 @@ unsafe fn dot_q4_g64_vnni_4x4(
         for (g, group) in panel.iter().enumerate() {
             // Consecutive token tiles reuse the same packed weights.
             let x64 = [
-                _mm512_loadu_si512(xs[0].as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[1].as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[2].as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[3].as_ptr().add(g * 64) as *const __m512i),
+                _mm512_loadu_si512(xs[0].as_ptr().add(g * STRIDE) as *const __m512i),
+                _mm512_loadu_si512(xs[1].as_ptr().add(g * STRIDE) as *const __m512i),
+                _mm512_loadu_si512(xs[2].as_ptr().add(g * STRIDE) as *const __m512i),
+                _mm512_loadu_si512(xs[3].as_ptr().add(g * STRIDE) as *const __m512i),
             ];
             let xsc = _mm_loadu_ps(group.scales.as_ptr());
             let xbs = group.bias;
@@ -2901,6 +2975,39 @@ impl HostWeight {
         });
     }
 
+    // Only omit token-local buffers when every projection consumes
+    // complete VNNI tiles. Tails and mixed weights keep normal preparation.
+    fn project_normalized(
+        mut xs: Vec<PreparedInput>,
+        prep: bool,
+        projections: &mut [(&Self, &mut [f32])],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if prep
+            && projections.len() > 1
+            && has_avx512_vnni()
+            && let Some(first) = xs.first()
+            && projections.iter().all(|(w, _)| {
+                matches!(w, Self::Q4(m) if Self::q4_buffers_valid(m)
+                    && m.in_dim == first.x.len()
+                    && m.out_dim >= 4 && m.out_dim.is_multiple_of(4))
+            })
+            && let Some(direct) = DirectPanels::pack(&xs, first.x.len())
+        {
+            let cache = std::sync::OnceLock::new();
+            for (w, out) in projections {
+                w.matmul_cached(&xs, out, &cache, Some(&direct));
+            }
+            return;
+        }
+        if prep {
+            for x in &mut xs {
+                x.prep.fill(&x.x, true);
+            }
+        }
+        Self::project_many(&xs, projections);
+    }
+
     /// Projects one batch through several weights, sharing one metadata panel
     /// across compatible VNNI projections. Each matrix parallelizes over rows.
     fn project_many(xs: &[PreparedInput], projections: &mut [(&Self, &mut [f32])]) {
@@ -2915,7 +3022,7 @@ impl HostWeight {
         {
             let cache = std::sync::OnceLock::new();
             for (w, out) in projections {
-                w.matmul_cached(xs, out, &cache);
+                w.matmul_cached(xs, out, &cache, None);
             }
             return;
         }
@@ -2931,6 +3038,8 @@ impl HostWeight {
             out,
             #[cfg(target_arch = "x86_64")]
             &std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            None,
         )
     }
 
@@ -2939,6 +3048,7 @@ impl HostWeight {
         xs: &[PreparedInput],
         out: &mut [f32],
         #[cfg(target_arch = "x86_64")] cache: &std::sync::OnceLock<Vec<ActivationGroup>>,
+        #[cfg(target_arch = "x86_64")] direct: Option<&DirectPanels>,
     ) {
         #[derive(Clone, Copy)]
         struct SendMutF32Ptr(*mut f32);
@@ -2992,7 +3102,9 @@ impl HostWeight {
         };
 
         #[cfg(target_arch = "x86_64")]
-        let panels: &[ActivationGroup] = if vnni
+        let panels: &[ActivationGroup] = if let Some(d) = direct {
+            &d.meta
+        } else if vnni
             // A narrow projection rarely amortizes panel setup. Use the
             // existing four-row kernel for every token below this cutoff.
             && od >= 4
@@ -3022,7 +3134,7 @@ impl HostWeight {
                 if let Self::Q4(m) = self
                     && Self::q4_buffers_valid(m)
                 {
-                    if vnni {
+                    if vnni || direct.is_some() {
                         if !panels.is_empty() {
                             let groups = m.in_dim / Q4_GROUP_SIZE;
                             let full = rows_in_chunk & !3;
@@ -3031,21 +3143,35 @@ impl HostWeight {
                             let block = ((128 * 1024) / bytes_per_row).clamp(4, 128) & !3;
                             for start in (0..full).step_by(block) {
                                 for (tile, panel) in panels.chunks_exact(groups).enumerate() {
-                                    let inputs = std::array::from_fn(|j| {
-                                        xs[4 * tile + j].prep.q8_eo.as_slice()
+                                    let inputs = std::array::from_fn(|j| match direct {
+                                        Some(d) => {
+                                            let base = d.offset + tile * groups * 256 + j * 64;
+                                            &d.data[base..base + (groups - 1) * 256 + 64]
+                                        }
+                                        None => xs[4 * tile + j].prep.q8_eo.as_slice(),
                                     });
                                     for row in (start..(start + block).min(full)).step_by(4) {
                                         let mut tmp = [[0.; 4]; 4];
                                         // SAFETY: VNNI and all Q8 lengths checked above.
                                         // Each block contains full four-row tiles only.
                                         unsafe {
-                                            dot_q4_g64_vnni_4x4(
-                                                m,
-                                                r0 + row,
-                                                inputs,
-                                                panel,
-                                                &mut tmp,
-                                            )
+                                            if direct.is_some() {
+                                                dot_q4_g64_vnni_4x4::<256>(
+                                                    m,
+                                                    r0 + row,
+                                                    inputs,
+                                                    panel,
+                                                    &mut tmp,
+                                                )
+                                            } else {
+                                                dot_q4_g64_vnni_4x4::<64>(
+                                                    m,
+                                                    r0 + row,
+                                                    inputs,
+                                                    panel,
+                                                    &mut tmp,
+                                                )
+                                            }
                                         };
                                         for (k, vals) in tmp.iter().enumerate() {
                                             for (c, &v) in vals.iter().enumerate() {
@@ -3055,6 +3181,10 @@ impl HostWeight {
                                     }
                                 }
                             }
+                        }
+                        // No token-local Q8 buffers exist in direct mode.
+                        if direct.is_some() {
+                            return;
                         }
                         while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
                             let mut j = if panels.is_empty() { 0 } else { t & !3 };
@@ -4898,12 +5028,13 @@ impl CpuLayer {
             let id = cfg.inter_dim;
             let post: Vec<PreparedInput> = hidden
                 .chunks_exact(h)
-                .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
+                .map(|x| PreparedInput::new_plain(rmsnorm(x, mlp_norm, cfg.rms_eps)))
                 .collect();
             let mut gate = vec![0.0f32; t * id];
             let mut up = vec![0.0f32; t * id];
-            HostWeight::project_many(
-                &post,
+            HostWeight::project_normalized(
+                post,
+                need_ffn_prep,
                 &mut [(&self.gate_w, &mut gate), (&self.up_w, &mut up)],
             );
             let act: Vec<PreparedInput> = gate
@@ -4966,11 +5097,12 @@ impl CpuLayer {
                     } else {
                         rmsnorm(x, &self.in_norm, cfg.rms_eps)
                     };
-                    PreparedInput::new_for(v, need_qkv_prep)
+                    PreparedInput::new_plain(v)
                 })
                 .collect();
-            HostWeight::project_many(
-                &normed,
+            HostWeight::project_normalized(
+                normed,
+                need_qkv_prep,
                 &mut [
                     (&self.q_w, &mut q),
                     (&self.k_w, &mut k),
@@ -5285,12 +5417,13 @@ impl CpuLayer {
         } else {
             let post: Vec<PreparedInput> = hidden
                 .chunks_exact(h)
-                .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
+                .map(|x| PreparedInput::new_plain(rmsnorm(x, mlp_norm, cfg.rms_eps)))
                 .collect();
             let mut gate = vec![0.0f32; t * id];
             let mut up = vec![0.0f32; t * id];
-            HostWeight::project_many(
-                &post,
+            HostWeight::project_normalized(
+                post,
+                need_ffn_prep,
                 &mut [(&self.gate_w, &mut gate), (&self.up_w, &mut up)],
             );
             let act = prepare_ffn_inputs(&gate, &up, id, use_gelu, need_down_prep);
@@ -7175,6 +7308,46 @@ mod v014_arch_tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn direct_q8_panel_matches_token_buffers_and_rejects_tails() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut xs: Vec<_> = (0..8)
+            .map(|j| {
+                let mut v: Vec<_> = (0..192)
+                    .map(|k| ((k * 37 + j * 11) % 131) as f32 - 65.)
+                    .collect();
+                v[..64].fill([0., f32::INFINITY, 1e-40, f32::NAN][j % 4]);
+                PreparedInput::new(v)
+            })
+            .collect();
+        let direct = DirectPanels::pack(&xs, 192).unwrap();
+        assert_eq!(direct.meta.len(), 6);
+        let data = &direct.data[direct.offset..];
+        assert_eq!(data.as_ptr().align_offset(64), 0);
+        for (j, x) in xs.iter().enumerate() {
+            for g in 0..3 {
+                let idx = (j / 4) * 3 + g;
+                let start = idx * 256 + (j % 4) * 64;
+                assert_eq!(&data[start..start + 64], &x.prep.q8_eo[g * 64..g * 64 + 64]);
+                assert_eq!(
+                    direct.meta[idx].scales[j % 4].to_bits(),
+                    x.prep.q8_scales[g].to_bits()
+                );
+                assert_eq!(
+                    direct.meta[idx].bias[j % 4].to_bits(),
+                    x.prep.q8_bias[g].to_bits()
+                );
+            }
+        }
+        assert!(DirectPanels::pack(&xs[..7], 192).is_none());
+        assert!(DirectPanels::pack(&xs, 0).is_none());
+        xs[7].x.pop();
+        assert!(DirectPanels::pack(&xs, 192).is_none());
+    }
+
     #[test]
     fn grouped_prefill_matches_separate_projections() {
         let make = |rows, q4| {
@@ -7195,6 +7368,7 @@ mod v014_arch_tests {
             })
             .collect();
         for weights in [
+            vec![make(164, true), make(16, true), make(16, true)],
             vec![make(163, true), make(16, true), make(16, true)],
             vec![make(189, true), make(189, true)],
             vec![make(19, true), make(11, false)],
@@ -7209,6 +7383,25 @@ mod v014_arch_tests {
                     .zip(outputs.iter_mut().map(Vec::as_mut_slice))
                     .collect();
                 HostWeight::project_many(&inputs[..t], &mut pairs);
+                let mut direct = outputs.clone();
+                for row in &mut direct {
+                    row.fill(f32::NAN);
+                }
+                let mut pairs: Vec<_> = weights
+                    .iter()
+                    .zip(direct.iter_mut().map(Vec::as_mut_slice))
+                    .collect();
+                HostWeight::project_normalized(
+                    inputs[..t]
+                        .iter()
+                        .map(|x| PreparedInput::new_plain(x.x.clone()))
+                        .collect(),
+                    true,
+                    &mut pairs,
+                );
+                for (a, b) in direct.iter().flatten().zip(outputs.iter().flatten()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
                 for (w, actual) in weights.iter().zip(outputs) {
                     let mut expected = vec![0.; actual.len()];
                     w.matmul(&inputs[..t], &mut expected);
