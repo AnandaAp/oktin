@@ -7288,8 +7288,16 @@ mod v014_arch_tests {
         if !has_avx512_vnni() {
             return;
         }
-        for id in [64, 192, 896, 2048, 6144] {
-            let od = 132;
+        // Exercise a single tile, nonzero tile offsets, and all three
+        // possible row tails next to the last aligned packed tile.
+        for (id, od) in [
+            (64, 132),
+            (192, 133),
+            (896, 134),
+            (2048, 135),
+            (6144, 132),
+            (896, 4),
+        ] {
             let raw: Vec<_> = (0..od * id)
                 .flat_map(|i| f32_to_bf16_bits(((i * 17 % 113) as f32 - 56.) * 0.013).to_le_bytes())
                 .collect();
