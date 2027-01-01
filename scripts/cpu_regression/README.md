@@ -82,3 +82,30 @@ a completed report. Review the verdicts before claiming an improvement.
 CI runs unit tests and a kernel smoke test. Timing comparisons belong on a
 controlled host. To run the analysis tests locally use
 `python3 -m unittest discover -s scripts/cpu_regression`.
+
+## Compare decode thread settings
+
+Use the same revision on both sides to isolate thread selection. The
+runner builds that revision once and starts two independent worker
+processes from the same executable. Both workers share the CPU affinity
+mask and main pool size. They execute sequentially.
+
+```sh
+python3 scripts/cpu_regression/run.py --baseline HEAD --candidate HEAD \
+  --threads 4 --baseline-decode main --candidate-decode auto \
+  --model /models/Qwen3-1.7B/model.safetensors.index.json \
+  --cases short medium --output auto.json
+```
+
+Both decode flags default to main (no override). Choose auto to probe
+the half-width pool, or a positive integer smaller than --threads to
+request a fixed pool. The runner checks for the environment variable in
+the selected engine source. Verify that the revision implements the chosen
+mode. The JSON worker_overrides field records requests, not the actual
+width of each token. Automatic tuning state persists across calls and
+includes periodic probes. Use identical case lists and seeds across runs.
+The kernel microbenchmarks bypass the generation loop.
+
+Each ratio_by_order entry is a median B/A latency ratio restricted to
+pairs with A first (AB) or B first (BA). Inspect these for sensitivity
+to order. Only the combined interval determines the verdict.

@@ -80,28 +80,60 @@ class RegressionTests(unittest.TestCase):
             self.assertTrue(all(0 <= int(x) < 151000 for x in ids))
 
     def test_worker_pairing(self):
-        import os
         import sys
         import tempfile
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as tmp:
-            binaries = {}
-            for key, duration in [("A", 512000000), ("B", 640000000)]:
-                worker = Path(tmp) / key
-                worker.write_text(
-                    f"#!{sys.executable}\n"
-                    "import sys\n"
-                    "for line in sys.stdin:\n"
-                    f"    print('REG', int(line), [{duration}], [1]*896, flush=True)\n"
-                )
-                worker.chmod(0o700)
-                binaries[key] = str(worker)
+            worker = Path(tmp) / "shared"
+            worker.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "width = os.getenv('OKTIN_DECODE_THREADS')\n"
+                "duration = {None: 512000000, 'auto': 640000000}[width]\n"
+                "for line in sys.stdin:\n"
+                "    print('REG', int(line), [duration], [1]*896, flush=True)\n"
+            )
+            worker.chmod(0o700)
             orders = run.schedule(12, 133)
-            rows, hashes = run.collect(binaries, os.environ, ["mv"], orders)
+            rows, hashes = run.collect(
+                dict.fromkeys("AB", worker),
+                {},
+                ["mv"],
+                orders,
+                {"B": run.decode_setting("auto", 4)},
+            )
         self.assertEqual([r["order"] for r in rows], orders)
         self.assertEqual(set(hashes), {"mv"})
         result = run.report(rows, 0.05)["mv.matmul"]
         self.assertEqual(result["base_ms"], 1)
         self.assertEqual(result["candidate_ms"], 1.25)
         self.assertEqual(result["verdict"], "regression")
+
+    def test_decode_setting(self):
+        self.assertEqual(run.decode_setting("main", 1), {})
+        for value in ("auto", "2"):
+            self.assertEqual(
+                run.decode_setting(value, 4), {"OKTIN_DECODE_THREADS": value}
+            )
+        for value in ("0", "4", "5", "-1", "abc", " 2", "٢"):
+            with self.assertRaises(ValueError):
+                run.decode_setting(value, 4)
+        with self.assertRaises(ValueError):
+            run.decode_setting("auto", 1)
+
+    def test_order_diagnostics(self):
+        rows = [
+            {
+                "case": "short",
+                "order": order,
+                "A": {"decode": 2},
+                "B": {"decode": 1 if order == "AB" else 3},
+            }
+            for order in run.schedule(12, 133)
+        ]
+        result = run.report(rows, 0.05)["short.decode"]
+        self.assertEqual(result["ratio_by_order"], {"AB": 0.5, "BA": 1.5})
+        self.assertEqual(result["verdict"], "inconclusive")
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            run.report(rows[1:], 0.05)

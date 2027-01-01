@@ -100,7 +100,22 @@ def measure(worker, case, reference):
         signal.alarm(0)
 
 
-def collect(binaries, env, cases, orders):
+def decode_setting(value, threads):
+    if value == "main":
+        return {}
+    if threads < 2 or (
+        value != "auto"
+        and (
+            not value.isascii() or not value.isdecimal() or not 0 < int(value) < threads
+        )
+    ):
+        raise ValueError(
+            "decode must be main, auto or a positive width below --threads"
+        )
+    return {"OKTIN_DECODE_THREADS": value}
+
+
+def collect(binaries, env, cases, orders, overrides=None):
     reference = {}
     rows = []
     with ExitStack() as stack:
@@ -115,7 +130,7 @@ def collect(binaries, env, cases, orders):
                         "--test-threads=1",
                     ],
                     cwd=HERE,
-                    env=env,
+                    env={**env, **(overrides or {}).get(key, {})},
                     stdin=sp.PIPE,
                     stdout=sp.PIPE,
                     text=True,
@@ -140,10 +155,21 @@ def report(rows, threshold):
     grouped = {}
     for row in rows:
         for metric, a in row["A"].items():
-            grouped.setdefault(row["case"] + "." + metric, []).append(
-                (a, row["B"][metric])
+            by_order = grouped.setdefault(
+                row["case"] + "." + metric, {"AB": [], "BA": []}
             )
-    return {k: summarize(v, threshold, len(grouped)) for k, v in grouped.items()}
+            by_order[row["order"]].append((a, row["B"][metric]))
+    results = {}
+    for name, groups in grouped.items():
+        if len(groups["AB"]) != len(groups["BA"]):
+            raise ValueError("unbalanced execution order")
+        result = summarize(groups["AB"] + groups["BA"], threshold, len(grouped))
+        result["ratio_by_order"] = {
+            order: statistics.median(b / a for a, b in pairs)
+            for order, pairs in groups.items()
+        }
+        results[name] = result
+    return results
 
 
 def command(*args):
@@ -181,6 +207,8 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--pairs", type=int, default=12)
     parser.add_argument("--seed", type=int, default=133)
+    parser.add_argument("--baseline-decode", default="main")
+    parser.add_argument("--candidate-decode", default="main")
     parser.add_argument("--budget", type=float, default=0.05)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -192,7 +220,16 @@ def main():
         parser.error("invalid affinity size or budget")
     if args.output.exists():
         parser.error("output already exists")
-    orders = schedule(args.pairs, args.seed)
+    try:
+        settings = {
+            k: decode_setting(v, args.threads)
+            for k, v in zip("AB", (args.baseline_decode, args.candidate_decode))
+        }
+        orders = schedule(args.pairs, args.seed)
+    except ValueError as error:
+        parser.error(str(error))
+    if any(settings.values()) and not set(cases) - {"mv", "mm"}:
+        parser.error("decode overrides require generation cases")
     env = {
         k: v
         for k, v in os.environ.items()
@@ -207,16 +244,37 @@ def main():
         )
         for k, rev in zip("AB", (args.baseline, args.candidate))
     }
+    for key, rev in revisions.items():
+        if (
+            settings[key]
+            and sp.run(
+                [
+                    "git",
+                    "grep",
+                    "-q",
+                    "OKTIN_DECODE_THREADS",
+                    rev,
+                    "--",
+                    "crates/oktin-core/src",
+                ],
+                cwd=ROOT,
+                check=False,
+            ).returncode
+        ):
+            parser.error(f"{key} lacks OKTIN_DECODE_THREADS support")
     cpus = cpus[: args.threads]
     with tempfile.TemporaryDirectory() as temp:
         binaries = {}
         for k, rev in revisions.items():
+            if k == "B" and rev == revisions["A"]:
+                binaries[k] = binaries["A"]
+                continue
             binaries[k] = str(Path(temp) / k)
             sp.run(["sh", HERE / "build.sh", rev, binaries[k]], cwd=ROOT, check=True)
         os.sched_setaffinity(0, cpus)
         if set(cpus) != os.sched_getaffinity(0):
             raise RuntimeError("affinity changed")
-        rows, hashes = collect(binaries, env, cases, orders)
+        rows, hashes = collect(binaries, env, cases, orders, settings)
     summary = report(rows, args.budget)
     data = {
         "machine": machine(),
@@ -226,6 +284,7 @@ def main():
         "rustc": command("rustc", "-Vv"),
         "seed": args.seed,
         "budget": args.budget,
+        "worker_overrides": settings,
         "output_sha256": hashes,
         "rows": rows,
         "summary": summary,
