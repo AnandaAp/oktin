@@ -2017,7 +2017,12 @@ unsafe fn dot_q4_g64_vnni_4x4(
         use std::arch::x86_64::*;
         let mask0f = _mm256_set1_epi8(0x0F);
         let zero = _mm512_setzero_si512();
-        let mut a = [[_mm512_setzero_ps(); 4]; 4];
+        // Independent row locals allow LLVM to promote the entire tile
+        // instead of materializing a 1 KiB matrix on each group iteration.
+        let mut a0 = [_mm512_setzero_ps(); 4];
+        let mut a1 = a0;
+        let mut a2 = a0;
+        let mut a3 = a0;
         let mut b = [_mm_setzero_ps(); 4];
         let tiled = m.tiled_4row && (r0 & 3) == 0 && r0 + 3 < (m.out_dim & !3);
         let (p0, ps0, s0, ss0) = if tiled {
@@ -2068,7 +2073,7 @@ unsafe fn dot_q4_g64_vnni_4x4(
             // Constant indices let LLVM keep the 16 independent accumulators
             // in ZMM registers even in size-optimized release builds.
             macro_rules! row {
-                ($r:literal) => {{
+                ($r:literal, $acc:ident) => {{
                     let (pp, sw) = r_ptrs[$r];
                     let pv = _mm256_loadu_si256(pp.cast());
                     let lo = _mm256_and_si256(pv, mask0f);
@@ -2078,10 +2083,10 @@ unsafe fn dot_q4_g64_vnni_4x4(
                     macro_rules! token {
                         ($j:literal) => {{
                             let d16 = _mm512_dpbusd_epi32(zero, w64, x64[$j]);
-                            a[$r][$j] = _mm512_fmadd_ps(
+                            $acc[$j] = _mm512_fmadd_ps(
                                 _mm512_cvtepi32_ps(d16),
                                 _mm512_set1_ps(sw * xsc[$j]),
-                                a[$r][$j],
+                                $acc[$j],
                             );
                         }};
                     }
@@ -2091,27 +2096,27 @@ unsafe fn dot_q4_g64_vnni_4x4(
                     token!(3);
                 }};
             }
-            row!(0);
-            row!(1);
-            row!(2);
-            row!(3);
+            row!(0, a0);
+            row!(1, a1);
+            row!(2, a2);
+            row!(3, a3);
         }
         macro_rules! finish {
-            ($r:literal) => {{
+            ($r:literal, $acc:ident) => {{
                 let mut bias = [0.0f32; 4];
                 _mm_storeu_ps(bias.as_mut_ptr(), b[$r]);
                 out[$r] = [
-                    _mm512_reduce_add_ps(a[$r][0]) + bias[0],
-                    _mm512_reduce_add_ps(a[$r][1]) + bias[1],
-                    _mm512_reduce_add_ps(a[$r][2]) + bias[2],
-                    _mm512_reduce_add_ps(a[$r][3]) + bias[3],
+                    _mm512_reduce_add_ps($acc[0]) + bias[0],
+                    _mm512_reduce_add_ps($acc[1]) + bias[1],
+                    _mm512_reduce_add_ps($acc[2]) + bias[2],
+                    _mm512_reduce_add_ps($acc[3]) + bias[3],
                 ];
             }};
         }
-        finish!(0);
-        finish!(1);
-        finish!(2);
-        finish!(3);
+        finish!(0, a0);
+        finish!(1, a1);
+        finish!(2, a2);
+        finish!(3, a3);
     }
 }
 
