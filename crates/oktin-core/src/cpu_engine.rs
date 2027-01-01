@@ -2040,10 +2040,10 @@ fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
 /// # Safety
 /// Caller must guarantee AVX-512 VNNI support, `r0 + 3 < m.out_dim`,
 /// `m.in_dim.is_multiple_of(Q4_GROUP_SIZE)`, valid `m.packed`/`m.scales`, and all 4 inputs
-/// prepared with `q8_eo` for `m.in_dim`. With TILED, the rows must form one aligned packed tile.
+/// prepared with `q8_eo` for `m.in_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dot_q4_g64_vnni_4x4<const TILED: bool>(
+unsafe fn dot_q4_g64_vnni_4x4(
     m: &Q4Matrix,
     r0: usize,
     xs: [&[i8]; 4],
@@ -2064,30 +2064,29 @@ unsafe fn dot_q4_g64_vnni_4x4<const TILED: bool>(
         let mut a2 = a0;
         let mut a3 = a0;
         let mut b = [_mm_setzero_ps(); 4];
-        // Fixed strides let all four rows share one group offset. Keep
-        // the general pointer path for unaligned or row-major weights.
-        debug_assert!(!TILED || (m.tiled_4row && r0 & 3 == 0));
-        let (p0, ps0, s0, ss0) = if TILED {
+        let tiled = m.tiled_4row && (r0 & 3) == 0 && r0 + 3 < (m.out_dim & !3);
+        let (p0, ps0, s0, ss0) = if tiled {
+            let tile = r0 >> 2;
             (
-                m.packed.as_ptr().add(r0 * ppr),
-                128,
-                m.scales.as_ptr().add(r0 * gpr),
-                4,
+                m.packed.as_ptr().add(tile * (4 * ppr)),
+                128usize,
+                m.scales.as_ptr().add(tile * (4 * gpr)),
+                4usize,
             )
         } else {
             q4_row_ptrs(m, r0)
         };
-        let (p1, ps1, s1, ss1) = if TILED {
+        let (p1, ps1, s1, ss1) = if tiled {
             (p0.add(32), ps0, s0.add(1), ss0)
         } else {
             q4_row_ptrs(m, r0 + 1)
         };
-        let (p2, ps2, s2, ss2) = if TILED {
+        let (p2, ps2, s2, ss2) = if tiled {
             (p0.add(64), ps0, s0.add(2), ss0)
         } else {
             q4_row_ptrs(m, r0 + 2)
         };
-        let (p3, ps3, s3, ss3) = if TILED {
+        let (p3, ps3, s3, ss3) = if tiled {
             (p0.add(96), ps0, s0.add(3), ss0)
         } else {
             q4_row_ptrs(m, r0 + 3)
@@ -3040,16 +3039,13 @@ impl HostWeight {
                                         // SAFETY: VNNI and all Q8 lengths checked above.
                                         // Each block contains full four-row tiles only.
                                         unsafe {
-                                            let base = r0 + row;
-                                            if m.tiled_4row && base & 3 == 0 {
-                                                dot_q4_g64_vnni_4x4::<true>(
-                                                    m, base, inputs, panel, &mut tmp,
-                                                )
-                                            } else {
-                                                dot_q4_g64_vnni_4x4::<false>(
-                                                    m, base, inputs, panel, &mut tmp,
-                                                )
-                                            }
+                                            dot_q4_g64_vnni_4x4(
+                                                m,
+                                                r0 + row,
+                                                inputs,
+                                                panel,
+                                                &mut tmp,
+                                            )
                                         };
                                         for (k, vals) in tmp.iter().enumerate() {
                                             for (c, &v) in vals.iter().enumerate() {
