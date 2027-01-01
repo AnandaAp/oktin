@@ -1958,6 +1958,36 @@ unsafe fn dot_q4_g64_avx2_4x2_tiled(
     }
 }
 
+// Pack only scales and biases in reduction order. The four Q8 streams
+// already have contiguous groups and stay in their original buffers.
+#[cfg(target_arch = "x86_64")]
+struct ActivationGroup {
+    scales: [f32; 4],
+    bias: [f32; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for ActivationGroup {
+    fn drop(&mut self) {
+        oktin_protocol::zeroize_f32(&mut self.scales);
+        oktin_protocol::zeroize_f32(&mut self.bias);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pack_panels(xs: &[PreparedInput], groups: usize) -> Vec<ActivationGroup> {
+    let mut packed = Vec::with_capacity(xs.len() / 4 * groups);
+    for tile in xs.as_chunks::<4>().0 {
+        for g in 0..groups {
+            packed.push(ActivationGroup {
+                scales: std::array::from_fn(|j| tile[j].prep.q8_scales[g]),
+                bias: std::array::from_fn(|j| tile[j].prep.q8_bias[g]),
+            });
+        }
+    }
+    packed
+}
+
 /// Processes 4 output rows × 4 tokens simultaneously in AVX-512 VNNI (`vpdpbusd`), loading and
 /// unpacking each Q4 weight group once per 4 tokens within the 32-ZMM register file.
 ///
@@ -1970,7 +2000,8 @@ unsafe fn dot_q4_g64_avx2_4x2_tiled(
 unsafe fn dot_q4_g64_vnni_4x4(
     m: &Q4Matrix,
     r0: usize,
-    xs: [PreparedInputRef<'_>; 4],
+    xs: [&[i8]; 4],
+    panel: &[ActivationGroup],
     out: &mut [[f32; 4]; 4],
 ) {
     let ppr = m.in_dim / 2;
@@ -2010,26 +2041,17 @@ unsafe fn dot_q4_g64_vnni_4x4(
             q4_row_ptrs(m, r0 + 3)
         };
 
-        for g in 0..gpr {
+        debug_assert_eq!(panel.len(), gpr);
+        for (g, group) in panel.iter().enumerate() {
             // Consecutive token tiles reuse the same packed weights.
             let x64 = [
-                _mm512_loadu_si512(xs[0].q8_eo.as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[1].q8_eo.as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[2].q8_eo.as_ptr().add(g * 64) as *const __m512i),
-                _mm512_loadu_si512(xs[3].q8_eo.as_ptr().add(g * 64) as *const __m512i),
+                _mm512_loadu_si512(xs[0].as_ptr().add(g * 64) as *const __m512i),
+                _mm512_loadu_si512(xs[1].as_ptr().add(g * 64) as *const __m512i),
+                _mm512_loadu_si512(xs[2].as_ptr().add(g * 64) as *const __m512i),
+                _mm512_loadu_si512(xs[3].as_ptr().add(g * 64) as *const __m512i),
             ];
-            let xsc = [
-                *xs[0].q8_scales.get_unchecked(g),
-                *xs[1].q8_scales.get_unchecked(g),
-                *xs[2].q8_scales.get_unchecked(g),
-                *xs[3].q8_scales.get_unchecked(g),
-            ];
-            let xbs = [
-                *xs[0].q8_bias.get_unchecked(g),
-                *xs[1].q8_bias.get_unchecked(g),
-                *xs[2].q8_bias.get_unchecked(g),
-                *xs[3].q8_bias.get_unchecked(g),
-            ];
+            let xsc = group.scales;
+            let xbs = group.bias;
             let bias = _mm_loadu_ps(xbs.as_ptr());
             let r_ptrs = [
                 (p0.add(g * ps0), *s0.add(g * ss0)),
@@ -2821,6 +2843,18 @@ impl HostWeight {
             false
         };
 
+        #[cfg(target_arch = "x86_64")]
+        let panels = if vnni
+            && od >= 4
+            && t >= 4
+            && let Self::Q4(m) = self
+            && Self::q4_buffers_valid(m)
+        {
+            pack_panels(xs, m.in_dim / Q4_GROUP_SIZE)
+        } else {
+            Vec::new()
+        };
+
         run_in_cpu_pool(|| {
             (0..num_chunks).into_par_iter().for_each(|ci| {
                 let r0 = ci * rows_per_task;
@@ -2838,31 +2872,41 @@ impl HostWeight {
                     && Self::q4_buffers_valid(m)
                 {
                     if vnni {
-                        while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
-                            let mut j = 0usize;
-                            while j + 4 <= t {
-                                let mut tmp4x4 = [[0.0f32; 4]; 4];
-                                // SAFETY: AVX-512 VNNI and `all_q8` verified; `r0 + i + 3 < m.out_dim`, `j + 3 < t`.
-                                unsafe {
-                                    dot_q4_g64_vnni_4x4(
-                                        m,
-                                        r0 + i,
-                                        [
-                                            xs[j].as_ref(),
-                                            xs[j + 1].as_ref(),
-                                            xs[j + 2].as_ref(),
-                                            xs[j + 3].as_ref(),
-                                        ],
-                                        &mut tmp4x4,
-                                    )
-                                };
-                                for (k, row_vals) in tmp4x4.iter().enumerate() {
-                                    for (c, &v) in row_vals.iter().enumerate() {
-                                        write_out(j + c, r0 + i + k, v);
+                        if !panels.is_empty() {
+                            let groups = m.in_dim / Q4_GROUP_SIZE;
+                            let full = rows_in_chunk & !3;
+                            // Budget 128 KiB of packed weights per output block.
+                            let bytes_per_row = m.in_dim / 2 + groups * size_of::<f32>();
+                            let block = ((128 * 1024) / bytes_per_row).clamp(4, 128) & !3;
+                            for start in (0..full).step_by(block) {
+                                for (tile, panel) in panels.chunks_exact(groups).enumerate() {
+                                    let inputs = std::array::from_fn(|j| {
+                                        xs[4 * tile + j].prep.q8_eo.as_slice()
+                                    });
+                                    for row in (start..(start + block).min(full)).step_by(4) {
+                                        let mut tmp = [[0.; 4]; 4];
+                                        // SAFETY: VNNI and all Q8 lengths checked above.
+                                        // Each block contains full four-row tiles only.
+                                        unsafe {
+                                            dot_q4_g64_vnni_4x4(
+                                                m,
+                                                r0 + row,
+                                                inputs,
+                                                panel,
+                                                &mut tmp,
+                                            )
+                                        };
+                                        for (k, vals) in tmp.iter().enumerate() {
+                                            for (c, &v) in vals.iter().enumerate() {
+                                                write_out(tile * 4 + c, r0 + row + k, v);
+                                            }
+                                        }
                                     }
                                 }
-                                j += 4;
                             }
+                        }
+                        while i + 4 <= rows_in_chunk && r0 + i + 3 < m.out_dim {
+                            let mut j = t & !3;
                             while j < t {
                                 let mut tmp4 = [0.0f32; 4];
                                 // SAFETY: AVX-512 VNNI and `all_q8` verified; `r0 + i + 3 < m.out_dim`.
@@ -6684,8 +6728,60 @@ mod v014_arch_tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn test_q4_matmul_zero_alloc_direct_write_parity() {
+    fn activation_panels_pack_metadata_in_tile_then_group_order() {
+        let mut xs: Vec<_> = (0..9).map(|_| PreparedInput::new_plain(vec![])).collect();
+        for (j, x) in xs.iter_mut().enumerate() {
+            x.prep.q8_scales = vec![j as f32, j as f32 + 10.];
+            x.prep.q8_bias = vec![-(j as f32), -(j as f32) - 10.];
+        }
+        assert!(pack_panels(&xs[..3], 2).is_empty());
+        let groups = pack_panels(&xs, 2);
+        assert_eq!(groups.len(), 4);
+        for (i, group) in groups.iter().enumerate() {
+            let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
+            assert_eq!(group.scales, expected);
+            assert_eq!(group.bias, expected.map(|x| -x));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_blocks_cover_row_and_token_tails() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        let (id, od) = (2048, 2051);
+        let raw: Vec<_> = (0..id * od)
+            .flat_map(|i| f32_to_bf16_bits((i % 31) as f32 / 32.0 - 0.5).to_le_bytes())
+            .collect();
+        let mut w = HostWeight::from_bf16(&raw, od, id, true);
+        let xs: Vec<_> = (0..9)
+            .map(|j| {
+                PreparedInput::new(
+                    (0..id)
+                        .map(|i| ((i + j * 7) % 37) as f32 / 32.0 - 0.5)
+                        .collect(),
+                )
+            })
+            .collect();
+        for tiled in [false, true] {
+            if tiled {
+                w.repack_q4_4row_tiles();
+            }
+            let mut out = vec![f32::NAN; od * xs.len()];
+            w.matmul(&xs, &mut out);
+            for (x, row) in xs.iter().zip(out.chunks_exact(od)) {
+                for (r, &actual) in row.iter().enumerate() {
+                    assert!((actual - w.dot_row(r, x.as_ref())).abs() < 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_matmul_direct_write_parity() {
         for &in_dim in &[128usize, 512] {
             for &out_dim in &[17usize, 64, 131] {
                 let mut bf16 = Vec::with_capacity(out_dim * in_dim * 2);
