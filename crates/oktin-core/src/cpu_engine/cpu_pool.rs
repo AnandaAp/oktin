@@ -451,7 +451,12 @@ impl WorkerTuner {
         // the unfinished comparison on short requests; keep the incumbent.
         if budget
             && (1..Self::ORDER.len()).contains(&self.step)
-            && remaining < Self::ORDER.len() - self.step + 21
+            && !Self::affordable(
+                remaining.saturating_add(self.step - if self.refreshing { 2 } else { 0 }),
+                if self.refreshing { 6 } else { 8 },
+                pool_at(self.incumbent).current_num_threads(),
+                pool_at(self.challenger).current_num_threads(),
+            )
         {
             return pool_at(self.incumbent).install(f);
         }
@@ -1163,4 +1168,8 @@ fn budget_skips_short_sweeps_and_pauses_interrupted_matches() {
     assert_eq!(t.step, 8);
     assert_eq!(t.run_remaining(30, cpu_threads), 2);
     assert_eq!(t.challenger, 0);
+    for left in (17..=21).rev() {
+        t.run_remaining(left, cpu_threads);
+    }
+    assert_eq!(t.step, 8);
 }
