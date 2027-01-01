@@ -43,6 +43,10 @@ The daemon tokenizes the formatted prompt before admission. An explicit `max_tok
 
 Use a resident causal text model. CPU uses BF16 KV pages. Full GPU execution supports BF16, Q8 and K8V4 cache layouts with even head dimensions up to 256. CUDA hybrid offload, speculative decoding, linear attention, CPU Turbo KV and strict-mode CPU MoE are unsupported in this path. Pages are private to each request. Cross-request prefix reuse and CUDA Graph replay are disabled for packed steps. Dedicated JSON workers such as `oktin-owl` keep their own execution paths. Use a separate daemon for non-generation workloads or image requests.
 
+## Dedicated workers
+
+The [optional worker primitives](../workers/continuous/README.md) accept a model callback. They include a full-width 16-sequence decode, a grouped prefill API with per-sequence valid lengths and direct page-table attention. They do not automatically change any existing worker. The Rust daemon can be built and exercised without Python, Triton or a model-specific worker.
+
 ## Verification
 
 The process test generates a small two-layer SafeTensors model locally. It checks overlapping requests, targeted sampling settings, cancellation, page reclamation and exact context boundaries.
