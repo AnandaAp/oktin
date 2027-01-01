@@ -2065,30 +2065,53 @@ unsafe fn dot_q4_g64_vnni_4x4(
                 (p2.add(g * ps2), *s2.add(g * ss2)),
                 (p3.add(g * ps3), *s3.add(g * ss3)),
             ];
-            for r in 0..4 {
-                let (pp, sw) = r_ptrs[r];
-                let pv = _mm256_loadu_si256(pp as *const __m256i);
-                let lo = _mm256_and_si256(pv, mask0f);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
-                let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-                b[r] = _mm_add_ps(b[r], _mm_mul_ps(_mm_set1_ps(sw), bias));
-                for j in 0..4 {
-                    let d16 = _mm512_dpbusd_epi32(zero, w64, x64[j]);
-                    a[r][j] = _mm512_fmadd_ps(
-                        _mm512_cvtepi32_ps(d16),
-                        _mm512_set1_ps(sw * xsc[j]),
-                        a[r][j],
-                    );
-                }
+            // Constant indices let LLVM keep the 16 independent accumulators
+            // in ZMM registers even in size-optimized release builds.
+            macro_rules! row {
+                ($r:literal) => {{
+                    let (pp, sw) = r_ptrs[$r];
+                    let pv = _mm256_loadu_si256(pp.cast());
+                    let lo = _mm256_and_si256(pv, mask0f);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                    let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                    b[$r] = _mm_add_ps(b[$r], _mm_mul_ps(_mm_set1_ps(sw), bias));
+                    macro_rules! token {
+                        ($j:literal) => {{
+                            let d16 = _mm512_dpbusd_epi32(zero, w64, x64[$j]);
+                            a[$r][$j] = _mm512_fmadd_ps(
+                                _mm512_cvtepi32_ps(d16),
+                                _mm512_set1_ps(sw * xsc[$j]),
+                                a[$r][$j],
+                            );
+                        }};
+                    }
+                    token!(0);
+                    token!(1);
+                    token!(2);
+                    token!(3);
+                }};
             }
+            row!(0);
+            row!(1);
+            row!(2);
+            row!(3);
         }
-        for r in 0..4 {
-            let mut bias = [0.0f32; 4];
-            _mm_storeu_ps(bias.as_mut_ptr(), b[r]);
-            for j in 0..4 {
-                out[r][j] = _mm512_reduce_add_ps(a[r][j]) + bias[j];
-            }
+        macro_rules! finish {
+            ($r:literal) => {{
+                let mut bias = [0.0f32; 4];
+                _mm_storeu_ps(bias.as_mut_ptr(), b[$r]);
+                out[$r] = [
+                    _mm512_reduce_add_ps(a[$r][0]) + bias[0],
+                    _mm512_reduce_add_ps(a[$r][1]) + bias[1],
+                    _mm512_reduce_add_ps(a[$r][2]) + bias[2],
+                    _mm512_reduce_add_ps(a[$r][3]) + bias[3],
+                ];
+            }};
         }
+        finish!(0);
+        finish!(1);
+        finish!(2);
+        finish!(3);
     }
 }
 
@@ -6838,6 +6861,47 @@ mod v014_arch_tests {
             let expected = std::array::from_fn(|j| (i / 2 * 4 + j + i % 2 * 10) as f32);
             assert_eq!(group.scales, expected);
             assert_eq!(group.bias, expected.map(|x| -x));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_four_token_tile_matches_individual_four_row_dots_bitwise() {
+        if !has_avx512_vnni() {
+            return;
+        }
+        for id in [64, 192, 896, 2048, 6144] {
+            let od = 132;
+            let raw: Vec<_> = (0..od * id)
+                .flat_map(|i| f32_to_bf16_bits(((i * 17 % 113) as f32 - 56.) * 0.013).to_le_bytes())
+                .collect();
+            let mut w = HostWeight::from_bf16(&raw, od, id, true);
+            let xs: Vec<_> = (0..9)
+                .map(|j| {
+                    PreparedInput::new(
+                        (0..id)
+                            .map(|i| {
+                                ((i * 23 + j * 11) % 89) as f32 * (j as f32 * 0.023) - j as f32
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            for tiled in [false, true] {
+                if tiled {
+                    w.repack_q4_4row_tiles();
+                }
+                let mut actual = vec![f32::NAN; od * xs.len()];
+                w.matmul(&xs, &mut actual);
+                // Batches of fewer than four take the independent four-row path.
+                for (tokens, rows) in xs.chunks(3).zip(actual.chunks(3 * od)) {
+                    let mut expected = vec![0.; rows.len()];
+                    w.matmul(tokens, &mut expected);
+                    for (&x, y) in rows.iter().zip(expected) {
+                        assert_eq!(x.to_bits(), y.to_bits(), "id={id}, tiled={tiled}");
+                    }
+                }
+            }
         }
     }
 
