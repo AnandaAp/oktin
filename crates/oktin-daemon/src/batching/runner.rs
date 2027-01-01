@@ -239,12 +239,41 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         Ok(())
     }
 
+    fn checkpoint_cancelled(&mut self, i: usize) {
+        let Some(cache) = &self.snapshots else { return };
+        let job = &mut self.active[i];
+        if job.table.total_tokens >= job.prompt_len || job.finished.is_some() {
+            return;
+        }
+        let flag = Arc::downgrade(&job.cancel);
+        let mut requests = self
+            .inbox
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = requests.iter().position(|p| p.ptr_eq(&flag)) else {
+            return;
+        };
+        requests.swap_remove(idx);
+        drop(requests);
+        let block = self.config.block_size;
+        let end = (job.table.total_tokens / block * block).min(cache.cacheable(job.prompt_len));
+        if end > job.checkpoint
+            && let Err(e) = job.publish(cache, &mut self.backend, block, end)
+        {
+            eprintln!("cancelled prefill checkpoint skipped: {e}");
+        }
+    }
+
     fn retire(&mut self) -> Result<(), String> {
         for i in (0..self.active.len()).rev() {
-            let job = &mut self.active[i];
-            if job.cancel.load(Ordering::Acquire) {
-                job.finished = Some(End::Cancelled);
+            if self.active[i].cancel.load(Ordering::Acquire) {
+                if cfg!(feature = "kv-ssd") {
+                    self.checkpoint_cancelled(i);
+                }
+                self.active[i].finished = Some(End::Cancelled);
             }
+            let job = &mut self.active[i];
             if job.finished.is_none() {
                 continue;
             }

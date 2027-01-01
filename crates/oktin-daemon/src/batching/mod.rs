@@ -29,6 +29,8 @@ struct Queue {
 
 #[derive(Default)]
 struct Inbox {
+    // Weak request identities cannot be mistaken for a later reuse of an ID.
+    checkpoints: Mutex<Vec<std::sync::Weak<AtomicBool>>>,
     queue: Mutex<Queue>,
     wake: Condvar,
     running: AtomicUsize,
@@ -316,6 +318,19 @@ impl BatchService {
             .unwrap_or_else(|e| e.into_inner())
             .revoke_snapshots = true;
         self.request_trim().wait();
+    }
+
+    pub(crate) fn request_checkpoint(&self, flag: &Arc<AtomicBool>) {
+        let mut pending = self
+            .inbox
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|p| p.strong_count() > 0);
+        let id = Arc::downgrade(flag);
+        if !pending.iter().any(|p| p.ptr_eq(&id)) {
+            pending.push(id);
+        }
     }
 
     pub(crate) fn request_trim(&self) -> Arc<OnceLock<usize>> {

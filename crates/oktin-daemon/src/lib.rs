@@ -803,6 +803,15 @@ impl DaemonState {
         if let Ok(map) = self.active_requests.lock()
             && let Some((_, flag)) = map.get(target_id)
         {
+            // Session clearing and disconnected sockets do not solicit a save.
+            if cfg!(feature = "kv-ssd")
+                && self.zdr.allow_kv_spill
+                && ResidentPrefixBridge::is_enabled(&self.zdr)
+                && let Some(svc) = self.batching.get()
+                && !flag.load(Ordering::Acquire)
+            {
+                svc.request_checkpoint(flag);
+            }
             flag.store(true, Ordering::SeqCst);
             return true;
         }
