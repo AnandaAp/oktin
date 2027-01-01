@@ -104,13 +104,13 @@ def decode_setting(value, threads):
     if value == "main":
         return {}
     if threads < 2 or (
-        value not in ("auto", "workload", "multi")
+        value not in ("auto", "workload", "multi", "budget")
         and (
             not value.isascii() or not value.isdecimal() or not 0 < int(value) < threads
         )
     ):
         raise ValueError(
-            "decode must be main, auto, workload, multi or a positive width below --threads"
+            "decode must be main, auto, workload, multi, budget or a positive width below --threads"
         )
     return {"OKTIN_DECODE_THREADS": value}
 
@@ -252,7 +252,9 @@ def main():
                     "git",
                     "grep",
                     "-q",
-                    "DecodeMode::Multi"
+                    "DecodeMode::Budget"
+                    if settings[key].get("OKTIN_DECODE_THREADS") == "budget"
+                    else "DecodeMode::Multi"
                     if settings[key].get("OKTIN_DECODE_THREADS") == "multi"
                     else "DecodeMode::Workload"
                     if settings[key].get("OKTIN_DECODE_THREADS") == "workload"

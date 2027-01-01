@@ -134,7 +134,7 @@ pub fn cpu_threads() -> usize {
 static DECODE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 fn decode_width(value: Option<&str>, main_threads: usize) -> Option<usize> {
-    if matches!(value, Some("auto" | "workload" | "multi")) && main_threads >= 2 {
+    if matches!(value, Some("auto" | "workload" | "multi" | "budget")) && main_threads >= 2 {
         return Some(main_threads / 2);
     }
     value?
@@ -149,15 +149,20 @@ enum DecodeMode {
     Auto,
     Workload,
     Multi,
+    Budget,
 }
 
 static DECODE_MODE: OnceLock<DecodeMode> = OnceLock::new();
+
+pub(super) fn budget_decode() -> bool {
+    DECODE_MODE.get() == Some(&DecodeMode::Budget)
+}
 
 pub(super) fn workload_decode() -> bool {
     decode_pool().is_some()
         && matches!(
             DECODE_MODE.get(),
-            Some(DecodeMode::Workload | DecodeMode::Multi)
+            Some(DecodeMode::Workload | DecodeMode::Multi | DecodeMode::Budget)
         )
 }
 
@@ -166,6 +171,7 @@ fn decode_pool() -> Option<&'static rayon::ThreadPool> {
         .get_or_init(|| {
             let value = std::env::var("OKTIN_DECODE_THREADS").ok();
             DECODE_MODE.get_or_init(|| match value.as_deref() {
+                Some("budget") => DecodeMode::Budget,
                 Some("multi") => DecodeMode::Multi,
                 Some("workload") => DecodeMode::Workload,
                 Some("auto") => DecodeMode::Auto,
@@ -402,23 +408,84 @@ impl WorkerTuner {
         }
     }
 
+    // Model savings of 10% per post-match forward. Charge each challenger
+    // call at least half an incumbent call, or the ideal scaling loss when
+    // narrowing. Compare in tenths to avoid rounding near the boundary.
+    fn affordable(remaining: usize, probes: usize, current: usize, other: usize) -> bool {
+        let penalty = (10 * current.saturating_sub(other)).div_ceil(other).max(5);
+        remaining.saturating_sub(probes) > probes / 2 * penalty
+    }
+
     fn run_multi<R: Send>(
         &mut self,
         main: &rayon::ThreadPool,
         half: &rayon::ThreadPool,
+        remaining: usize,
         f: impl FnOnce() -> R + Send,
     ) -> R {
         if rayon::current_thread_index().is_some() {
             return run_in_cpu_pool(f);
         }
+        let budget = DECODE_MODE.get() == Some(&DecodeMode::Budget);
+        // A cold request can skip both the sweep and creation of extra pools.
+        if budget
+            && self.step == 0
+            && self.challenger == 0
+            && !Self::affordable(
+                remaining,
+                8,
+                main.current_num_threads(),
+                half.current_num_threads(),
+            )
+        {
+            return main.install(f);
+        }
         let extra = extra_pools(main.current_num_threads());
         let count = 2 + extra.len();
-        let (index, probe) = self.multi_sample(count);
-        let pool = match index {
+        let pool_at = |idx: usize| match idx {
             0 => main,
             1 => half,
-            _ => &extra[index - 2],
+            _ => &extra[idx - 2],
         };
+        // A callback or EOS may have interrupted a previous match. Pause
+        // the unfinished comparison on short requests; keep the incumbent.
+        if budget
+            && (1..Self::ORDER.len()).contains(&self.step)
+            && remaining < Self::ORDER.len() - self.step + 21
+        {
+            return pool_at(self.incumbent).install(f);
+        }
+        let refresh_due = self.step == Self::ORDER.len() && self.settled >= Self::HOLD;
+        if budget && (self.step == 0 || refresh_due) {
+            let current = pool_at(self.incumbent);
+            let probes = if refresh_due { 6 } else { 8 };
+            // Skip expensive candidates for this sweep, without losing the
+            // incumbent or blocking a cheaper challenger behind them.
+            let next = (0..count)
+                .map(|i| (self.challenger + i) % count)
+                .take_while(|&idx| refresh_due || idx >= self.challenger)
+                .find(|&idx| {
+                    idx != self.incumbent
+                        && Self::affordable(
+                            remaining,
+                            probes,
+                            current.current_num_threads(),
+                            pool_at(idx).current_num_threads(),
+                        )
+                });
+            if let Some(idx) = next {
+                self.challenger = idx;
+            } else {
+                if !refresh_due {
+                    self.step = Self::ORDER.len();
+                    self.challenger = 0;
+                    self.settled = 0;
+                }
+                return current.install(f);
+            }
+        }
+        let (index, probe) = self.multi_sample(count);
+        let pool = pool_at(index);
         let start = probe.then(std::time::Instant::now);
         let result = pool.install(f);
         if let Some(start) = start {
@@ -427,13 +494,24 @@ impl WorkerTuner {
         result
     }
 
-    pub(crate) fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+    #[cfg(test)]
+    fn run<R: Send>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+        self.run_remaining(usize::MAX, f)
+    }
+
+    pub(super) fn run_remaining<R: Send>(
+        &mut self,
+        remaining: usize,
+        f: impl FnOnce() -> R + Send,
+    ) -> R {
         if let Some(pool) = decode_pool().filter(|_| DECODE_MODE.get() != Some(&DecodeMode::Fixed))
         {
-            if DECODE_MODE.get() == Some(&DecodeMode::Multi)
-                && let Some(main) = main_pool()
+            if matches!(
+                DECODE_MODE.get(),
+                Some(DecodeMode::Multi | DecodeMode::Budget)
+            ) && let Some(main) = main_pool()
             {
-                return self.run_multi(main, pool, f);
+                return self.run_multi(main, pool, remaining, f);
             }
             self.adaptive = workload_decode();
             self.compare(pool, f)
@@ -1029,4 +1107,60 @@ fn multi_preserves_nested_width_and_runs_each_forward_once() {
     }
     assert_eq!(calls, 24);
     assert_eq!(seen, [true; 4]);
+}
+
+#[test]
+fn budget_break_even_requires_positive_savings() {
+    for (probes, current, other, boundary) in [
+        (8, 4, 2, 48),
+        (8, 4, 3, 28),
+        (8, 4, 1, 128),
+        (6, 2, 4, 21),
+        (6, 3, 1, 66),
+    ] {
+        assert!(!WorkerTuner::affordable(boundary, probes, current, other));
+        assert!(WorkerTuner::affordable(
+            boundary + 1,
+            probes,
+            current,
+            other
+        ));
+    }
+    assert!(!WorkerTuner::affordable(0, 8, 4, 1));
+}
+
+#[test]
+fn budget_skips_short_sweeps_and_pauses_interrupted_matches() {
+    const CHILD: &str = "OKTIN_TEST_BUDGET";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("budget_skips_short_sweeps_and_pauses_interrupted_matches")
+                .env(CHILD, "1")
+                .env("OKTIN_THREADS", "4")
+                .env("OKTIN_DECODE_THREADS", "budget")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let mut t = WorkerTuner::default();
+    for left in (1..=15).rev() {
+        assert_eq!(t.run_remaining(left, cpu_threads), 4);
+    }
+    assert_eq!(t.step, 0);
+    assert!(EXTRA_POOLS.get().is_none());
+    assert_eq!(t.run_remaining(63, cpu_threads), 4);
+    assert_eq!(t.run_remaining(1, cpu_threads), 4);
+    assert_eq!(t.step, 1);
+    assert_eq!(t.run_remaining(62, cpu_threads), 2);
+    t.step = 8;
+    t.settled = 64;
+    t.incumbent = 1;
+    t.challenger = 3;
+    assert_eq!(t.run_remaining(15, cpu_threads), 2);
+    assert_eq!(t.step, 8);
+    assert_eq!(t.run_remaining(30, cpu_threads), 2);
+    assert_eq!(t.challenger, 0);
 }

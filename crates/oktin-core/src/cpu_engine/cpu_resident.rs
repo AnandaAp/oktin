@@ -12,6 +12,28 @@ fn decode_bucket(cfg: &CpuModelConfig, pos: usize) -> usize {
     usize::from(weights != 0 && traffic >= weights)
 }
 
+// Only calls in the current history can amortize a match. The bucket
+// is monotonic, so search only when the requested range crosses the split.
+fn history_room(cfg: &CpuModelConfig, pos: usize, remaining: usize) -> usize {
+    if remaining <= 1
+        || decode_bucket(cfg, pos.saturating_add(remaining - 1)) == 0
+        || decode_bucket(cfg, pos) != 0
+    {
+        return remaining;
+    }
+    let mut lo = 1;
+    let mut hi = remaining;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if decode_bucket(cfg, pos.saturating_add(mid)) == 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Full CPU-resident decoder: embedding, all layers and LM head live in RAM.
 pub struct CpuResidentEngine {
     pub cfg: CpuModelConfig,
@@ -774,7 +796,12 @@ impl CpuResidentEngine {
             }
             generated += 1;
             if step + 1 < max_new_tokens && cur + 1 < max_seq {
-                next = self.forward_tokens(&[next], cur, true);
+                next = self.forward_remaining(
+                    &[next],
+                    cur,
+                    true,
+                    (max_new_tokens - step - 1).min(max_seq - cur - 1),
+                );
             }
         }
         oktin_protocol::zeroize_f32(&mut self.logits_scratch);
@@ -872,6 +899,16 @@ impl CpuResidentEngine {
 
     /// Feeds `tokens` at positions `start_pos..` and optionally computes next token logits.
     fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize, compute_logits: bool) -> u32 {
+        self.forward_remaining(tokens, start_pos, compute_logits, 1)
+    }
+
+    fn forward_remaining(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+        remaining: usize,
+    ) -> u32 {
         if tokens.is_empty() {
             return 0;
         }
@@ -885,7 +922,14 @@ impl CpuResidentEngine {
                 0
             };
             let mut tuner = std::mem::take(&mut self.decode_tuner[bucket]);
-            let result = tuner.run(|| self.forward_tokens_inner(tokens, start_pos, true));
+            let remaining = if bucket == 0 && budget_decode() {
+                history_room(&self.cfg, start_pos, remaining)
+            } else {
+                remaining
+            };
+            let result = tuner.run_remaining(remaining, || {
+                self.forward_tokens_inner(tokens, start_pos, true)
+            });
             self.decode_tuner[bucket] = tuner;
             result
         } else {
@@ -1165,7 +1209,7 @@ impl CpuResidentEngine {
             }
             if draft_tokens.is_empty() {
                 self.cached_tokens.push(prev_tok);
-                let next_tok = self.forward_tokens(&[prev_tok], cur_len, true);
+                let next_tok = self.forward_remaining(&[prev_tok], cur_len, true, room);
                 if eos_token_id == Some(next_tok) {
                     break;
                 }
@@ -1323,7 +1367,12 @@ impl CpuResidentEngine {
             }
             if step + 1 < max_new_tokens && cur + 1 < max_seq {
                 self.cached_tokens.push(next);
-                next = self.forward_tokens(&[next], cur, true);
+                next = self.forward_remaining(
+                    &[next],
+                    cur,
+                    true,
+                    (max_new_tokens - step - 1).min(max_seq - cur - 1),
+                );
             }
         }
         (common, new_prefill, generated)
@@ -1783,6 +1832,10 @@ mod tests {
         // 1024 * 4096 weights, threshold 64 positions.
         assert_eq!(decode_bucket(cfg, 62), 0);
         assert_eq!(decode_bucket(cfg, 63), 1);
+        assert_eq!(history_room(cfg, 62, 64), 1);
+        assert_eq!(history_room(cfg, 60, 2), 2);
+        assert_eq!(history_room(cfg, 0, usize::MAX), 63);
+        assert_eq!(history_room(cfg, 63, 64), 64);
         cfg.inter_dim *= 2;
         assert_eq!(decode_bucket(cfg, 63), 0);
         assert_eq!(decode_bucket(cfg, usize::MAX), 1);
