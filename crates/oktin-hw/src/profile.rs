@@ -118,13 +118,14 @@ pub fn parse_io_uring_disabled(contents: Option<&str>) -> bool {
 }
 
 /// Detects whether Linux `io_uring` is enabled for unprivileged processes.
+/// Always returns `false` on Android because app seccomp filters block `io_uring_setup`.
 pub fn detect_io_uring_usable() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         let raw = fs::read_to_string("/proc/sys/kernel/io_uring_disabled").ok();
         parse_io_uring_disabled(raw.as_deref())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
@@ -310,6 +311,9 @@ pub fn detect_storage_class_linux() -> (StorageClass, usize) {
                         .and_then(|s| s.trim().parse::<u8>().ok())
                         .unwrap_or(1);
                     if rot == 0 {
+                        if cfg!(target_os = "android") {
+                            return (StorageClass::Ufs, sector);
+                        }
                         return (StorageClass::SataSsd, sector);
                     }
                 }

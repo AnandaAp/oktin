@@ -781,7 +781,7 @@ fn detect_simd_features() -> Vec<&'static str> {
 }
 
 /// Current process resident set size (RSS) in MiB.
-/// Reads `/proc/self/status` `VmRSS:` on Linux and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
+/// Reads `/proc/self/status` `VmRSS:` on Linux/Android and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
 pub fn process_rss_mb() -> u64 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
