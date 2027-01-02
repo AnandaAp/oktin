@@ -146,9 +146,7 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
-}
+pub(crate) use oktin_kernels_cpu::bf16_to_f32;
 
 pub(crate) fn decode_tensor_f32(
     loader: &dyn ModelFormatLoader,

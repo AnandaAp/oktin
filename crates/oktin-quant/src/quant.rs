@@ -433,6 +433,97 @@ impl Q4Matrix {
         })
     }
 
+    /// Constructs a `Q4Matrix` directly into 16-row interleaved tiles (`[tile_t, group_g, row_0..15]`,
+    /// 512 B per K-group) from row-major cached bytes in a single pass, matching `repack_16row_tiles`.
+    pub fn from_raw_bf16_scales_tiled16(
+        packed: &[u8],
+        scales_bf16: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Option<Self> {
+        if !in_dim.is_multiple_of(Q4_GROUP_SIZE) {
+            return None;
+        }
+        let ppr = in_dim / 2;
+        let gpr = in_dim / Q4_GROUP_SIZE;
+        let expected_packed = out_dim.checked_mul(ppr)?;
+        let expected_groups = out_dim.checked_mul(gpr)?;
+        if packed.len() != expected_packed || scales_bf16.len() != expected_groups.checked_mul(2)? {
+            return None;
+        }
+        if out_dim == 0 || in_dim == 0 {
+            return Some(Self {
+                out_dim,
+                in_dim,
+                packed: Vec::new(),
+                scales: Vec::new(),
+                tiled_4row: false,
+                tiled_16row: true,
+            });
+        }
+        let full_tiles = out_dim / 16;
+        let full_rows = full_tiles * 16;
+        let mut out_packed = vec![0u8; expected_packed];
+        let mut out_scales = vec![0.0f32; expected_groups];
+
+        let tile_p_bytes = 16 * ppr;
+        let tile_s_elems = 16 * gpr;
+        let fill_tile = |t: usize, dst_p: &mut [u8], dst_s: &mut [f32]| {
+            let r0 = t * 16;
+            for g in 0..gpr {
+                let dp = g * 512;
+                let ds = g * 16;
+                for k in 0..16 {
+                    let row = r0 + k;
+                    let src_p = row * ppr + g * 32;
+                    dst_p[dp + k * 32..dp + (k + 1) * 32]
+                        .copy_from_slice(&packed[src_p..src_p + 32]);
+                    let sb = (row * gpr + g) * 2;
+                    let bits = u16::from_le_bytes([scales_bf16[sb], scales_bf16[sb + 1]]);
+                    dst_s[ds + k] = f32::from_bits((bits as u32) << 16);
+                }
+            }
+        };
+
+        const MIN_PAR_ELEMS: usize = 32 * 1024;
+        if full_tiles > 0 {
+            let tiled_p = &mut out_packed[..full_tiles * tile_p_bytes];
+            let tiled_s = &mut out_scales[..full_tiles * tile_s_elems];
+            if out_dim.saturating_mul(in_dim) < MIN_PAR_ELEMS || full_tiles < 2 {
+                for t in 0..full_tiles {
+                    fill_tile(
+                        t,
+                        &mut tiled_p[t * tile_p_bytes..(t + 1) * tile_p_bytes],
+                        &mut tiled_s[t * tile_s_elems..(t + 1) * tile_s_elems],
+                    );
+                }
+            } else {
+                par_for_each_tile_pair(tiled_p, tiled_s, tile_p_bytes, tile_s_elems, &fill_tile);
+            }
+        }
+
+        // Tail rows (0..15) stay row-major at the end of the buffers.
+        if full_rows < out_dim {
+            out_packed[full_rows * ppr..].copy_from_slice(&packed[full_rows * ppr..]);
+            for (dst, chunk) in out_scales[full_rows * gpr..]
+                .iter_mut()
+                .zip(scales_bf16[full_rows * gpr * 2..].as_chunks::<2>().0)
+            {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                *dst = f32::from_bits((bits as u32) << 16);
+            }
+        }
+
+        Some(Self {
+            out_dim,
+            in_dim,
+            packed: out_packed,
+            scales: out_scales,
+            tiled_4row: false,
+            tiled_16row: true,
+        })
+    }
+
     /// Repacks full 4-row tiles (`0..(out_dim & !3)`) in-place into `[tile_t, group_g, row_0..3]`
     /// contiguous layout with O(in_dim) per-thread scratch (zero extra matrix allocation).
     pub fn repack_4row_tiles(&mut self) {
@@ -1467,6 +1558,33 @@ mod tests {
                 );
             }
             assert_eq!(orig.scales_to_bf16_bytes(), tiled16.scales_to_bf16_bytes());
+        }
+    }
+
+    #[test]
+    fn test_q4_from_raw_bf16_scales_tiled16_parity() {
+        for &(out_dim, in_dim) in &[(32, 128), (37, 128)] {
+            let mut raw = Vec::with_capacity(out_dim * in_dim * 2);
+            for r in 0..out_dim {
+                for c in 0..in_dim {
+                    let v = (((r * 23 + c * 17) % 89) as f32 - 44.0) * 0.03;
+                    raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            let orig = Q4Matrix::from_bf16_bytes(&raw, out_dim, in_dim).expect("orig");
+            let scales_bf16 = orig.scales_to_bf16_bytes();
+            let mut expected =
+                Q4Matrix::from_raw_bf16_scales(&orig.packed, &scales_bf16, out_dim, in_dim)
+                    .expect("raw");
+            expected.repack_16row_tiles();
+
+            let direct =
+                Q4Matrix::from_raw_bf16_scales_tiled16(&orig.packed, &scales_bf16, out_dim, in_dim)
+                    .expect("tiled16");
+            assert!(direct.tiled_16row);
+            assert!(!direct.tiled_4row);
+            assert_eq!(direct.packed, expected.packed);
+            assert_eq!(direct.scales, expected.scales);
         }
     }
 }
