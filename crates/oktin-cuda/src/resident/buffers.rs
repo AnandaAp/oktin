@@ -1485,3 +1485,204 @@ mod pr3a_pinned_upload_tests {
         assert_eq!(gpu_st.packed, cpu_st.packed, "packed Q4 nibbles mismatch");
     }
 }
+
+/// RAII pinned host staging buffer allocated with `cudaMallocHost` and wiped on reset/drop.
+#[cfg(feature = "cuda")]
+pub struct PinnedHostBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+unsafe impl Send for PinnedHostBuf {}
+#[cfg(feature = "cuda")]
+unsafe impl Sync for PinnedHostBuf {}
+
+#[cfg(feature = "cuda")]
+impl PinnedHostBuf {
+    pub fn alloc(bytes: usize) -> Result<Self, CudaError> {
+        let clamped = bytes.max(64);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { oktin_cuda_malloc_host(&mut ptr, clamped) };
+        if rc != 0 || ptr.is_null() {
+            return Err(CudaError::KernelError(if rc != 0 { rc } else { -1 }));
+        }
+        let mut buf = Self {
+            ptr,
+            bytes: clamped,
+        };
+        buf.zeroize();
+        Ok(buf)
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr as *const c_void
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.bytes) }
+    }
+
+    /// Securely wipes pinned host staging bytes for `ZdrMode::Strict`.
+    pub fn zeroize(&mut self) {
+        if !self.ptr.is_null() && self.bytes > 0 {
+            let slice = self.as_mut_slice();
+            for b in slice.iter_mut() {
+                unsafe {
+                    std::ptr::write_volatile(b, 0u8);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        self.zeroize();
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = oktin_cuda_free_host(self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
+            self.bytes = 0;
+        }
+    }
+}
+
+/// GPU weights for one 4-stream Hyper-Connections (`Qwen4MoeTextGatedResidual`) block.
+#[cfg(feature = "cuda")]
+pub struct HyperConnCuda {
+    pub hc_count: usize,
+    pub hidden: usize,
+    pub lowrank: usize,
+    /// `[hc_count * hidden]` f32 unit-offset RMSNorm weights.
+    pub hc_norm: DeviceBuf,
+    /// `[lowrank, hc_count * hidden]` Q4_G64 weights + BF16 scales.
+    pub mix_down_q4: DeviceBuf,
+    pub mix_down_s: DeviceBuf,
+    /// `[hc_count * hidden, lowrank]` Q4_G64 weights + BF16 scales.
+    pub mix_up_q4: DeviceBuf,
+    pub mix_up_s: DeviceBuf,
+    /// Optional `[hc_count, hc_count * hidden]` Q4_G64 weights + BF16 scales (`None` for final mixer).
+    pub inject_q4: Option<DeviceBuf>,
+    pub inject_s: Option<DeviceBuf>,
+}
+
+/// GPU weights for layer-1 Per-Layer N-gram Embedding (PLE) projections and dilated conv1d.
+/// The 25.2 GiB n-gram embedding table itself remains host-mmap'd via `PleShardStore`.
+#[cfg(feature = "cuda")]
+pub struct PleCuda {
+    pub hc_count: usize,
+    pub hidden: usize,
+    pub kernel_size: usize,
+    pub dilation: usize,
+    /// `[hc_count * hidden, hidden]` Q4_G64 weights + BF16 scales.
+    pub key_proj_q4: DeviceBuf,
+    pub key_proj_s: DeviceBuf,
+    /// `[hidden, hidden]` Q4_G64 weights + BF16 scales.
+    pub val_proj_q4: DeviceBuf,
+    pub val_proj_s: DeviceBuf,
+    /// `[hc_count * hidden]` f32 unit-offset RMSNorm weights.
+    pub norm_key: DeviceBuf,
+    pub norm_query: DeviceBuf,
+    pub norm_conv: DeviceBuf,
+    /// `[hc_count * hidden, kernel_size]` f32 dilated depthwise conv1d weights.
+    pub conv_w: DeviceBuf,
+}
+
+/// GPU weights for one `Qwen4MoeTextQSAIndexer` (attached to full-attention layers).
+#[cfg(feature = "cuda")]
+pub struct QsaIndexerCuda {
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub compress_ratio: usize,
+    pub budget_blocks: usize,
+    /// Combined `[ (n_heads + 1) * head_dim, hidden ]` projection weight.
+    pub index_qk_proj: DeviceWeight,
+    /// `[head_dim]` f32 unit-offset RMSNorm weights for Q and compressed K.
+    pub q_norm_w: DeviceBuf,
+    pub k_norm_w: DeviceBuf,
+}
+
+/// Hybrid attention block weights for Qwen4-MoE layers (`full_attention` vs `linear_attention` GDN).
+#[cfg(feature = "cuda")]
+pub enum AttnBlockCuda {
+    FullAttn {
+        q_w: DeviceWeight,
+        k_w: DeviceWeight,
+        v_w: DeviceWeight,
+        o_w: DeviceWeight,
+        q_norm: Option<DeviceBuf>,
+        k_norm: Option<DeviceBuf>,
+        qsa_indexer: Option<QsaIndexerCuda>,
+    },
+    LinearGdn {
+        in_proj_qkv: DeviceWeight,
+        in_proj_z: DeviceWeight,
+        in_proj_a: DeviceWeight,
+        in_proj_b: DeviceWeight,
+        out_proj: DeviceWeight,
+        conv_w: DeviceBuf,
+        conv_b: Option<DeviceBuf>,
+        a_log: DeviceBuf,
+        dt_bias: DeviceBuf,
+        norm_w: DeviceBuf,
+        num_heads: usize,
+        head_dim: usize,
+        conv_dim: usize,
+        conv_kernel_size: usize,
+    },
+}
+
+/// Feed-forward block weights for Qwen4-MoE layers (Dense SwiGLU or 256-expert Q4_G64 MoE + Shared Expert).
+#[cfg(feature = "cuda")]
+pub enum FfnBlockCuda {
+    Dense {
+        gate_w: DeviceWeight,
+        up_w: DeviceWeight,
+        down_w: DeviceWeight,
+    },
+    Moe {
+        /// `[num_experts, hidden]` BF16 router weights.
+        router_gate_bf16: DeviceBuf,
+        /// Flattened `[num_experts * 2 * inter_dim, hidden / 2]` Q4_G64 weights + BF16 scales (`4.25 bpw`).
+        gate_up_q4: DeviceBuf,
+        gate_up_s: DeviceBuf,
+        /// Flattened `[num_experts * hidden, inter_dim / 2]` Q4_G64 weights + BF16 scales (`4.25 bpw`).
+        down_q4: DeviceBuf,
+        down_s: DeviceBuf,
+        shared_gate_w: DeviceWeight,
+        shared_up_w: DeviceWeight,
+        shared_down_w: DeviceWeight,
+        shared_gate_scaler: DeviceWeight,
+        num_experts: usize,
+        inter_dim: usize,
+        shared_inter_dim: usize,
+        norm_topk_prob: bool,
+    },
+}
+
+/// Complete GPU-resident layer for Qwen4-MoE (4-stream HC + optional PLE + Hybrid Attn + MoE/Dense FFN).
+#[cfg(feature = "cuda")]
+pub struct Qwen4MoeLayerCuda {
+    pub layer_idx: usize,
+    pub hc_pre_attn: HyperConnCuda,
+    pub attn: AttnBlockCuda,
+    pub hc_pre_ffn: HyperConnCuda,
+    pub ffn: FfnBlockCuda,
+    pub ple: Option<PleCuda>,
+}

@@ -97,6 +97,51 @@ impl ResidentCudaEngine {
         self.snapshot_prefix_len = None;
         oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();
+        self.seq_pool.reset_all();
+        // Zeroize GPU KV caches for strict ZDR session isolation.
+        unsafe {
+            for buf in self
+                .k_caches
+                .iter()
+                .chain(self.v_caches.iter())
+                .chain(self.k_scales.iter())
+                .chain(self.v_scales.iter())
+            {
+                if buf.bytes() > 0 {
+                    let _ =
+                        ffi::oktin_cuda_zero_async(buf.as_ptr(), buf.bytes(), self.decode_stream);
+                }
+            }
+        }
+        unsafe {
+            for buf in [
+                &self.d_hidden,
+                &self.d_normed,
+                &self.d_q,
+                &self.d_k,
+                &self.d_v,
+                &self.d_attn,
+                &self.d_proj,
+                &self.d_gate,
+                &self.d_up,
+                &self.d_logits,
+            ] {
+                if buf.bytes() > 0 {
+                    let _ =
+                        ffi::oktin_cuda_zero_async(buf.as_ptr(), buf.bytes(), self.decode_stream);
+                }
+            }
+        }
+        if let Some(qwen4_state) = &mut self.qwen4_state {
+            let _ = qwen4_state.clear_zeroize_async(self.decode_stream);
+        }
+        unsafe {
+            if self.decode_stream.is_null() {
+                let _ = oktin_cuda_synchronize();
+            } else {
+                let _ = oktin_cuda_stream_sync(self.decode_stream);
+            }
+        }
         if let Some(overflow) = &mut self.cpu_overflow {
             overflow.clear_kv();
         }
@@ -613,6 +658,8 @@ impl MultiSeqKvPool {
         self.max_slots
     }
 
+    /// Clears host-side slot ownership metadata only. Callers must invoke
+    /// `ResidentCudaEngine::clear_kv()` for GPU VRAM zeroization under `ZdrMode::Strict`.
     pub fn reset_all(&mut self) {
         self.owners.fill(None);
     }
@@ -846,4 +893,795 @@ mod tests {
         assert_eq!(pool.slot_offset(202), None);
         assert_eq!(pool.slot_offset(303), None);
     }
+}
+
+/// Full-attention KV cache and QSA indexer state pool for Qwen4-MoE (`10` full-attention layers).
+#[cfg(feature = "cuda")]
+pub struct FullAttnKvPool {
+    /// Maps global layer index (`0..num_layers`) -> pool slot (`0..num_full_attn`) or `None`.
+    pub layer_to_slot: Vec<Option<usize>>,
+    pub k_caches: Vec<DeviceBuf>,
+    pub v_caches: Vec<DeviceBuf>,
+    pub k_scales: Vec<DeviceBuf>,
+    pub v_scales: Vec<DeviceBuf>,
+    /// Compressed K-caches `[max_blocks, indexer_head_dim]` in BF16 (`u16`).
+    pub indexer_k_comp_bf16: Vec<DeviceBuf>,
+    /// Rolling incomplete group K vectors `[compress_ratio, indexer_head_dim]` in f32.
+    pub indexer_k_tail_f32: Vec<DeviceBuf>,
+    /// Single-element `i32` device counter per full-attention layer.
+    pub indexer_tail_len: Vec<DeviceBuf>,
+    /// Sorted top-K causal block mask `[max_batch, budget_blocks]` in `i32`.
+    pub indexer_topk_mask: Vec<DeviceBuf>,
+}
+
+#[cfg(feature = "cuda")]
+impl FullAttnKvPool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc(
+        layer_to_slot: Vec<Option<usize>>,
+        max_seq: usize,
+        kv_dim: usize,
+        num_kv_heads: usize,
+        kv_quant: oktin_protocol::KvMode,
+        indexer_head_dim: usize,
+        compress_ratio: usize,
+        budget_blocks: usize,
+        max_batch: usize,
+    ) -> Result<Self, CudaError> {
+        let num_slots = layer_to_slot.iter().flatten().count();
+        let (k_bytes, v_bytes, scale_bytes) = match kv_quant {
+            oktin_protocol::KvMode::Bf16 => (max_seq * kv_dim * 2, max_seq * kv_dim * 2, 0),
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => (
+                max_seq * kv_dim,
+                max_seq * kv_dim,
+                max_seq * num_kv_heads * 4,
+            ),
+            oktin_protocol::KvMode::K8V4
+            | oktin_protocol::KvMode::Turbo
+            | oktin_protocol::KvMode::Affine4 => (
+                max_seq * kv_dim,
+                max_seq * (kv_dim / 2),
+                max_seq * num_kv_heads * 4,
+            ),
+        };
+        let cr = compress_ratio.max(1);
+        let max_blocks = max_seq.div_ceil(cr).max(1);
+        let comp_bytes = max_blocks * indexer_head_dim.max(1) * 2;
+        let tail_bytes = cr * indexer_head_dim.max(1) * 4;
+        let mask_bytes = max_batch.max(1) * budget_blocks.max(1) * 4;
+
+        let mut k_caches = Vec::with_capacity(num_slots);
+        let mut v_caches = Vec::with_capacity(num_slots);
+        let mut k_scales = Vec::with_capacity(num_slots);
+        let mut v_scales = Vec::with_capacity(num_slots);
+        let mut indexer_k_comp_bf16 = Vec::with_capacity(num_slots);
+        let mut indexer_k_tail_f32 = Vec::with_capacity(num_slots);
+        let mut indexer_tail_len = Vec::with_capacity(num_slots);
+        let mut indexer_topk_mask = Vec::with_capacity(num_slots);
+
+        for _ in 0..num_slots {
+            k_caches.push(DeviceBuf::alloc(k_bytes.max(64))?);
+            v_caches.push(DeviceBuf::alloc(v_bytes.max(64))?);
+            if scale_bytes > 0 {
+                k_scales.push(DeviceBuf::alloc(scale_bytes)?);
+                v_scales.push(DeviceBuf::alloc(scale_bytes)?);
+            }
+            indexer_k_comp_bf16.push(DeviceBuf::alloc(comp_bytes)?);
+            indexer_k_tail_f32.push(DeviceBuf::alloc(tail_bytes)?);
+            indexer_tail_len.push(DeviceBuf::alloc(4)?);
+            indexer_topk_mask.push(DeviceBuf::alloc(mask_bytes)?);
+        }
+
+        Ok(Self {
+            layer_to_slot,
+            k_caches,
+            v_caches,
+            k_scales,
+            v_scales,
+            indexer_k_comp_bf16,
+            indexer_k_tail_f32,
+            indexer_tail_len,
+            indexer_topk_mask,
+        })
+    }
+
+    pub fn clear_zeroize_async(&mut self, stream: *mut c_void) -> Result<(), CudaError> {
+        for buf in self
+            .k_caches
+            .iter()
+            .chain(self.v_caches.iter())
+            .chain(self.k_scales.iter())
+            .chain(self.v_scales.iter())
+            .chain(self.indexer_k_comp_bf16.iter())
+            .chain(self.indexer_k_tail_f32.iter())
+            .chain(self.indexer_tail_len.iter())
+            .chain(self.indexer_topk_mask.iter())
+        {
+            if buf.bytes() > 0 {
+                let rc = unsafe { ffi::oktin_cuda_zero_async(buf.as_ptr(), buf.bytes(), stream) };
+                if rc != 0 {
+                    return Err(CudaError::KernelError(rc));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Gated DeltaNet recurrent + causal conv1d state pool (`30` linear-attention layers in Qwen4-MoE).
+#[cfg(feature = "cuda")]
+pub struct GdnStatePool {
+    /// Maps global layer index (`0..num_layers`) -> GDN slot (`0..num_gdn`) or `None`.
+    pub layer_to_slot: Vec<Option<usize>>,
+    /// Per-layer `[num_v_heads, k_dim, v_dim]` f32 recurrent state.
+    pub recurrent_states: Vec<DeviceBuf>,
+    /// Per-layer `[conv_dim, conv_kernel_size - 1]` f32 causal conv1d rolling state.
+    pub conv_states: Vec<DeviceBuf>,
+}
+
+#[cfg(feature = "cuda")]
+impl GdnStatePool {
+    pub fn alloc(
+        layer_to_slot: Vec<Option<usize>>,
+        num_v_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        conv_dim: usize,
+        conv_kernel_size: usize,
+    ) -> Result<Self, CudaError> {
+        let num_slots = layer_to_slot.iter().flatten().count();
+        let rec_bytes = (num_v_heads * k_dim * v_dim * 4).max(64);
+        let conv_bytes = (conv_dim * conv_kernel_size.saturating_sub(1) * 4).max(64);
+        let mut recurrent_states = Vec::with_capacity(num_slots);
+        let mut conv_states = Vec::with_capacity(num_slots);
+        for _ in 0..num_slots {
+            recurrent_states.push(DeviceBuf::alloc(rec_bytes)?);
+            conv_states.push(DeviceBuf::alloc(conv_bytes)?);
+        }
+        Ok(Self {
+            layer_to_slot,
+            recurrent_states,
+            conv_states,
+        })
+    }
+
+    pub fn clear_zeroize_async(&mut self, stream: *mut c_void) -> Result<(), CudaError> {
+        for buf in self.recurrent_states.iter().chain(self.conv_states.iter()) {
+            if buf.bytes() > 0 {
+                let rc = unsafe { ffi::oktin_cuda_zero_async(buf.as_ptr(), buf.bytes(), stream) };
+                if rc != 0 {
+                    return Err(CudaError::KernelError(rc));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// GPU rolling dilated conv1d state and `<= 2 MiB` pinned H2D staging buffer for layer-1 PLE.
+#[cfg(feature = "cuda")]
+pub struct PleConvStateCuda {
+    /// `[hc_count * hidden, (kernel_size - 1) * dilation]` f32 rolling conv1d state.
+    pub conv_state: DeviceBuf,
+    /// Previous 2 tokens on host for causal n-gram hashing across decode steps.
+    pub prev_tokens: [u32; 2],
+    pub eos_token_id: u32,
+    /// Pinned host staging buffer (`<= PLE_H2D_STAGING_MAX_BYTES = 2 MiB`) for BF16 H2D transfer.
+    pub pinned_ple_staging: PinnedHostBuf,
+    /// Device receive buffer matching `pinned_ple_staging.bytes()`.
+    pub d_ple_emb_bf16: DeviceBuf,
+}
+
+#[cfg(feature = "cuda")]
+impl PleConvStateCuda {
+    pub fn alloc(
+        hc_count: usize,
+        hidden: usize,
+        kernel_size: usize,
+        dilation: usize,
+        eos_token_id: u32,
+        staging_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        let state_len = kernel_size
+            .saturating_sub(1)
+            .saturating_mul(dilation)
+            .max(1);
+        let conv_bytes = (hc_count * hidden * state_len * 4).max(64);
+        let clamped_staging = staging_bytes.clamp(hidden.max(32) * 2, PLE_H2D_STAGING_MAX_BYTES);
+        Ok(Self {
+            conv_state: DeviceBuf::alloc(conv_bytes)?,
+            prev_tokens: [eos_token_id, eos_token_id],
+            eos_token_id,
+            pinned_ple_staging: PinnedHostBuf::alloc(clamped_staging)?,
+            d_ple_emb_bf16: DeviceBuf::alloc(clamped_staging)?,
+        })
+    }
+
+    pub fn clear_zeroize_async(&mut self, stream: *mut c_void) -> Result<(), CudaError> {
+        let rc1 = unsafe {
+            ffi::oktin_cuda_zero_async(self.conv_state.as_ptr(), self.conv_state.bytes(), stream)
+        };
+        if rc1 != 0 {
+            return Err(CudaError::KernelError(rc1));
+        }
+        let rc2 = unsafe {
+            ffi::oktin_cuda_zero_async(
+                self.d_ple_emb_bf16.as_ptr(),
+                self.d_ple_emb_bf16.bytes(),
+                stream,
+            )
+        };
+        if rc2 != 0 {
+            return Err(CudaError::KernelError(rc2));
+        }
+        self.pinned_ple_staging.zeroize();
+        self.prev_tokens = [self.eos_token_id, self.eos_token_id];
+        Ok(())
+    }
+}
+
+/// Transient 4-stream HC and MoE scratch buffers zeroized on `ZdrMode::Strict` session reset.
+#[cfg(feature = "cuda")]
+pub struct Qwen4ScratchCuda {
+    pub max_batch: usize,
+    pub hc_count: usize,
+    pub hidden: usize,
+    pub d_hyper: DeviceBuf,
+    pub d_mixed: DeviceBuf,
+    pub d_inj_w: DeviceBuf,
+    pub d_block_out: DeviceBuf,
+    pub d_moe_topk_idx: DeviceBuf,
+    pub d_moe_topk_w: DeviceBuf,
+    pub d_moe_sorted_tok: DeviceBuf,
+    pub d_moe_expert_offsets: DeviceBuf,
+    pub d_moe_sorted_w: DeviceBuf,
+    pub d_moe_gate_up_scratch_bf16: DeviceBuf,
+    pub d_shared_gate: DeviceBuf,
+    pub d_shared_up: DeviceBuf,
+    pub d_shared_out: DeviceBuf,
+    pub d_shared_gate_s: DeviceBuf,
+    pub d_gdn_qkv: DeviceBuf,
+    pub d_gdn_conv_out: DeviceBuf,
+    pub d_gdn_z: DeviceBuf,
+    pub d_gdn_a: DeviceBuf,
+    pub d_gdn_b: DeviceBuf,
+    pub d_gdn_out: DeviceBuf,
+    pub d_qsa_qk: DeviceBuf,
+    pub d_rope_cos: DeviceBuf,
+    pub d_rope_sin: DeviceBuf,
+}
+
+#[cfg(feature = "cuda")]
+impl Qwen4ScratchCuda {
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc(
+        max_batch: usize,
+        max_seq: usize,
+        hc_count: usize,
+        hidden: usize,
+        num_experts: usize,
+        moe_inter_dim: usize,
+        shared_inter_dim: usize,
+        indexer_n_heads: usize,
+        indexer_head_dim: usize,
+        rope_theta: f32,
+    ) -> Result<Self, CudaError> {
+        let b = max_batch.max(1);
+        let top_k = 8usize;
+        let total_assign = b * top_k;
+        let half_idx = (indexer_head_dim / 2).max(1);
+        let mut cos_host = vec![0.0f32; max_seq.max(1) * half_idx];
+        let mut sin_host = vec![0.0f32; max_seq.max(1) * half_idx];
+        for pos in 0..max_seq.max(1) {
+            for i in 0..half_idx {
+                let freq =
+                    1.0f32 / rope_theta.powf((2.0 * i as f32) / indexer_head_dim.max(2) as f32);
+                let ang = (pos as f32) * freq;
+                cos_host[pos * half_idx + i] = ang.cos();
+                sin_host[pos * half_idx + i] = ang.sin();
+            }
+        }
+        let cos_bytes = unsafe {
+            std::slice::from_raw_parts(cos_host.as_ptr() as *const u8, cos_host.len() * 4)
+        };
+        let sin_bytes = unsafe {
+            std::slice::from_raw_parts(sin_host.as_ptr() as *const u8, sin_host.len() * 4)
+        };
+
+        Ok(Self {
+            max_batch: b,
+            hc_count,
+            hidden,
+            d_hyper: DeviceBuf::alloc((b * hc_count * hidden * 4).max(64))?,
+            d_mixed: DeviceBuf::alloc((b * hidden * 4).max(64))?,
+            d_inj_w: DeviceBuf::alloc((b * hc_count * 4).max(64))?,
+            d_block_out: DeviceBuf::alloc((b * hidden * 4).max(64))?,
+            d_moe_topk_idx: DeviceBuf::alloc((total_assign * 4).max(64))?,
+            d_moe_topk_w: DeviceBuf::alloc((total_assign * 4).max(64))?,
+            d_moe_sorted_tok: DeviceBuf::alloc((total_assign * 4).max(64))?,
+            d_moe_expert_offsets: DeviceBuf::alloc(((num_experts + 1) * 4).max(64))?,
+            d_moe_sorted_w: DeviceBuf::alloc((total_assign * 4).max(64))?,
+            d_moe_gate_up_scratch_bf16: DeviceBuf::alloc(
+                (total_assign * moe_inter_dim.max(1) * 2).max(64),
+            )?,
+            d_shared_gate: DeviceBuf::alloc((b * shared_inter_dim.max(1) * 4).max(64))?,
+            d_shared_up: DeviceBuf::alloc((b * shared_inter_dim.max(1) * 4).max(64))?,
+            d_shared_out: DeviceBuf::alloc((b * hidden * 4).max(64))?,
+            d_shared_gate_s: DeviceBuf::alloc(64)?,
+            // Dedicated GDN scratch buffers sized conservatively from hidden/head dimensions.
+            d_gdn_qkv: DeviceBuf::alloc((hidden * 6 * 4).max(64))?,
+            d_gdn_conv_out: DeviceBuf::alloc((hidden * 6 * 4).max(64))?,
+            d_gdn_z: DeviceBuf::alloc((hidden * 4 * 4).max(64))?,
+            d_gdn_a: DeviceBuf::alloc((256 * 4).max(64))?,
+            d_gdn_b: DeviceBuf::alloc((256 * 4).max(64))?,
+            d_gdn_out: DeviceBuf::alloc((hidden * 4 * 4).max(64))?,
+            d_qsa_qk: DeviceBuf::alloc(
+                (b * (indexer_n_heads + 1) * indexer_head_dim.max(1) * 4).max(64),
+            )?,
+            d_rope_cos: DeviceBuf::upload_bytes(cos_bytes)?,
+            d_rope_sin: DeviceBuf::upload_bytes(sin_bytes)?,
+        })
+    }
+
+    pub fn clear_zeroize_async(&mut self, stream: *mut c_void) -> Result<(), CudaError> {
+        // Zeroize all activation/routing scratch buffers (excluding read-only RoPE cos/sin tables).
+        let bufs = [
+            &self.d_hyper,
+            &self.d_mixed,
+            &self.d_inj_w,
+            &self.d_block_out,
+            &self.d_moe_topk_idx,
+            &self.d_moe_topk_w,
+            &self.d_moe_sorted_tok,
+            &self.d_moe_expert_offsets,
+            &self.d_moe_sorted_w,
+            &self.d_moe_gate_up_scratch_bf16,
+            &self.d_shared_gate,
+            &self.d_shared_up,
+            &self.d_shared_out,
+            &self.d_shared_gate_s,
+            &self.d_gdn_qkv,
+            &self.d_gdn_conv_out,
+            &self.d_gdn_z,
+            &self.d_gdn_a,
+            &self.d_gdn_b,
+            &self.d_gdn_out,
+            &self.d_qsa_qk,
+        ];
+        for buf in bufs {
+            if buf.bytes() > 0 {
+                let rc = unsafe { ffi::oktin_cuda_zero_async(buf.as_ptr(), buf.bytes(), stream) };
+                if rc != 0 {
+                    return Err(CudaError::KernelError(rc));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Complete hybrid runtime state for Qwen4-MoE on GPU (`FullAttnKvPool` + `GdnStatePool` +
+/// `PleConvStateCuda` + `Qwen4ScratchCuda`).
+#[cfg(feature = "cuda")]
+pub struct Qwen4HybridStateCuda {
+    pub full_attn_pool: FullAttnKvPool,
+    pub gdn_pool: GdnStatePool,
+    pub ple_state: Option<PleConvStateCuda>,
+    pub scratch: Qwen4ScratchCuda,
+}
+
+#[cfg(feature = "cuda")]
+impl Qwen4HybridStateCuda {
+    pub fn clear_zeroize_async(&mut self, stream: *mut c_void) -> Result<(), CudaError> {
+        self.full_attn_pool.clear_zeroize_async(stream)?;
+        self.gdn_pool.clear_zeroize_async(stream)?;
+        if let Some(ple) = &mut self.ple_state {
+            ple.clear_zeroize_async(stream)?;
+        }
+        self.scratch.clear_zeroize_async(stream)?;
+        Ok(())
+    }
+}
+
+/// Launches one resident causal depthwise conv1d + SiLU step on GPU (reused from `oktin_kernels.cu`,
+/// executes on active `decode_stream()`).
+///
+/// # Safety
+/// All device pointers must be valid allocations covering `conv_dim` and `kernel_size`.
+#[cfg(feature = "cuda")]
+pub unsafe fn causal_conv1d_silu_resident(
+    d_input: *const f32,
+    d_conv_state: *mut f32,
+    d_weight: *const f32,
+    d_bias: *const f32,
+    conv_dim: usize,
+    kernel_size: usize,
+    d_out: *mut f32,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_causal_conv1d_silu_f32(
+            d_input,
+            d_conv_state,
+            d_weight,
+            d_bias,
+            conv_dim as i32,
+            kernel_size as i32,
+            d_out,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_hc_pre_mix_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device; `inject_q4`/`inject_s`/`inj_w_out`
+/// may be null together for the final `hyper_connection_mixer`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hc_pre_mix_f32_resident(
+    hyper: *const f32,
+    hc_norm: *const f32,
+    mix_down_q4: *const u8,
+    mix_down_s: *const u16,
+    mix_up_q4: *const u8,
+    mix_up_s: *const u16,
+    inject_q4: *const u8,
+    inject_s: *const u16,
+    mixed_out: *mut f32,
+    inj_w_out: *mut f32,
+    seq: usize,
+    hc_count: usize,
+    hidden: usize,
+    lowrank: usize,
+    eps: f32,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_hc_pre_mix_f32(
+            hyper,
+            hc_norm,
+            mix_down_q4,
+            mix_down_s,
+            mix_up_q4,
+            mix_up_s,
+            inject_q4,
+            inject_s,
+            mixed_out,
+            inj_w_out,
+            seq as i32,
+            hc_count as i32,
+            hidden as i32,
+            lowrank as i32,
+            eps,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_hc_post_inject_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+pub unsafe fn hc_post_inject_f32_resident(
+    hyper: *mut f32,
+    block_out: *const f32,
+    inj_w: *const f32,
+    seq: usize,
+    hc_count: usize,
+    hidden: usize,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_hc_post_inject_f32(
+            hyper,
+            block_out,
+            inj_w,
+            seq as i32,
+            hc_count as i32,
+            hidden as i32,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_moe_router_topk8_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_router_topk8_f32_resident(
+    hidden: *const f32,
+    gate_w_bf16: *const u16,
+    topk_idx: *mut i32,
+    topk_w: *mut f32,
+    seq: usize,
+    num_experts: usize,
+    hidden_dim: usize,
+    norm_topk_prob: bool,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_moe_router_topk8_f32(
+            hidden,
+            gate_w_bf16,
+            topk_idx,
+            topk_w,
+            seq as i32,
+            num_experts as i32,
+            hidden_dim as i32,
+            if norm_topk_prob { 1 } else { 0 },
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_moe_q4_bf16scale_decode_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_q4_bf16scale_decode_f32_resident(
+    x: *const f32,
+    gate_up_q4: *const u8,
+    gate_up_s: *const u16,
+    down_q4: *const u8,
+    down_s: *const u16,
+    topk_idx: *const i32,
+    topk_w: *const f32,
+    out: *mut f32,
+    num_experts: usize,
+    inter_dim: usize,
+    hidden_dim: usize,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_moe_q4_bf16scale_decode_f32(
+            x,
+            gate_up_q4,
+            gate_up_s,
+            down_q4,
+            down_s,
+            topk_idx,
+            topk_w,
+            out,
+            num_experts as i32,
+            inter_dim as i32,
+            hidden_dim as i32,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_moe_q4_bf16scale_prefill_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device and `out` must be zeroed prior to
+/// launch.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_q4_bf16scale_prefill_f32_resident(
+    x: *const f32,
+    gate_up_q4: *const u8,
+    gate_up_s: *const u16,
+    down_q4: *const u8,
+    down_s: *const u16,
+    sorted_tok_idx: *const i32,
+    expert_offsets: *const i32,
+    sorted_weights: *const f32,
+    gate_up_scratch_bf16: *mut u16,
+    out: *mut f32,
+    seq: usize,
+    num_experts: usize,
+    total_assignments: usize,
+    inter_dim: usize,
+    hidden_dim: usize,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_moe_q4_bf16scale_prefill_f32(
+            x,
+            gate_up_q4,
+            gate_up_s,
+            down_q4,
+            down_s,
+            sorted_tok_idx,
+            expert_offsets,
+            sorted_weights,
+            gate_up_scratch_bf16,
+            out,
+            seq as i32,
+            num_experts as i32,
+            total_assignments as i32,
+            inter_dim as i32,
+            hidden_dim as i32,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_ple_gate_dilated_conv_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn ple_gate_dilated_conv_f32_resident(
+    hyper: *mut f32,
+    emb_bf16: *const u16,
+    key_proj_q4: *const u8,
+    key_proj_s: *const u16,
+    val_proj_q4: *const u8,
+    val_proj_s: *const u16,
+    norm_key: *const f32,
+    norm_query: *const f32,
+    norm_conv: *const f32,
+    conv_w: *const f32,
+    conv_state: *mut f32,
+    seq: usize,
+    hc_count: usize,
+    hidden: usize,
+    kernel_size: usize,
+    dilation: usize,
+    eps: f32,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_ple_gate_dilated_conv_f32(
+            hyper,
+            emb_bf16,
+            key_proj_q4,
+            key_proj_s,
+            val_proj_q4,
+            val_proj_s,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv_w,
+            conv_state,
+            seq as i32,
+            hc_count as i32,
+            hidden as i32,
+            kernel_size as i32,
+            dilation as i32,
+            eps,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_qsa_indexer_score_and_mask_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qsa_indexer_score_and_mask_f32_resident(
+    q_idx: *const f32,
+    k_idx: *const f32,
+    q_norm_w: *const f32,
+    k_norm_w: *const f32,
+    rope_cos: *const f32,
+    rope_sin: *const f32,
+    k_comp_cache_bf16: *mut u16,
+    k_tail_f32: *mut f32,
+    tail_len: *mut i32,
+    topk_block_mask: *mut i32,
+    seq: usize,
+    kv_start_pos: usize,
+    n_heads: usize,
+    head_dim: usize,
+    compress_ratio: usize,
+    budget_blocks: usize,
+    rotary_dim: usize,
+    eps: f32,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_qsa_indexer_score_and_mask_f32(
+            q_idx,
+            k_idx,
+            q_norm_w,
+            k_norm_w,
+            rope_cos,
+            rope_sin,
+            k_comp_cache_bf16,
+            k_tail_f32,
+            tail_len,
+            topk_block_mask,
+            seq as i32,
+            kv_start_pos as i32,
+            n_heads as i32,
+            head_dim as i32,
+            compress_ratio as i32,
+            budget_blocks as i32,
+            rotary_dim as i32,
+            eps,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_qwen4_gdn_gated_norm_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+pub unsafe fn qwen4_gdn_gated_norm_f32_resident(
+    y: *mut f32,
+    z: *const f32,
+    norm_w: *const f32,
+    num_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_qwen4_gdn_gated_norm_f32(
+            y,
+            z,
+            norm_w,
+            num_heads as i32,
+            head_dim as i32,
+            eps,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Safe wrapper for `oktin_launch_qwen4_sigmoid_scale_f32`.
+///
+/// # Safety
+/// All device pointers must be valid on the active CUDA device.
+#[cfg(feature = "cuda")]
+pub unsafe fn qwen4_sigmoid_scale_f32_resident(
+    out: *mut f32,
+    gate_scalar: *const f32,
+    n: usize,
+    stream: *mut c_void,
+) -> Result<(), CudaError> {
+    let rc =
+        unsafe { ffi::oktin_launch_qwen4_sigmoid_scale_f32(out, gate_scalar, n as i32, stream) };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
 }

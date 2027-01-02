@@ -2235,3 +2235,694 @@ mod prefill_chunk_tests {
         }
     }
 }
+
+#[cfg(feature = "cuda")]
+impl ResidentCudaEngine {
+    /// Batched GPU prefill for Qwen4-MoE with `<= 2 MiB` pinned H2D PLE staging, 4-stream
+    /// Hyper-Connections, hybrid GDN / FullAttn+QSA layers, and token-bucketed grouped `Q4_G64`
+    /// BF16-scale MoE GEMM (`oktin_launch_moe_q4_bf16scale_prefill_f32`).
+    pub fn prefill_qwen4_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        ple_emb_bf16: Option<&[u16]>,
+    ) -> Result<u32, CudaError> {
+        if !self.is_qwen4_moe()
+            || tokens.is_empty()
+            || start_pos.saturating_add(tokens.len()) > self.cfg.max_seq
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        if let Some(all) = ple_emb_bf16 {
+            let need = tokens.len().saturating_mul(self.cfg.hidden);
+            if all.len() < need {
+                return Err(CudaError::KernelError(-1));
+            }
+        }
+        let chk = |rc: i32| {
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(CudaError::KernelError(rc))
+            }
+        };
+        unsafe {
+            oktin_cuda_set_active_stream(self.decode_stream);
+        }
+        let _unwind_sync_guard = StreamGuard(self.decode_stream);
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden;
+        let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        let stream = self.decode_stream;
+
+        let max_batch = {
+            let Some(ref state) = self.qwen4_state else {
+                return Err(CudaError::KernelError(-1));
+            };
+            let ple_cap = state.ple_state.as_ref().map_or(usize::MAX, |p| {
+                p.pinned_ple_staging.bytes() / (hidden.max(1) * 2)
+            });
+            state.scratch.max_batch.min(ple_cap).max(1)
+        };
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk_seq = (tokens.len() - offset).min(max_batch);
+            let chunk_tokens = &tokens[offset..offset + chunk_seq];
+            let chunk_pos = start_pos + offset;
+            let chunk_ple = ple_emb_bf16.map(|all| {
+                let s = offset * hidden;
+                let e = (offset + chunk_seq) * hidden;
+                &all[s..e.min(all.len())]
+            });
+
+            let Some(ref mut state) = self.qwen4_state else {
+                return Err(CudaError::KernelError(-1));
+            };
+            let hc_count = state.scratch.hc_count;
+
+            unsafe {
+                // 1. Token embeddings -> broadcast into [chunk_seq, hc_count, hidden] in d_hyper.
+                for (t, &raw_tok) in chunk_tokens.iter().enumerate() {
+                    let tid = (raw_tok as usize) % cfg.vocab;
+                    match self.embed_w {
+                        DeviceWeight::Bf16(ref b) => chk(oktin_embed_lookup_bf16(
+                            b.as_ptr(),
+                            tid as i32,
+                            hidden as i32,
+                            self.d_hidden.as_f32_ptr(),
+                        ))?,
+                        DeviceWeight::Q4 {
+                            ref data,
+                            ref scales,
+                        } => chk(oktin_embed_lookup_q4(
+                            data.as_ptr() as *const u8,
+                            scales.as_ptr() as *const c_void,
+                            tid as i32,
+                            hidden as i32,
+                            self.d_hidden.as_f32_ptr(),
+                        ))?,
+                    }
+                    for c in 0..hc_count {
+                        let dst = state
+                            .scratch
+                            .d_hyper
+                            .as_f32_ptr()
+                            .add((t * hc_count + c) * hidden)
+                            as *mut c_void;
+                        chk(oktin_cuda_copy_kv(
+                            dst,
+                            self.d_hidden.as_ptr(),
+                            hidden * 4,
+                            stream,
+                        ))?;
+                    }
+                }
+
+                // 2. Hybrid Qwen4-MoE layers.
+                for layer in &self.qwen4_layers {
+                    if let (Some(ple_w), Some(ple_st), Some(emb)) =
+                        (layer.ple.as_ref(), state.ple_state.as_mut(), chunk_ple)
+                    {
+                        let need_bytes = chunk_seq * hidden * 2;
+                        if emb.len() < chunk_seq * hidden
+                            || need_bytes > ple_st.pinned_ple_staging.bytes()
+                        {
+                            return Err(CudaError::KernelError(-1));
+                        }
+                        let src_bytes =
+                            std::slice::from_raw_parts(emb.as_ptr() as *const u8, need_bytes);
+                        ple_st.pinned_ple_staging.as_mut_slice()[..need_bytes]
+                            .copy_from_slice(src_bytes);
+                        chk(oktin_cuda_memcpy_h2d_async(
+                            ple_st.d_ple_emb_bf16.as_ptr(),
+                            ple_st.pinned_ple_staging.as_ptr(),
+                            need_bytes,
+                            stream,
+                        ))?;
+                        ple_gate_dilated_conv_f32_resident(
+                            state.scratch.d_hyper.as_f32_ptr(),
+                            ple_st.d_ple_emb_bf16.as_ptr() as *const u16,
+                            ple_w.key_proj_q4.as_ptr() as *const u8,
+                            ple_w.key_proj_s.as_ptr() as *const u16,
+                            ple_w.val_proj_q4.as_ptr() as *const u8,
+                            ple_w.val_proj_s.as_ptr() as *const u16,
+                            ple_w.norm_key.as_f32_ptr(),
+                            ple_w.norm_query.as_f32_ptr(),
+                            ple_w.norm_conv.as_f32_ptr(),
+                            ple_w.conv_w.as_f32_ptr(),
+                            ple_st.conv_state.as_f32_ptr(),
+                            chunk_seq,
+                            ple_w.hc_count,
+                            ple_w.hidden,
+                            ple_w.kernel_size,
+                            ple_w.dilation,
+                            cfg.rms_eps,
+                            stream,
+                        )?;
+                    }
+
+                    // 2a. Pre-attention HC mix.
+                    let hc_a = &layer.hc_pre_attn;
+                    hc_pre_mix_f32_resident(
+                        state.scratch.d_hyper.as_f32_ptr(),
+                        hc_a.hc_norm.as_f32_ptr(),
+                        hc_a.mix_down_q4.as_ptr() as *const u8,
+                        hc_a.mix_down_s.as_ptr() as *const u16,
+                        hc_a.mix_up_q4.as_ptr() as *const u8,
+                        hc_a.mix_up_s.as_ptr() as *const u16,
+                        hc_a.inject_q4
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                        hc_a.inject_s
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const u16),
+                        state.scratch.d_mixed.as_f32_ptr(),
+                        state.scratch.d_inj_w.as_f32_ptr(),
+                        chunk_seq,
+                        hc_a.hc_count,
+                        hc_a.hidden,
+                        hc_a.lowrank,
+                        cfg.rms_eps,
+                        stream,
+                    )?;
+
+                    // 2b. Hybrid attention block.
+                    match &layer.attn {
+                        AttnBlockCuda::FullAttn {
+                            q_w,
+                            k_w,
+                            v_w,
+                            o_w,
+                            q_norm,
+                            k_norm,
+                            qsa_indexer,
+                        } => {
+                            let slot = state
+                                .full_attn_pool
+                                .layer_to_slot
+                                .get(layer.layer_idx)
+                                .and_then(|s| *s)
+                                .ok_or(CudaError::KernelError(-1))?;
+                            for t in 0..chunk_seq {
+                                let pos = chunk_pos + t;
+                                let seq_len = (pos + 1).min(cfg.max_seq);
+                                let d_in_t = state.scratch.d_mixed.as_f32_ptr().add(t * hidden);
+                                let d_out_t =
+                                    state.scratch.d_block_out.as_f32_ptr().add(t * hidden);
+                                if let Some(qsa) = qsa_indexer {
+                                    let qk_dim = (qsa.n_heads + 1) * qsa.head_dim;
+                                    chk(qsa.index_qk_proj.gemv(
+                                        d_in_t,
+                                        state.scratch.d_qsa_qk.as_f32_ptr(),
+                                        qk_dim as i32,
+                                        hidden as i32,
+                                    ))?;
+                                    let d_q_idx = state.scratch.d_qsa_qk.as_f32_ptr();
+                                    let d_k_idx = d_q_idx.add(qsa.n_heads * qsa.head_dim);
+                                    qsa_indexer_score_and_mask_f32_resident(
+                                        d_q_idx,
+                                        d_k_idx,
+                                        qsa.q_norm_w.as_f32_ptr(),
+                                        qsa.k_norm_w.as_f32_ptr(),
+                                        state.scratch.d_rope_cos.as_f32_ptr(),
+                                        state.scratch.d_rope_sin.as_f32_ptr(),
+                                        state.full_attn_pool.indexer_k_comp_bf16[slot].as_ptr()
+                                            as *mut u16,
+                                        state.full_attn_pool.indexer_k_tail_f32[slot].as_f32_ptr(),
+                                        state.full_attn_pool.indexer_tail_len[slot].as_ptr()
+                                            as *mut i32,
+                                        state.full_attn_pool.indexer_topk_mask[slot].as_ptr()
+                                            as *mut i32,
+                                        1,
+                                        pos,
+                                        qsa.n_heads,
+                                        qsa.head_dim,
+                                        qsa.compress_ratio,
+                                        qsa.budget_blocks,
+                                        qsa.head_dim,
+                                        cfg.rms_eps,
+                                        stream,
+                                    )?;
+                                }
+                                chk(q_w.gemv(
+                                    d_in_t,
+                                    self.d_q.as_f32_ptr(),
+                                    cfg.q_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(k_w.gemv(
+                                    d_in_t,
+                                    self.d_k.as_f32_ptr(),
+                                    cfg.kv_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(v_w.gemv(
+                                    d_in_t,
+                                    self.d_v.as_f32_ptr(),
+                                    cfg.kv_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                let q_norm_ptr = q_norm
+                                    .as_ref()
+                                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                                let k_norm_ptr = k_norm
+                                    .as_ref()
+                                    .map_or(std::ptr::null(), |n| n.as_ptr() as *const c_void);
+                                chk(oktin_rope_kv_append_batch(
+                                    self.d_q.as_f32_ptr(),
+                                    self.d_k.as_f32_ptr(),
+                                    self.d_v.as_f32_ptr(),
+                                    state.full_attn_pool.k_caches[slot].as_ptr(),
+                                    state.full_attn_pool.v_caches[slot].as_ptr(),
+                                    self.d_inv_freq.as_f32_ptr(),
+                                    1,
+                                    pos as i32,
+                                    cfg.num_heads as i32,
+                                    cfg.num_kv_heads as i32,
+                                    cfg.head_dim as i32,
+                                    cfg.rotary_dim as i32,
+                                    q_norm_ptr,
+                                    k_norm_ptr,
+                                    cfg.rms_eps,
+                                    -1,
+                                    0,
+                                    0,
+                                ))?;
+                                // Dense GQA fallback; indexer_topk_mask is populated for future sparse fa2_hd256 consumption.
+                                chk(oktin_gqa_attention_kv_bf16(
+                                    self.d_q.as_f32_ptr(),
+                                    state.full_attn_pool.k_caches[slot].as_ptr(),
+                                    state.full_attn_pool.v_caches[slot].as_ptr(),
+                                    self.d_attn.as_f32_ptr(),
+                                    cfg.num_heads as i32,
+                                    cfg.num_kv_heads as i32,
+                                    cfg.head_dim as i32,
+                                    seq_len as i32,
+                                    scale,
+                                ))?;
+                                chk(o_w.gemv(
+                                    self.d_attn.as_f32_ptr(),
+                                    d_out_t,
+                                    hidden as i32,
+                                    cfg.q_dim as i32,
+                                ))?;
+                            }
+                        }
+                        AttnBlockCuda::LinearGdn {
+                            in_proj_qkv,
+                            in_proj_z,
+                            in_proj_a,
+                            in_proj_b,
+                            out_proj,
+                            conv_w,
+                            conv_b,
+                            a_log,
+                            dt_bias,
+                            norm_w,
+                            num_heads,
+                            head_dim,
+                            conv_dim,
+                            conv_kernel_size,
+                        } => {
+                            let slot = state
+                                .gdn_pool
+                                .layer_to_slot
+                                .get(layer.layer_idx)
+                                .and_then(|s| *s)
+                                .ok_or(CudaError::KernelError(-1))?;
+                            let qk_stride = *num_heads * *head_dim;
+                            if *conv_dim * 4 > state.scratch.d_gdn_qkv.bytes()
+                                || *conv_dim * 4 > state.scratch.d_gdn_conv_out.bytes()
+                                || *num_heads * 4 > state.scratch.d_gdn_a.bytes()
+                                || *num_heads * 4 > state.scratch.d_gdn_b.bytes()
+                                || qk_stride * 4 > state.scratch.d_gdn_z.bytes()
+                                || qk_stride * 4 > state.scratch.d_gdn_out.bytes()
+                            {
+                                return Err(CudaError::KernelError(-1));
+                            }
+                            for t in 0..chunk_seq {
+                                let d_in_t = state.scratch.d_mixed.as_f32_ptr().add(t * hidden);
+                                let d_out_t =
+                                    state.scratch.d_block_out.as_f32_ptr().add(t * hidden);
+                                chk(in_proj_qkv.gemv(
+                                    d_in_t,
+                                    state.scratch.d_gdn_qkv.as_f32_ptr(),
+                                    *conv_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                causal_conv1d_silu_resident(
+                                    state.scratch.d_gdn_qkv.as_f32_ptr(),
+                                    state.gdn_pool.conv_states[slot].as_f32_ptr(),
+                                    conv_w.as_f32_ptr(),
+                                    conv_b.as_ref().map_or(std::ptr::null(), |b| b.as_f32_ptr()),
+                                    *conv_dim,
+                                    *conv_kernel_size,
+                                    state.scratch.d_gdn_conv_out.as_f32_ptr(),
+                                )?;
+                                chk(in_proj_a.gemv(
+                                    d_in_t,
+                                    state.scratch.d_gdn_a.as_f32_ptr(),
+                                    *num_heads as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(in_proj_b.gemv(
+                                    d_in_t,
+                                    state.scratch.d_gdn_b.as_f32_ptr(),
+                                    *num_heads as i32,
+                                    hidden as i32,
+                                ))?;
+                                let d_q_gdn = state.scratch.d_gdn_conv_out.as_f32_ptr();
+                                let d_k_gdn = d_q_gdn.add(qk_stride);
+                                let d_v_gdn = d_k_gdn.add(qk_stride);
+                                deltanet_recurrent_step_resident(
+                                    state.gdn_pool.recurrent_states[slot].as_f32_ptr(),
+                                    d_q_gdn,
+                                    d_k_gdn,
+                                    d_v_gdn,
+                                    state.scratch.d_gdn_a.as_f32_ptr(),
+                                    state.scratch.d_gdn_b.as_f32_ptr(),
+                                    a_log.as_f32_ptr(),
+                                    dt_bias.as_f32_ptr(),
+                                    *num_heads,
+                                    *head_dim,
+                                    state.scratch.d_gdn_out.as_f32_ptr(),
+                                )?;
+                                chk(in_proj_z.gemv(
+                                    d_in_t,
+                                    state.scratch.d_gdn_z.as_f32_ptr(),
+                                    qk_stride as i32,
+                                    hidden as i32,
+                                ))?;
+                                qwen4_gdn_gated_norm_f32_resident(
+                                    state.scratch.d_gdn_out.as_f32_ptr(),
+                                    state.scratch.d_gdn_z.as_f32_ptr(),
+                                    norm_w.as_f32_ptr(),
+                                    *num_heads,
+                                    *head_dim,
+                                    cfg.rms_eps,
+                                    stream,
+                                )?;
+                                chk(out_proj.gemv(
+                                    state.scratch.d_gdn_out.as_f32_ptr(),
+                                    d_out_t,
+                                    hidden as i32,
+                                    qk_stride as i32,
+                                ))?;
+                            }
+                        }
+                    }
+
+                    // 2c. Post-attention HC inject.
+                    hc_post_inject_f32_resident(
+                        state.scratch.d_hyper.as_f32_ptr(),
+                        state.scratch.d_block_out.as_f32_ptr(),
+                        state.scratch.d_inj_w.as_f32_ptr(),
+                        chunk_seq,
+                        hc_a.hc_count,
+                        hc_a.hidden,
+                        stream,
+                    )?;
+
+                    // 2d. Pre-FFN HC mix.
+                    let hc_f = &layer.hc_pre_ffn;
+                    hc_pre_mix_f32_resident(
+                        state.scratch.d_hyper.as_f32_ptr(),
+                        hc_f.hc_norm.as_f32_ptr(),
+                        hc_f.mix_down_q4.as_ptr() as *const u8,
+                        hc_f.mix_down_s.as_ptr() as *const u16,
+                        hc_f.mix_up_q4.as_ptr() as *const u8,
+                        hc_f.mix_up_s.as_ptr() as *const u16,
+                        hc_f.inject_q4
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const u8),
+                        hc_f.inject_s
+                            .as_ref()
+                            .map_or(std::ptr::null(), |b| b.as_ptr() as *const u16),
+                        state.scratch.d_mixed.as_f32_ptr(),
+                        state.scratch.d_inj_w.as_f32_ptr(),
+                        chunk_seq,
+                        hc_f.hc_count,
+                        hc_f.hidden,
+                        hc_f.lowrank,
+                        cfg.rms_eps,
+                        stream,
+                    )?;
+
+                    // 2e. FFN block (token-bucketed MoE prefill GEMM + shared expert, or Dense).
+                    match &layer.ffn {
+                        FfnBlockCuda::Dense {
+                            gate_w,
+                            up_w,
+                            down_w,
+                        } => {
+                            for t in 0..chunk_seq {
+                                let d_in_t = state.scratch.d_mixed.as_f32_ptr().add(t * hidden);
+                                let d_out_t =
+                                    state.scratch.d_block_out.as_f32_ptr().add(t * hidden);
+                                chk(gate_w.gemv(
+                                    d_in_t,
+                                    self.d_gate.as_f32_ptr(),
+                                    cfg.inter_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(up_w.gemv(
+                                    d_in_t,
+                                    self.d_up.as_f32_ptr(),
+                                    cfg.inter_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(oktin_swiglu_silu_mul(
+                                    self.d_gate.as_f32_ptr(),
+                                    self.d_up.as_f32_ptr(),
+                                    self.d_gate.as_f32_ptr(),
+                                    cfg.inter_dim as i32,
+                                ))?;
+                                chk(down_w.gemv(
+                                    self.d_gate.as_f32_ptr(),
+                                    d_out_t,
+                                    hidden as i32,
+                                    cfg.inter_dim as i32,
+                                ))?;
+                            }
+                        }
+                        FfnBlockCuda::Moe {
+                            router_gate_bf16,
+                            gate_up_q4,
+                            gate_up_s,
+                            down_q4,
+                            down_s,
+                            shared_gate_w,
+                            shared_up_w,
+                            shared_down_w,
+                            shared_gate_scaler,
+                            num_experts,
+                            inter_dim,
+                            shared_inter_dim,
+                            norm_topk_prob,
+                        } => {
+                            moe_router_topk8_f32_resident(
+                                state.scratch.d_mixed.as_f32_ptr(),
+                                router_gate_bf16.as_ptr() as *const u16,
+                                state.scratch.d_moe_topk_idx.as_ptr() as *mut i32,
+                                state.scratch.d_moe_topk_w.as_f32_ptr(),
+                                chunk_seq,
+                                *num_experts,
+                                hidden,
+                                *norm_topk_prob,
+                                stream,
+                            )?;
+                            let total_assign = chunk_seq * 8;
+                            let mut h_topk_idx = vec![0i32; total_assign];
+                            let mut h_topk_w = vec![0.0f32; total_assign];
+                            chk(oktin_cuda_stream_sync(stream))?;
+                            chk(oktin_cuda_memcpy_d2h(
+                                h_topk_idx.as_mut_ptr() as *mut c_void,
+                                state.scratch.d_moe_topk_idx.as_ptr(),
+                                total_assign * 4,
+                            ))?;
+                            chk(oktin_cuda_memcpy_d2h(
+                                h_topk_w.as_mut_ptr() as *mut c_void,
+                                state.scratch.d_moe_topk_w.as_ptr(),
+                                total_assign * 4,
+                            ))?;
+                            let (sorted_tok, offsets, sorted_w) = build_moe_expert_buckets(
+                                &h_topk_idx,
+                                &h_topk_w,
+                                chunk_seq,
+                                8,
+                                *num_experts,
+                            );
+                            chk(oktin_cuda_zero_async(
+                                state.scratch.d_block_out.as_ptr(),
+                                chunk_seq * hidden * 4,
+                                stream,
+                            ))?;
+                            if !sorted_tok.is_empty() {
+                                chk(oktin_cuda_memcpy_h2d_async(
+                                    state.scratch.d_moe_sorted_tok.as_ptr(),
+                                    sorted_tok.as_ptr() as *const c_void,
+                                    sorted_tok.len() * 4,
+                                    stream,
+                                ))?;
+                                chk(oktin_cuda_memcpy_h2d_async(
+                                    state.scratch.d_moe_expert_offsets.as_ptr(),
+                                    offsets.as_ptr() as *const c_void,
+                                    offsets.len() * 4,
+                                    stream,
+                                ))?;
+                                chk(oktin_cuda_memcpy_h2d_async(
+                                    state.scratch.d_moe_sorted_w.as_ptr(),
+                                    sorted_w.as_ptr() as *const c_void,
+                                    sorted_w.len() * 4,
+                                    stream,
+                                ))?;
+                                moe_q4_bf16scale_prefill_f32_resident(
+                                    state.scratch.d_mixed.as_f32_ptr(),
+                                    gate_up_q4.as_ptr() as *const u8,
+                                    gate_up_s.as_ptr() as *const u16,
+                                    down_q4.as_ptr() as *const u8,
+                                    down_s.as_ptr() as *const u16,
+                                    state.scratch.d_moe_sorted_tok.as_ptr() as *const i32,
+                                    state.scratch.d_moe_expert_offsets.as_ptr() as *const i32,
+                                    state.scratch.d_moe_sorted_w.as_f32_ptr(),
+                                    state.scratch.d_moe_gate_up_scratch_bf16.as_ptr() as *mut u16,
+                                    state.scratch.d_block_out.as_f32_ptr(),
+                                    chunk_seq,
+                                    *num_experts,
+                                    sorted_tok.len(),
+                                    *inter_dim,
+                                    hidden,
+                                    stream,
+                                )?;
+                            }
+                            for t in 0..chunk_seq {
+                                let d_in_t = state.scratch.d_mixed.as_f32_ptr().add(t * hidden);
+                                let d_out_t =
+                                    state.scratch.d_block_out.as_f32_ptr().add(t * hidden);
+                                chk(shared_gate_w.gemv(
+                                    d_in_t,
+                                    state.scratch.d_shared_gate.as_f32_ptr(),
+                                    *shared_inter_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(shared_up_w.gemv(
+                                    d_in_t,
+                                    state.scratch.d_shared_up.as_f32_ptr(),
+                                    *shared_inter_dim as i32,
+                                    hidden as i32,
+                                ))?;
+                                chk(oktin_swiglu_silu_mul(
+                                    state.scratch.d_shared_gate.as_f32_ptr(),
+                                    state.scratch.d_shared_up.as_f32_ptr(),
+                                    state.scratch.d_shared_gate.as_f32_ptr(),
+                                    *shared_inter_dim as i32,
+                                ))?;
+                                chk(shared_down_w.gemv(
+                                    state.scratch.d_shared_gate.as_f32_ptr(),
+                                    state.scratch.d_shared_out.as_f32_ptr(),
+                                    hidden as i32,
+                                    *shared_inter_dim as i32,
+                                ))?;
+                                chk(shared_gate_scaler.gemv(
+                                    d_in_t,
+                                    state.scratch.d_shared_gate_s.as_f32_ptr(),
+                                    1,
+                                    hidden as i32,
+                                ))?;
+                                qwen4_sigmoid_scale_f32_resident(
+                                    state.scratch.d_shared_out.as_f32_ptr(),
+                                    state.scratch.d_shared_gate_s.as_f32_ptr(),
+                                    hidden,
+                                    stream,
+                                )?;
+                                chk(oktin_add_inplace_f32(
+                                    d_out_t,
+                                    state.scratch.d_shared_out.as_f32_ptr(),
+                                    hidden as i32,
+                                ))?;
+                            }
+                        }
+                    }
+
+                    // 2f. Post-FFN HC inject.
+                    hc_post_inject_f32_resident(
+                        state.scratch.d_hyper.as_f32_ptr(),
+                        state.scratch.d_block_out.as_f32_ptr(),
+                        state.scratch.d_inj_w.as_f32_ptr(),
+                        chunk_seq,
+                        hc_f.hc_count,
+                        hc_f.hidden,
+                        stream,
+                    )?;
+                }
+
+                // 3. Final chunk: collapse last token's 4-stream hyper state -> d_hidden.
+                if offset + chunk_seq == tokens.len() {
+                    if let Some(final_hc) = &self.qwen4_final_hc {
+                        let last_hyper = state
+                            .scratch
+                            .d_hyper
+                            .as_f32_ptr()
+                            .add((chunk_seq - 1) * hc_count * hidden);
+                        hc_pre_mix_f32_resident(
+                            last_hyper,
+                            final_hc.hc_norm.as_f32_ptr(),
+                            final_hc.mix_down_q4.as_ptr() as *const u8,
+                            final_hc.mix_down_s.as_ptr() as *const u16,
+                            final_hc.mix_up_q4.as_ptr() as *const u8,
+                            final_hc.mix_up_s.as_ptr() as *const u16,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            self.d_hidden.as_f32_ptr(),
+                            std::ptr::null_mut(),
+                            1,
+                            final_hc.hc_count,
+                            final_hc.hidden,
+                            final_hc.lowrank,
+                            cfg.rms_eps,
+                            stream,
+                        )?;
+                    }
+                }
+            }
+
+            offset += chunk_seq;
+        }
+
+        // 4. Final RMSNorm + LM Head + greedy argmax for the last token.
+        unsafe {
+            chk(oktin_bf16_rmsnorm(
+                self.d_hidden.as_f32_ptr(),
+                self.final_norm_w.as_ptr(),
+                self.d_normed.as_f32_ptr(),
+                1,
+                hidden as i32,
+                cfg.rms_eps,
+            ))?;
+            let head = self.lm_head_w.as_ref().unwrap_or(&self.embed_w);
+            chk(head.gemv(
+                self.d_normed.as_f32_ptr(),
+                self.d_logits.as_f32_ptr(),
+                cfg.vocab as i32,
+                hidden as i32,
+            ))?;
+            chk(oktin_argmax_fast(
+                self.d_logits.as_f32_ptr(),
+                cfg.vocab as i32,
+                self.d_argmax_vals.as_f32_ptr(),
+                self.d_argmax_idxs.as_ptr() as *mut u32,
+                self.d_tok_out.as_ptr() as *mut u32,
+            ))?;
+            let mut next_tok: u32 = 0;
+            chk(oktin_cuda_memcpy_d2h_async(
+                &mut next_tok as *mut u32 as *mut c_void,
+                self.d_tok_out.as_ptr(),
+                4,
+                stream,
+            ))?;
+            chk(oktin_cuda_stream_sync(stream))?;
+            Ok(next_tok)
+        }
+    }
+}

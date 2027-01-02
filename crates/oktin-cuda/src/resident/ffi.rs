@@ -1,3 +1,6 @@
+/// Return code emitted by sm_80+ Qwen4-MoE CUDA launchers when executed on compute capability < 8.0.
+pub const OKTIN_ERR_UNSUPPORTED_ARCH: i32 = -99;
+
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
@@ -749,4 +752,146 @@ unsafe extern "C" {
     pub fn oktin_cuda_event_destroy(event: *mut c_void) -> i32;
     pub fn oktin_cuda_malloc_host(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub fn oktin_cuda_free_host(ptr: *mut c_void) -> i32;
+    pub fn oktin_cuda_zero_async(ptr: *mut c_void, bytes: usize, stream: *mut c_void) -> i32;
+    pub fn oktin_launch_causal_conv1d_silu_f32(
+        d_input: *const f32,
+        d_conv_state: *mut f32,
+        d_weight: *const f32,
+        d_bias: *const f32,
+        conv_dim: i32,
+        kernel_size: i32,
+        d_out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn oktin_launch_hc_pre_mix_f32(
+        hyper: *const f32,
+        hc_norm: *const f32,
+        mix_down_q4: *const u8,
+        mix_down_s: *const u16,
+        mix_up_q4: *const u8,
+        mix_up_s: *const u16,
+        inject_q4: *const u8,
+        inject_s: *const u16,
+        mixed_out: *mut f32,
+        inj_w_out: *mut f32,
+        seq: i32,
+        hc_count: i32,
+        hidden: i32,
+        lowrank: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn oktin_launch_hc_post_inject_f32(
+        hyper: *mut f32,
+        block_out: *const f32,
+        inj_w: *const f32,
+        seq: i32,
+        hc_count: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn oktin_launch_moe_router_topk8_f32(
+        hidden: *const f32,
+        gate_w_bf16: *const u16,
+        topk_idx: *mut i32,
+        topk_w: *mut f32,
+        seq: i32,
+        num_experts: i32,
+        hidden_dim: i32,
+        norm_topk_prob: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn oktin_launch_moe_q4_bf16scale_decode_f32(
+        x: *const f32,
+        gate_up_q4: *const u8,
+        gate_up_s: *const u16,
+        down_q4: *const u8,
+        down_s: *const u16,
+        topk_idx: *const i32,
+        topk_w: *const f32,
+        out: *mut f32,
+        num_experts: i32,
+        inter_dim: i32,
+        hidden_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn oktin_launch_moe_q4_bf16scale_prefill_f32(
+        x: *const f32,
+        gate_up_q4: *const u8,
+        gate_up_s: *const u16,
+        down_q4: *const u8,
+        down_s: *const u16,
+        sorted_tok_idx: *const i32,
+        expert_offsets: *const i32,
+        sorted_weights: *const f32,
+        gate_up_scratch_bf16: *mut u16,
+        out: *mut f32,
+        seq: i32,
+        num_experts: i32,
+        total_assignments: i32,
+        inter_dim: i32,
+        hidden_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn oktin_launch_ple_gate_dilated_conv_f32(
+        hyper: *mut f32,
+        emb_bf16: *const u16,
+        key_proj_q4: *const u8,
+        key_proj_s: *const u16,
+        val_proj_q4: *const u8,
+        val_proj_s: *const u16,
+        norm_key: *const f32,
+        norm_query: *const f32,
+        norm_conv: *const f32,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        seq: i32,
+        hc_count: i32,
+        hidden: i32,
+        kernel_size: i32,
+        dilation: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn oktin_launch_qsa_indexer_score_and_mask_f32(
+        q_idx: *const f32,
+        k_idx: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        rope_cos: *const f32,
+        rope_sin: *const f32,
+        k_comp_cache_bf16: *mut u16,
+        k_tail_f32: *mut f32,
+        tail_len: *mut i32,
+        topk_block_mask: *mut i32,
+        seq: i32,
+        kv_start_pos: i32,
+        n_heads: i32,
+        head_dim: i32,
+        compress_ratio: i32,
+        budget_blocks: i32,
+        rotary_dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn oktin_launch_qwen4_gdn_gated_norm_f32(
+        y: *mut f32,
+        z: *const f32,
+        norm_w: *const f32,
+        num_heads: i32,
+        head_dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn oktin_launch_qwen4_sigmoid_scale_f32(
+        out: *mut f32,
+        gate_scalar: *const f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }

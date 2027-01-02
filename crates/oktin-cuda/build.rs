@@ -192,6 +192,7 @@ fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=kernels/oktin_kernels.cu");
     println!("cargo:rerun-if-changed=kernels/mini_blas_gemm.cu");
+    println!("cargo:rerun-if-changed=kernels/qwen4_moe_kernels.cu");
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
     println!("cargo:rerun-if-changed=kernels/config_arch.cuh");
     println!("cargo:rerun-if-changed=kernels/config_sm75.cuh");
@@ -273,6 +274,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let obj_path = out_dir.join("oktin_kernels.o");
     let mini_blas_obj_path = out_dir.join("mini_blas_gemm.o");
+    let qwen4_moe_obj_path = out_dir.join("qwen4_moe_kernels.o");
     let lib_path = if cfg!(target_os = "windows") {
         out_dir.join("oktin_kernels.lib")
     } else {
@@ -290,6 +292,7 @@ fn main() {
     let sources = [
         ("kernels/oktin_kernels.cu", &obj_path),
         ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
+        ("kernels/qwen4_moe_kernels.cu", &qwen4_moe_obj_path),
     ];
     for (src, dst) in sources {
         let mut cmd = Command::new(&nvcc);
@@ -355,6 +358,7 @@ fn main() {
             .arg("-lib")
             .arg(&obj_path)
             .arg(&mini_blas_obj_path)
+            .arg(&qwen4_moe_obj_path)
             .arg("-o")
             .arg(&lib_path)
             .status()
@@ -366,6 +370,7 @@ fn main() {
             .arg(&lib_path)
             .arg(&obj_path)
             .arg(&mini_blas_obj_path)
+            .arg(&qwen4_moe_obj_path)
             .status()
             .expect("failed to invoke ar")
             .success()

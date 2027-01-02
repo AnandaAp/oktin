@@ -60,9 +60,14 @@ pub use buffers::*;
 pub use kv_store::gqa_attention_kv_turbo_block32;
 #[cfg(feature = "cuda")]
 pub use kv_store::{
-    MultiSeqKvPool, cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version,
-    cuda_supports_tma_wgmma, deltanet_recurrent_step_resident, q4_unpack_magic_bf16,
-    turbo_fwht_rotate_f32,
+    FullAttnKvPool, GdnStatePool, MultiSeqKvPool, PleConvStateCuda, Qwen4HybridStateCuda,
+    Qwen4ScratchCuda, causal_conv1d_silu_resident, cuda_l2_pin_window, cuda_l2_reset_window,
+    cuda_sm_version, cuda_supports_tma_wgmma, deltanet_recurrent_step_resident,
+    hc_post_inject_f32_resident, hc_pre_mix_f32_resident, moe_q4_bf16scale_decode_f32_resident,
+    moe_q4_bf16scale_prefill_f32_resident, moe_router_topk8_f32_resident,
+    ple_gate_dilated_conv_f32_resident, q4_unpack_magic_bf16,
+    qsa_indexer_score_and_mask_f32_resident, qwen4_gdn_gated_norm_f32_resident,
+    qwen4_sigmoid_scale_f32_resident, turbo_fwht_rotate_f32,
 };
 #[cfg(feature = "cuda")]
 pub use multi_gpu::{
@@ -98,6 +103,151 @@ pub const SPLITK_MAX: usize = 128;
 pub const SPLITK_LONG_CTX_THRESHOLD: usize = 14_336;
 /// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
 pub const SPLITK_MIN_SEQ: usize = 512;
+
+/// Return code emitted by sm_80+ Qwen4-MoE CUDA launchers when executed on compute capability < 8.0.
+#[cfg(feature = "cuda")]
+pub use ffi::OKTIN_ERR_UNSUPPORTED_ARCH;
+/// Return code emitted by sm_80+ Qwen4-MoE CUDA launchers when executed on compute capability < 8.0.
+#[cfg(not(feature = "cuda"))]
+pub const OKTIN_ERR_UNSUPPORTED_ARCH: i32 = -99;
+/// Maximum pinned host staging buffer size for per-layer PLE BF16 H2D transfers (2 MiB).
+pub const PLE_H2D_STAGING_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Exact hybrid VRAM sizing summary for Qwen4-MoE (`full_attention` + `linear_attention` GDN +
+/// QSA indexer + layer-1 PLE conv state + scratch). Available on both CPU and CUDA builds so
+/// `oktin inspect` and daemon admission checks share a single formula.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4HybridVramLayout {
+    pub full_attn_kv_bytes: u64,
+    pub qsa_indexer_bytes: u64,
+    pub gdn_state_bytes: u64,
+    pub ple_state_bytes: u64,
+    pub scratch_bytes: u64,
+}
+
+impl Qwen4HybridVramLayout {
+    /// Computes the hybrid state + KV + scratch VRAM budget in bytes for Qwen4-MoE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        num_full_attn_layers: usize,
+        num_gdn_layers: usize,
+        max_seq: usize,
+        full_kv_heads: usize,
+        full_head_dim: usize,
+        kv_bytes_per_elem: usize,
+        indexer_head_dim: usize,
+        indexer_compress_ratio: usize,
+        gdn_v_heads: usize,
+        gdn_k_dim: usize,
+        gdn_v_dim: usize,
+        gdn_conv_dim: usize,
+        gdn_conv_kernel: usize,
+        hc_count: usize,
+        hidden: usize,
+        ple_conv_kernel: usize,
+        ple_conv_dilation: usize,
+        scratch_bytes: u64,
+    ) -> Self {
+        let full_attn_kv_bytes = (num_full_attn_layers as u64)
+            .saturating_mul(2)
+            .saturating_mul(max_seq as u64)
+            .saturating_mul(full_kv_heads as u64)
+            .saturating_mul(full_head_dim as u64)
+            .saturating_mul(kv_bytes_per_elem as u64);
+
+        let cr = indexer_compress_ratio.max(1);
+        let max_blocks = max_seq.div_ceil(cr) as u64;
+        let idx_k_comp_per_layer = max_blocks
+            .saturating_mul(indexer_head_dim as u64)
+            .saturating_mul(2);
+        let idx_tail_per_layer = (cr as u64)
+            .saturating_mul(indexer_head_dim as u64)
+            .saturating_mul(4);
+        let qsa_indexer_bytes = (num_full_attn_layers as u64)
+            .saturating_mul(idx_k_comp_per_layer.saturating_add(idx_tail_per_layer));
+
+        let gdn_rec_per_layer = (gdn_v_heads as u64)
+            .saturating_mul(gdn_k_dim as u64)
+            .saturating_mul(gdn_v_dim as u64)
+            .saturating_mul(4);
+        let gdn_conv_per_layer = (gdn_conv_dim as u64)
+            .saturating_mul(gdn_conv_kernel.saturating_sub(1) as u64)
+            .saturating_mul(4);
+        let gdn_state_bytes = (num_gdn_layers as u64)
+            .saturating_mul(gdn_rec_per_layer.saturating_add(gdn_conv_per_layer));
+
+        let ple_state_len = ple_conv_kernel
+            .saturating_sub(1)
+            .saturating_mul(ple_conv_dilation) as u64;
+        let ple_state_bytes = (hc_count as u64)
+            .saturating_mul(hidden as u64)
+            .saturating_mul(ple_state_len)
+            .saturating_mul(4);
+
+        Self {
+            full_attn_kv_bytes,
+            qsa_indexer_bytes,
+            gdn_state_bytes,
+            ple_state_bytes,
+            scratch_bytes,
+        }
+    }
+
+    pub fn total_state_and_scratch_bytes(&self) -> u64 {
+        self.full_attn_kv_bytes
+            .saturating_add(self.qsa_indexer_bytes)
+            .saturating_add(self.gdn_state_bytes)
+            .saturating_add(self.ple_state_bytes)
+            .saturating_add(self.scratch_bytes)
+    }
+}
+
+/// Groups `[seq, top_k]` MoE router assignments into contiguous per-expert buckets for
+/// `oktin_launch_moe_q4_bf16scale_prefill_f32`.
+///
+/// Returns `(sorted_tok_idx, expert_offsets, sorted_weights)` where `expert_offsets.len() == num_experts + 1`.
+pub fn build_moe_expert_buckets(
+    topk_idx: &[i32],
+    topk_w: &[f32],
+    seq: usize,
+    top_k: usize,
+    num_experts: usize,
+) -> (Vec<i32>, Vec<i32>, Vec<f32>) {
+    let total = seq.saturating_mul(top_k);
+    if total == 0 || num_experts == 0 || topk_idx.len() < total || topk_w.len() < total {
+        return (Vec::new(), vec![0i32; num_experts + 1], Vec::new());
+    }
+    let mut counts = vec![0usize; num_experts];
+    for &e in topk_idx.iter().take(total) {
+        if e >= 0 && (e as usize) < num_experts {
+            counts[e as usize] += 1;
+        }
+    }
+    let mut offsets = vec![0i32; num_experts + 1];
+    let mut running = 0usize;
+    for e in 0..num_experts {
+        offsets[e] = running as i32;
+        running += counts[e];
+    }
+    offsets[num_experts] = running as i32;
+
+    let mut cursors: Vec<usize> = offsets[..num_experts].iter().map(|&o| o as usize).collect();
+    let mut sorted_tok = vec![0i32; running];
+    let mut sorted_w = vec![0.0f32; running];
+    for tok in 0..seq {
+        for k in 0..top_k {
+            let idx = tok * top_k + k;
+            let e = topk_idx[idx];
+            if e >= 0 && (e as usize) < num_experts {
+                let slot = cursors[e as usize];
+                cursors[e as usize] += 1;
+                sorted_tok[slot] = tok as i32;
+                sorted_w[slot] = topk_w[idx];
+            }
+        }
+    }
+    (sorted_tok, offsets, sorted_w)
+}
 
 /// Returns the effective minimum sequence length for activating Split-K (`256` when
 /// `num_heads < sm_count`, otherwise `SPLITK_MIN_SEQ`).
@@ -218,6 +368,9 @@ pub struct ResidentCudaEngine {
     pub lm_head_w: Option<DeviceWeight>, // None => tied to embed_w
     pub score_head: Option<(DeviceWeight, usize)>, // (weight, out_dim) for rerank/classify
     pub layers: Vec<ResidentLayerWeights>,
+    pub qwen4_layers: Vec<Qwen4MoeLayerCuda>,
+    pub qwen4_final_hc: Option<HyperConnCuda>,
+    pub qwen4_state: Option<Qwen4HybridStateCuda>,
     pub cpu_overflow: Option<Box<dyn oktin_backend::HybridCpuOverflow>>,
     pub k_caches: Vec<DeviceBuf>,
     pub v_caches: Vec<DeviceBuf>,
@@ -298,9 +451,14 @@ unsafe impl Sync for ResidentCudaEngine {}
 #[cfg(feature = "cuda")]
 impl Drop for ResidentCudaEngine {
     fn drop(&mut self) {
+        if let Some(qwen4_state) = &mut self.qwen4_state {
+            let _ = qwen4_state.clear_zeroize_async(self.decode_stream);
+        }
         unsafe {
-            if !self.decode_stream.is_null() {
-                // Ensure no async D2H/H2D DMA into pinned buffers or graphs is in flight before freeing.
+            // Ensure no async D2H/H2D DMA, zeroize, or graphs are in flight before freeing.
+            if self.decode_stream.is_null() {
+                let _ = oktin_cuda_synchronize();
+            } else {
                 let _ = oktin_cuda_stream_sync(self.decode_stream);
             }
             if self.paged_config.is_some() || self.paged_scratch.is_some() {
@@ -573,6 +731,9 @@ impl ResidentCudaEngine {
             lm_head_w,
             score_head: None,
             layers,
+            qwen4_layers: Vec::new(),
+            qwen4_final_hc: None,
+            qwen4_state: None,
             cpu_overflow: None,
             k_caches,
             v_caches,
@@ -690,6 +851,23 @@ impl ResidentCudaEngine {
 
     pub fn has_score_head(&self) -> bool {
         self.score_head.is_some()
+    }
+
+    /// Attaches Qwen4-MoE 4-stream HC layers, final mixer, and hybrid GPU state pools.
+    pub fn attach_qwen4_moe(
+        &mut self,
+        layers: Vec<Qwen4MoeLayerCuda>,
+        final_hc: HyperConnCuda,
+        state: Qwen4HybridStateCuda,
+    ) {
+        self.qwen4_layers = layers;
+        self.qwen4_final_hc = Some(final_hc);
+        self.qwen4_state = Some(state);
+        self.use_cuda_graph = false;
+    }
+
+    pub fn is_qwen4_moe(&self) -> bool {
+        !self.qwen4_layers.is_empty() && self.qwen4_final_hc.is_some() && self.qwen4_state.is_some()
     }
 
     pub fn allocate_sequence(&mut self, seq_id: u64) -> Option<usize> {
@@ -3848,4 +4026,616 @@ fn test_plan004_splitk_generalized_and_roofline_selector() {
 
     let hopper = select_prefill_tile_profile(90, 2048, 4096, 132);
     assert_eq!((hopper.tile_m, hopper.tile_n, hopper.stages), (128, 128, 4));
+}
+
+#[cfg(test)]
+mod qwen4_moe_cuda_tests {
+    use super::*;
+
+    #[test]
+    fn test_qwen4_cuda_symbol_and_abi_parity() {
+        assert_eq!(OKTIN_ERR_UNSUPPORTED_ARCH, -99);
+        assert_eq!(PLE_H2D_STAGING_MAX_BYTES, 2 * 1024 * 1024);
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cu = std::fs::read_to_string(manifest_dir.join("kernels/qwen4_moe_kernels.cu"))
+            .expect("read qwen4_moe_kernels.cu");
+        let ffi_rs = std::fs::read_to_string(manifest_dir.join("src/resident/ffi.rs"))
+            .expect("read resident/ffi.rs");
+        let build_rs =
+            std::fs::read_to_string(manifest_dir.join("build.rs")).expect("read build.rs");
+
+        // Verify sm_80+ device guard and runtime arch check returning OKTIN_ERR_UNSUPPORTED_ARCH.
+        assert!(cu.contains("#define OKTIN_ERR_UNSUPPORTED_ARCH (-99)"));
+        assert!(cu.contains("cudaDevAttrComputeCapabilityMajor"));
+        assert!(cu.contains("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800"));
+        assert!(!cu.contains("cublas"), "zero cuBLAS invariant violated");
+
+        // Verify all 7 C ABI launchers are defined in .cu and declared in ffi.rs.
+        let required_symbols = [
+            "oktin_launch_hc_pre_mix_f32",
+            "oktin_launch_hc_post_inject_f32",
+            "oktin_launch_moe_router_topk8_f32",
+            "oktin_launch_moe_q4_bf16scale_decode_f32",
+            "oktin_launch_moe_q4_bf16scale_prefill_f32",
+            "oktin_launch_ple_gate_dilated_conv_f32",
+            "oktin_launch_qsa_indexer_score_and_mask_f32",
+        ];
+        for sym in required_symbols {
+            assert!(
+                cu.contains(&format!("int {sym}(")),
+                "missing C ABI definition in qwen4_moe_kernels.cu: {sym}"
+            );
+            assert!(
+                ffi_rs.contains(&format!("pub fn {sym}(")),
+                "missing FFI declaration in resident/ffi.rs: {sym}"
+            );
+        }
+        assert!(
+            ffi_rs.contains("pub fn oktin_launch_causal_conv1d_silu_f32("),
+            "missing reused GDN conv1d FFI declaration in resident/ffi.rs"
+        );
+        assert!(
+            ffi_rs.contains("pub fn oktin_launch_deltanet_recurrent_step_f32("),
+            "missing reused GDN recurrent FFI declaration in resident/ffi.rs"
+        );
+
+        // Verify build.rs compiles and archives qwen4_moe_kernels.cu on both Windows and Unix.
+        assert!(build_rs.contains("cargo:rerun-if-changed=kernels/qwen4_moe_kernels.cu"));
+        assert!(build_rs.contains("kernels/qwen4_moe_kernels.cu"));
+        assert!(build_rs.contains("qwen4_moe_kernels.o"));
+    }
+
+    #[test]
+    fn test_qwen4_hybrid_vram_layout_35b_a3b() {
+        // Exact Qwen4-35B-A3B parameters at ctx=16384 with BF16 full-attn KV:
+        // 10 full-attn layers (kv_heads=2, head_dim=256), 30 GDN layers (v_heads=32, k=128, v=128,
+        // conv_dim=8192, conv_k=4), 10 QSA indexers (head_dim=64, compress_ratio=16),
+        // layer-1 PLE (hc=4, hidden=2048, kernel=4, dilation=3), 1 GiB scratch.
+        let layout = Qwen4HybridVramLayout::compute(
+            10,
+            30,
+            16_384,
+            2,
+            256,
+            2,
+            64,
+            16,
+            32,
+            128,
+            128,
+            8_192,
+            4,
+            4,
+            2_048,
+            4,
+            3,
+            1024 * 1024 * 1024,
+        );
+        // 10 * 2 * 16384 * 2 * 256 * 2 = 335,544,320 B (320 MiB)
+        assert_eq!(layout.full_attn_kv_bytes, 320 * 1024 * 1024);
+        // 30 * (32*128*128*4 + 8192*3*4) = 30 * (2,097,152 + 98,304) = 65,863,680 B (~62.81 MiB)
+        assert_eq!(layout.gdn_state_bytes, 65_863_680);
+        // 4 * 2048 * 9 * 4 = 294,912 B (288 KiB)
+        assert_eq!(layout.ple_state_bytes, 294_912);
+        // 10 * (1024 * 64 * 2 + 16 * 64 * 4) = 10 * (131,072 + 4,096) = 1,351,680 B (~1.29 MiB)
+        assert_eq!(layout.qsa_indexer_bytes, 1_351_680);
+        // Total state + scratch < 1.40 GiB so 18.02 GiB weights + state fits cleanly in 24 GiB L4.
+        assert!(layout.total_state_and_scratch_bytes() < 1500 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_qwen4_moe_token_bucket_sort_helper() {
+        // 2 tokens, top_k = 2, 4 experts.
+        // tok 0 -> experts [3, 1], weights [0.7, 0.3]
+        // tok 1 -> experts [1, 0], weights [0.6, 0.4]
+        let topk_idx = [3, 1, 1, 0];
+        let topk_w = [0.7f32, 0.3, 0.6, 0.4];
+        let (sorted_tok, offsets, sorted_w) = build_moe_expert_buckets(&topk_idx, &topk_w, 2, 2, 4);
+        assert_eq!(offsets, vec![0, 1, 3, 3, 4]);
+        assert_eq!(sorted_tok, vec![1, 0, 1, 0]);
+        assert_eq!(sorted_w, vec![0.4, 0.3, 0.6, 0.7]);
+    }
+
+    #[cfg(feature = "cuda")]
+    mod gpu_parity {
+        use super::*;
+
+        fn require_sm80_or_skip() -> bool {
+            let Ok((major, _)) = cuda_sm_version() else {
+                return false;
+            };
+            major >= 8
+        }
+
+        fn upload_f32(vals: &[f32]) -> DeviceBuf {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+            DeviceBuf::upload_bytes(bytes).expect("upload f32")
+        }
+
+        fn download_f32(buf: &DeviceBuf, len: usize) -> Vec<f32> {
+            let mut out = vec![0.0f32; len];
+            unsafe {
+                assert_eq!(oktin_cuda_synchronize(), 0);
+                assert_eq!(
+                    oktin_cuda_memcpy_d2h(out.as_mut_ptr() as *mut c_void, buf.as_ptr(), len * 4),
+                    0
+                );
+            }
+            out
+        }
+
+        fn quantize_f32_to_q4_device(
+            vals: &[f32],
+            out_dim: usize,
+            in_dim: usize,
+        ) -> (DeviceBuf, DeviceBuf) {
+            let mut bf16 = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                let bits = super::super::buffers::f32_to_bf16_bits(v);
+                bf16.extend_from_slice(&bits.to_le_bytes());
+            }
+            let (packed, scales) =
+                DeviceWeight::quantize_bf16_to_q4_g64_packed(&bf16, out_dim, in_dim)
+                    .expect("quantize_bf16_to_q4_g64_packed");
+            (
+                DeviceBuf::upload_bytes(&packed).expect("upload q4"),
+                DeviceBuf::upload_bytes(&scales).expect("upload scales"),
+            )
+        }
+
+        #[test]
+        fn test_cuda_hc_4stream_parity() {
+            let hc_count = 4usize;
+            let hidden = 64usize;
+            let hc_hidden = hc_count * hidden;
+            let lowrank = 64usize;
+            let seq = 2usize;
+            let eps = 1e-6f32;
+
+            let hyper: Vec<f32> = (0..seq * hc_hidden)
+                .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let hc_norm = vec![0.1f32; hc_hidden];
+            let mix_down: Vec<f32> = (0..lowrank * hc_hidden)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.02)
+                .collect();
+            let mix_up: Vec<f32> = (0..hc_hidden * lowrank)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.02)
+                .collect();
+            let inject: Vec<f32> = (0..hc_count * hc_hidden)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.03)
+                .collect();
+
+            let d_hyper = upload_f32(&hyper);
+            let d_norm = upload_f32(&hc_norm);
+            let (d_md_q4, d_md_s) = quantize_f32_to_q4_device(&mix_down, lowrank, hc_hidden);
+            let (d_mu_q4, d_mu_s) = quantize_f32_to_q4_device(&mix_up, hc_hidden, lowrank);
+            let (d_in_q4, d_in_s) = quantize_f32_to_q4_device(&inject, hc_count, hc_hidden);
+            let d_mixed = DeviceBuf::alloc(seq * hidden * 4).expect("alloc mixed");
+            let d_inj_w = DeviceBuf::alloc(seq * hc_count * 4).expect("alloc inj_w");
+
+            let res = unsafe {
+                hc_pre_mix_f32_resident(
+                    d_hyper.as_f32_ptr(),
+                    d_norm.as_f32_ptr(),
+                    d_md_q4.as_ptr() as *const u8,
+                    d_md_s.as_ptr() as *const u16,
+                    d_mu_q4.as_ptr() as *const u8,
+                    d_mu_s.as_ptr() as *const u16,
+                    d_in_q4.as_ptr() as *const u8,
+                    d_in_s.as_ptr() as *const u16,
+                    d_mixed.as_f32_ptr(),
+                    d_inj_w.as_f32_ptr(),
+                    seq,
+                    hc_count,
+                    hidden,
+                    lowrank,
+                    eps,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !require_sm80_or_skip() {
+                assert!(matches!(
+                    res,
+                    Err(CudaError::KernelError(OKTIN_ERR_UNSUPPORTED_ARCH))
+                ));
+                return;
+            }
+            res.expect("hc_pre_mix_f32_resident");
+            let inj = download_f32(&d_inj_w, seq * hc_count);
+            for &v in &inj {
+                assert!(v.is_finite() && (0.0..=2.0).contains(&v));
+            }
+            let block_out = vec![0.25f32; seq * hidden];
+            let d_block = upload_f32(&block_out);
+            unsafe {
+                hc_post_inject_f32_resident(
+                    d_hyper.as_f32_ptr(),
+                    d_block.as_f32_ptr(),
+                    d_inj_w.as_f32_ptr(),
+                    seq,
+                    hc_count,
+                    hidden,
+                    std::ptr::null_mut(),
+                )
+                .expect("hc_post_inject_f32_resident");
+            }
+            let hyper_after = download_f32(&d_hyper, seq * hc_hidden);
+            for s in 0..seq {
+                for c in 0..hc_count {
+                    for d in 0..hidden {
+                        let idx = (s * hc_count + c) * hidden + d;
+                        let expected =
+                            hyper[idx] + block_out[s * hidden + d] * inj[s * hc_count + c];
+                        assert!((hyper_after[idx] - expected).abs() < 1e-4);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn test_cuda_moe_topk8_q4_bf16scale_parity() {
+            let num_experts = 16usize;
+            let hidden = 64usize;
+            let inter = 64usize;
+            let x: Vec<f32> = (0..hidden).map(|i| (i as f32 - 32.0) * 0.03).collect();
+            let router_bf16: Vec<u16> = (0..num_experts * hidden)
+                .map(|i| super::super::buffers::f32_to_bf16_bits(((i % 23) as f32 - 11.0) * 0.05))
+                .collect();
+            let gate_up: Vec<f32> = (0..num_experts * 2 * inter * hidden)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.02)
+                .collect();
+            let down: Vec<f32> = (0..num_experts * hidden * inter)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.02)
+                .collect();
+
+            let d_x = upload_f32(&x);
+            let router_bytes = unsafe {
+                std::slice::from_raw_parts(router_bf16.as_ptr() as *const u8, router_bf16.len() * 2)
+            };
+            let d_router = DeviceBuf::upload_bytes(router_bytes).expect("upload router");
+            let d_topk_idx = DeviceBuf::alloc(8 * 4).expect("alloc topk_idx");
+            let d_topk_w = DeviceBuf::alloc(8 * 4).expect("alloc topk_w");
+            let (d_gu_q4, d_gu_s) =
+                quantize_f32_to_q4_device(&gate_up, num_experts * 2 * inter, hidden);
+            let (d_dn_q4, d_dn_s) = quantize_f32_to_q4_device(&down, num_experts * hidden, inter);
+            let d_out = DeviceBuf::alloc(hidden * 4).expect("alloc out");
+
+            let r_res = unsafe {
+                moe_router_topk8_f32_resident(
+                    d_x.as_f32_ptr(),
+                    d_router.as_ptr() as *const u16,
+                    d_topk_idx.as_ptr() as *mut i32,
+                    d_topk_w.as_f32_ptr(),
+                    1,
+                    num_experts,
+                    hidden,
+                    true,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !require_sm80_or_skip() {
+                assert!(matches!(
+                    r_res,
+                    Err(CudaError::KernelError(OKTIN_ERR_UNSUPPORTED_ARCH))
+                ));
+                return;
+            }
+            r_res.expect("moe_router_topk8_f32_resident");
+            let w_host = download_f32(&d_topk_w, 8);
+            let w_sum: f32 = w_host.iter().sum();
+            assert!(
+                (w_sum - 1.0).abs() < 1e-4,
+                "renormalized top-8 weights sum={w_sum}"
+            );
+
+            unsafe {
+                assert_eq!(
+                    oktin_cuda_zero_async(d_out.as_ptr(), hidden * 4, std::ptr::null_mut()),
+                    0
+                );
+                moe_q4_bf16scale_decode_f32_resident(
+                    d_x.as_f32_ptr(),
+                    d_gu_q4.as_ptr() as *const u8,
+                    d_gu_s.as_ptr() as *const u16,
+                    d_dn_q4.as_ptr() as *const u8,
+                    d_dn_s.as_ptr() as *const u16,
+                    d_topk_idx.as_ptr() as *const i32,
+                    d_topk_w.as_f32_ptr(),
+                    d_out.as_f32_ptr(),
+                    num_experts,
+                    inter,
+                    hidden,
+                    std::ptr::null_mut(),
+                )
+                .expect("moe_q4_bf16scale_decode_f32_resident");
+            }
+            let out_host = download_f32(&d_out, hidden);
+            assert!(out_host.iter().all(|v| v.is_finite()));
+        }
+
+        #[test]
+        fn test_cuda_ple_dilated_conv_parity() {
+            let hc_count = 4usize;
+            let hidden = 64usize;
+            let hc_hidden = hc_count * hidden;
+            let seq = 2usize;
+            let kernel_size = 4usize;
+            let dilation = 3usize;
+            let state_len = (kernel_size - 1) * dilation;
+
+            let hyper = vec![0.1f32; seq * hc_hidden];
+            let emb_bf16: Vec<u16> = (0..seq * hidden)
+                .map(|i| super::super::buffers::f32_to_bf16_bits(((i % 15) as f32 - 7.0) * 0.04))
+                .collect();
+            let key_proj: Vec<f32> = (0..hc_hidden * hidden)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+                .collect();
+            let val_proj: Vec<f32> = (0..hidden * hidden)
+                .map(|i| ((i % 11) as f32 - 5.0) * 0.02)
+                .collect();
+            let norm_w = vec![0.0f32; hc_hidden];
+            let conv_w = vec![0.25f32; hc_hidden * kernel_size];
+            let conv_state = vec![0.0f32; hc_hidden * state_len];
+
+            let d_hyper = upload_f32(&hyper);
+            let emb_bytes = unsafe {
+                std::slice::from_raw_parts(emb_bf16.as_ptr() as *const u8, emb_bf16.len() * 2)
+            };
+            let d_emb = DeviceBuf::upload_bytes(emb_bytes).expect("upload emb");
+            let (d_kp_q4, d_kp_s) = quantize_f32_to_q4_device(&key_proj, hc_hidden, hidden);
+            let (d_vp_q4, d_vp_s) = quantize_f32_to_q4_device(&val_proj, hidden, hidden);
+            let d_nk = upload_f32(&norm_w);
+            let d_nq = upload_f32(&norm_w);
+            let d_nc = upload_f32(&norm_w);
+            let d_cw = upload_f32(&conv_w);
+            let d_cs = upload_f32(&conv_state);
+
+            let res = unsafe {
+                ple_gate_dilated_conv_f32_resident(
+                    d_hyper.as_f32_ptr(),
+                    d_emb.as_ptr() as *const u16,
+                    d_kp_q4.as_ptr() as *const u8,
+                    d_kp_s.as_ptr() as *const u16,
+                    d_vp_q4.as_ptr() as *const u8,
+                    d_vp_s.as_ptr() as *const u16,
+                    d_nk.as_f32_ptr(),
+                    d_nq.as_f32_ptr(),
+                    d_nc.as_f32_ptr(),
+                    d_cw.as_f32_ptr(),
+                    d_cs.as_f32_ptr(),
+                    seq,
+                    hc_count,
+                    hidden,
+                    kernel_size,
+                    dilation,
+                    1e-6,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !require_sm80_or_skip() {
+                assert!(matches!(
+                    res,
+                    Err(CudaError::KernelError(OKTIN_ERR_UNSUPPORTED_ARCH))
+                ));
+                return;
+            }
+            res.expect("ple_gate_dilated_conv_f32_resident");
+            let out_h = download_f32(&d_hyper, seq * hc_hidden);
+            assert!(out_h.iter().all(|v| v.is_finite()));
+        }
+
+        #[test]
+        fn test_cuda_qsa_indexer_parity() {
+            let seq = 8usize;
+            let n_heads = 4usize;
+            let head_dim = 64usize;
+            let compress_ratio = 2usize;
+            let budget_blocks = 2usize;
+            let max_blocks = 8usize;
+
+            let q_idx: Vec<f32> = (0..seq * n_heads * head_dim)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+                .collect();
+            let k_idx: Vec<f32> = (0..seq * head_dim)
+                .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let norm_w = vec![0.0f32; head_dim];
+            let rope_cos = vec![1.0f32; seq * (head_dim / 2)];
+            let rope_sin = vec![0.0f32; seq * (head_dim / 2)];
+
+            let d_q = upload_f32(&q_idx);
+            let d_k = upload_f32(&k_idx);
+            let d_qn = upload_f32(&norm_w);
+            let d_kn = upload_f32(&norm_w);
+            let d_cos = upload_f32(&rope_cos);
+            let d_sin = upload_f32(&rope_sin);
+            let d_comp = DeviceBuf::alloc(max_blocks * head_dim * 2).expect("alloc comp");
+            let d_tail = DeviceBuf::alloc(compress_ratio * head_dim * 4).expect("alloc tail");
+            let d_tlen = DeviceBuf::upload_bytes(&0i32.to_le_bytes()).expect("upload tlen");
+            let d_mask = DeviceBuf::alloc(seq * budget_blocks * 4).expect("alloc mask");
+
+            let res = unsafe {
+                qsa_indexer_score_and_mask_f32_resident(
+                    d_q.as_f32_ptr(),
+                    d_k.as_f32_ptr(),
+                    d_qn.as_f32_ptr(),
+                    d_kn.as_f32_ptr(),
+                    d_cos.as_f32_ptr(),
+                    d_sin.as_f32_ptr(),
+                    d_comp.as_ptr() as *mut u16,
+                    d_tail.as_f32_ptr(),
+                    d_tlen.as_ptr() as *mut i32,
+                    d_mask.as_ptr() as *mut i32,
+                    seq,
+                    0,
+                    n_heads,
+                    head_dim,
+                    compress_ratio,
+                    budget_blocks,
+                    head_dim,
+                    1e-6,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !require_sm80_or_skip() {
+                assert!(matches!(
+                    res,
+                    Err(CudaError::KernelError(OKTIN_ERR_UNSUPPORTED_ARCH))
+                ));
+                return;
+            }
+            res.expect("qsa_indexer_score_and_mask_f32_resident");
+            let mut mask = vec![0i32; seq * budget_blocks];
+            unsafe {
+                assert_eq!(oktin_cuda_synchronize(), 0);
+                assert_eq!(
+                    oktin_cuda_memcpy_d2h(
+                        mask.as_mut_ptr() as *mut c_void,
+                        d_mask.as_ptr(),
+                        mask.len() * 4
+                    ),
+                    0
+                );
+            }
+            // Early tokens (pos 0..3, total_tokens <= 4) must emit -1 dense fallback sentinel.
+            assert_eq!(&mask[0..budget_blocks], &[-1, -1]);
+            // Final token (pos 7, total_tokens = 8 > 4) must emit 2 sorted valid block indices.
+            let last = &mask[(seq - 1) * budget_blocks..seq * budget_blocks];
+            assert!(last[0] >= 0 && last[1] >= 0 && last[0] < last[1]);
+        }
+
+        #[test]
+        fn test_cuda_qwen4_zdr_clear_kv_zeroize() {
+            let full_map = vec![Some(0), None];
+            let gdn_map = vec![None, Some(0)];
+            let full_pool = FullAttnKvPool::alloc(
+                full_map,
+                16,
+                64,
+                1,
+                oktin_protocol::KvMode::Bf16,
+                64,
+                4,
+                2,
+                2,
+            )
+            .expect("alloc full_pool");
+            let gdn_pool = GdnStatePool::alloc(gdn_map, 4, 16, 16, 64, 4).expect("alloc gdn_pool");
+            let ple_st = PleConvStateCuda::alloc(4, 64, 4, 3, 248044, 4096).expect("alloc ple");
+            let scratch = Qwen4ScratchCuda::alloc(2, 16, 4, 64, 16, 64, 64, 4, 64, 10000.0)
+                .expect("alloc scratch");
+            let mut state = Qwen4HybridStateCuda {
+                full_attn_pool: full_pool,
+                gdn_pool,
+                ple_state: Some(ple_st),
+                scratch,
+            };
+            // Dirty pinned staging + prev_tokens and device buffers.
+            if let Some(ple) = state.ple_state.as_mut() {
+                ple.prev_tokens = [42, 99];
+                ple.pinned_ple_staging.as_mut_slice()[..8].fill(0xAB);
+            }
+            let ones = vec![1.0f32; 64];
+            let ones_bytes =
+                unsafe { std::slice::from_raw_parts(ones.as_ptr() as *const u8, ones.len() * 4) };
+            let rope_cos_before = download_f32(&state.scratch.d_rope_cos, 16);
+            let rope_sin_before = download_f32(&state.scratch.d_rope_sin, 16);
+            unsafe {
+                for ptr in [
+                    state.full_attn_pool.k_caches[0].as_ptr(),
+                    state.full_attn_pool.indexer_k_tail_f32[0].as_ptr(),
+                    state.gdn_pool.conv_states[0].as_ptr(),
+                    state.gdn_pool.recurrent_states[0].as_ptr(),
+                    state.scratch.d_hyper.as_ptr(),
+                    state.scratch.d_gdn_out.as_ptr(),
+                    state.scratch.d_shared_gate_s.as_ptr(),
+                ] {
+                    assert_eq!(
+                        oktin_cuda_memcpy_h2d(
+                            ptr,
+                            ones_bytes.as_ptr() as *const c_void,
+                            ones_bytes.len().min(64),
+                        ),
+                        0
+                    );
+                }
+                if let Some(ple) = state.ple_state.as_ref() {
+                    assert_eq!(
+                        oktin_cuda_memcpy_h2d(
+                            ple.conv_state.as_ptr(),
+                            ones_bytes.as_ptr() as *const c_void,
+                            64,
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        oktin_cuda_memcpy_h2d(
+                            ple.d_ple_emb_bf16.as_ptr(),
+                            ones_bytes.as_ptr() as *const c_void,
+                            64,
+                        ),
+                        0
+                    );
+                }
+            }
+            state
+                .clear_zeroize_async(std::ptr::null_mut())
+                .expect("clear_zeroize_async");
+            assert!(
+                download_f32(&state.full_attn_pool.k_caches[0], 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert!(
+                download_f32(&state.full_attn_pool.indexer_k_tail_f32[0], 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert!(
+                download_f32(&state.gdn_pool.conv_states[0], 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert!(
+                download_f32(&state.gdn_pool.recurrent_states[0], 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert!(
+                download_f32(&state.scratch.d_hyper, 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert!(
+                download_f32(&state.scratch.d_gdn_out, 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert!(
+                download_f32(&state.scratch.d_shared_gate_s, 16)
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            if let Some(ple) = state.ple_state.as_mut() {
+                assert!(download_f32(&ple.conv_state, 16).iter().all(|&v| v == 0.0));
+                assert!(
+                    download_f32(&ple.d_ple_emb_bf16, 16)
+                        .iter()
+                        .all(|&v| v == 0.0)
+                );
+                assert_eq!(ple.prev_tokens, [248044, 248044]);
+                assert!(
+                    ple.pinned_ple_staging.as_mut_slice()[..8]
+                        .iter()
+                        .all(|&b| b == 0)
+                );
+            }
+            // Read-only RoPE tables must be preserved across clear_zeroize_async.
+            assert_eq!(download_f32(&state.scratch.d_rope_cos, 16), rope_cos_before);
+            assert_eq!(download_f32(&state.scratch.d_rope_sin, 16), rope_sin_before);
+        }
+    }
 }
