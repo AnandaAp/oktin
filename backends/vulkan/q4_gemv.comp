@@ -1,8 +1,15 @@
 #version 450
 // Oktin Q4_G64 matrix-vector compute shader (Vulkan 1.3, strictly FP64-free).
 // Consumes Oktin's in-memory Q4Matrix buffer layout (packed nibbles + f32 per-group scales, G=64).
+//
+// 16-row-per-workgroup (4x4 Valhall-aligned) coalesced vec4 micro-kernel:
+// - Dispatch: groups_x = (out_dim + 15) / 16, local_size = (16, 4, 1) (64 threads = 4x 16-wide warps)
+//   Keeps groups_x <= 16,384 even for Gemma 3 vocab=262,144 (well under Vulkan 1.3 min 65,535).
+// - Each 16-lane warp owns 4 consecutive rows and splits into 2 group slots x 8 contiguous u32 lanes:
+//   loads 64 contiguous bytes per row (1 Mali L1/L2 cache line, zero tail waste on groups=14 / in_dim=896),
+//   hoists the -8 zero-point sum once across all 4 rows, and reduces via bank-conflict-free SoA shared memory.
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
     uint out_dim;
@@ -18,57 +25,130 @@ layout(std430, binding = 1) readonly buffer WeightScales {
 };
 
 layout(std430, binding = 2) readonly buffer InputVec {
-    float x[];
+    vec4 x4[];
 };
 
 layout(std430, binding = 3) writeonly buffer OutputVec {
     float out_y[];
 };
 
-shared float s_partial[32];
+// SoA shared reduction buffers: 4 warps x 16 lanes = 64 consecutive floats per buffer (0 bank conflicts).
+shared float s_r0[4][16];
+shared float s_r1[4][16];
+shared float s_r2[4][16];
+shared float s_r3[4][16];
+
+float q4_word_dot(uint word, vec4 xv0, vec4 xv1, float x_sum8) {
+    vec4 w0 = vec4(
+        float(word & 0xFu),
+        float((word >> 4u) & 0xFu),
+        float((word >> 8u) & 0xFu),
+        float((word >> 12u) & 0xFu)
+    );
+    vec4 w1 = vec4(
+        float((word >> 16u) & 0xFu),
+        float((word >> 20u) & 0xFu),
+        float((word >> 24u) & 0xFu),
+        float((word >> 28u) & 0xFu)
+    );
+    return (dot(w0, xv0) + dot(w1, xv1)) - x_sum8;
+}
 
 void main() {
-    uint row = gl_WorkGroupID.x;
-    uint lane = gl_LocalInvocationID.x;
-    if (row >= pc.out_dim) return;
+    uint wg_row0 = gl_WorkGroupID.x * 16u;
+    uint lane = gl_LocalInvocationID.x; // 0..15
+    uint wy = gl_LocalInvocationID.y;   // 0..3
+    // Uniform workgroup-wide early exits only (required so all 64 lanes reach every barrier()).
+    if (wg_row0 >= pc.out_dim) return;
 
+    uint row0 = wg_row0 + wy * 4u;
     uint groups = pc.in_dim >> 6;
     if (groups == 0u) {
-        if (lane == 0u) out_y[row] = 0.0;
+        if (lane == 0u && row0 < pc.out_dim) {
+            out_y[row0] = 0.0;
+            if (row0 + 1u < pc.out_dim) out_y[row0 + 1u] = 0.0;
+            if (row0 + 2u < pc.out_dim) out_y[row0 + 2u] = 0.0;
+            if (row0 + 3u < pc.out_dim) out_y[row0 + 3u] = 0.0;
+        }
         return;
     }
-    uint row_u32 = row * (pc.in_dim >> 3); // 8 weights per u32
-    uint scale_base = row * groups;
 
-    float sum = 0.0;
-    for (uint g = lane; g < groups; g += 32u) {
-        float sc = scales[scale_base + g];
-        uint w_base = row_u32 + (g << 3);
-        uint x_base = g << 6;
-        float gsum = 0.0;
-        for (uint u = 0u; u < 8u; ++u) {
-            uint word = w_packed[w_base + u];
-            for (uint j = 0u; j < 4u; ++j) {
-                uint byte = (word >> (j * 8u)) & 0xFFu;
-                float q0 = float(int(byte & 0x0Fu) - 8);
-                float q1 = float(int((byte >> 4u) & 0x0Fu) - 8);
-                uint xi = x_base + u * 8u + j * 2u;
-                gsum = fma(q0, x[xi], gsum);
-                gsum = fma(q1, x[xi + 1u], gsum);
+    uint g_slot = lane >> 3;              // 0..1 (2 groups in flight per 16-lane warp)
+    uint sub = lane & 7u;                 // 0..7 (8 contiguous u32 words = 32 B per group)
+    uint row_stride_u32 = pc.in_dim >> 3; // 8 weights per u32
+    uint r0_u32 = row0 * row_stride_u32;
+    uint r0_sc = row0 * groups;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+
+    if (row0 + 3u < pc.out_dim) {
+        uint r1_u32 = r0_u32 + row_stride_u32;
+        uint r2_u32 = r1_u32 + row_stride_u32;
+        uint r3_u32 = r2_u32 + row_stride_u32;
+        uint r1_sc = r0_sc + groups;
+        uint r2_sc = r1_sc + groups;
+        uint r3_sc = r2_sc + groups;
+
+        for (uint g = g_slot; g < groups; g += 2u) {
+            uint x4_idx = (g << 4) + (sub << 1);
+            vec4 xv0 = x4[x4_idx];
+            vec4 xv1 = x4[x4_idx + 1u];
+            float x_sum8 = 8.0 * (xv0.x + xv0.y + xv0.z + xv0.w + xv1.x + xv1.y + xv1.z + xv1.w);
+            uint g_off = (g << 3) + sub;
+
+            acc0 = fma(q4_word_dot(w_packed[r0_u32 + g_off], xv0, xv1, x_sum8), scales[r0_sc + g], acc0);
+            acc1 = fma(q4_word_dot(w_packed[r1_u32 + g_off], xv0, xv1, x_sum8), scales[r1_sc + g], acc1);
+            acc2 = fma(q4_word_dot(w_packed[r2_u32 + g_off], xv0, xv1, x_sum8), scales[r2_sc + g], acc2);
+            acc3 = fma(q4_word_dot(w_packed[r3_u32 + g_off], xv0, xv1, x_sum8), scales[r3_sc + g], acc3);
+        }
+    } else if (row0 < pc.out_dim) {
+        bool has1 = (row0 + 1u) < pc.out_dim;
+        bool has2 = (row0 + 2u) < pc.out_dim;
+        uint r1_u32 = r0_u32 + row_stride_u32;
+        uint r2_u32 = r1_u32 + row_stride_u32;
+        uint r1_sc = r0_sc + groups;
+        uint r2_sc = r1_sc + groups;
+
+        for (uint g = g_slot; g < groups; g += 2u) {
+            uint x4_idx = (g << 4) + (sub << 1);
+            vec4 xv0 = x4[x4_idx];
+            vec4 xv1 = x4[x4_idx + 1u];
+            float x_sum8 = 8.0 * (xv0.x + xv0.y + xv0.z + xv0.w + xv1.x + xv1.y + xv1.z + xv1.w);
+            uint g_off = (g << 3) + sub;
+
+            acc0 = fma(q4_word_dot(w_packed[r0_u32 + g_off], xv0, xv1, x_sum8), scales[r0_sc + g], acc0);
+            if (has1) {
+                acc1 = fma(q4_word_dot(w_packed[r1_u32 + g_off], xv0, xv1, x_sum8), scales[r1_sc + g], acc1);
+            }
+            if (has2) {
+                acc2 = fma(q4_word_dot(w_packed[r2_u32 + g_off], xv0, xv1, x_sum8), scales[r2_sc + g], acc2);
             }
         }
-        sum = fma(gsum, sc, sum);
     }
 
-    s_partial[lane] = sum;
+    s_r0[wy][lane] = acc0;
+    s_r1[wy][lane] = acc1;
+    s_r2[wy][lane] = acc2;
+    s_r3[wy][lane] = acc3;
     barrier();
-    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+
+    for (uint stride = 8u; stride > 0u; stride >>= 1u) {
         if (lane < stride) {
-            s_partial[lane] += s_partial[lane + stride];
+            s_r0[wy][lane] += s_r0[wy][lane + stride];
+            s_r1[wy][lane] += s_r1[wy][lane + stride];
+            s_r2[wy][lane] += s_r2[wy][lane + stride];
+            s_r3[wy][lane] += s_r3[wy][lane + stride];
         }
         barrier();
     }
-    if (lane == 0u) {
-        out_y[row] = s_partial[0];
+
+    if (lane == 0u && row0 < pc.out_dim) {
+        out_y[row0] = s_r0[wy][0];
+        if (row0 + 1u < pc.out_dim) out_y[row0 + 1u] = s_r1[wy][0];
+        if (row0 + 2u < pc.out_dim) out_y[row0 + 2u] = s_r2[wy][0];
+        if (row0 + 3u < pc.out_dim) out_y[row0 + 3u] = s_r3[wy][0];
     }
 }
