@@ -1190,10 +1190,13 @@ pub fn read_sidecar_bounded(path: &Path, max_bytes: usize) -> Option<String> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         // O_NOFOLLOW | O_NONBLOCK prevents following symlink races or blocking on FIFOs.
-        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "arm")
+        ))]
         opts.custom_flags(0x0000_8000 | 0x0000_0800);
         #[cfg(all(
-            target_os = "linux",
+            any(target_os = "linux", target_os = "android"),
             not(any(target_arch = "aarch64", target_arch = "arm"))
         ))]
         opts.custom_flags(0x0002_0000 | 0x0000_0800);
