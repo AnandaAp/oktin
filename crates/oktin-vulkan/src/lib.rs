@@ -735,15 +735,13 @@ mod runtime {
         fn record_dispatch(
             &self,
             device: &ash::Device,
-            dsl: vk::DescriptorSetLayout,
-            pl: vk::PipelineLayout,
-            pipe: vk::Pipeline,
+            pipe: &super::pipeline_table::CachedPipeline,
             bufs: &[(vk::Buffer, u64)],
             push_consts: &[u8],
             groups_x: u32,
         ) -> Result<(), VulkanError> {
             debug_assert!(bufs.len() <= 4);
-            let set_layouts = [dsl];
+            let set_layouts = [pipe.dsl];
             let ds_ai = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(self.desc_pool)
                 .set_layouts(&set_layouts);
@@ -768,18 +766,18 @@ mod runtime {
             }
             unsafe {
                 device.update_descriptor_sets(&writes[..bufs.len()], &[]);
-                device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+                device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
                 device.cmd_bind_descriptor_sets(
                     self.cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    pl,
+                    pipe.layout,
                     0,
                     &[dset],
                     &[],
                 );
                 device.cmd_push_constants(
                     self.cmd,
-                    pl,
+                    pipe.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     push_consts,
@@ -1391,7 +1389,20 @@ mod runtime {
                     "q4_g64_gemv requires in_dim multiple of 64, got {in_dim}"
                 )));
             }
-            Ok(range)
+            let out_u32 = u32::try_from(out_dim).map_err(|_| {
+                VulkanError::DriverError(format!("out_dim {out_dim} exceeds u32::MAX"))
+            })?;
+            let in_u32 = u32::try_from(in_dim).map_err(|_| {
+                VulkanError::DriverError(format!("in_dim {in_dim} exceeds u32::MAX"))
+            })?;
+            let groups_x = out_u32.div_ceil(Q4_GEMV_ROWS_PER_WG);
+            if groups_x > self.max_compute_work_group_count_x {
+                return Err(VulkanError::DriverError(format!(
+                    "q4_g64_gemv groups_x {groups_x} exceeds device maxComputeWorkGroupCount[0] {}",
+                    self.max_compute_work_group_count_x
+                )));
+            }
+            Ok((out_u32, in_u32, groups_x))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1475,20 +1486,6 @@ mod runtime {
                 self.device.unmap_memory(out_buf_mem);
                 Ok(out)
             }
-            let out_u32 = u32::try_from(out_dim).map_err(|_| {
-                VulkanError::DriverError(format!("out_dim {out_dim} exceeds u32::MAX"))
-            })?;
-            let in_u32 = u32::try_from(in_dim).map_err(|_| {
-                VulkanError::DriverError(format!("in_dim {in_dim} exceeds u32::MAX"))
-            })?;
-            let groups_x = out_u32.div_ceil(Q4_GEMV_ROWS_PER_WG);
-            if groups_x > self.max_compute_work_group_count_x {
-                return Err(VulkanError::DriverError(format!(
-                    "q4_g64_gemv groups_x {groups_x} exceeds device maxComputeWorkGroupCount[0] {}",
-                    self.max_compute_work_group_count_x
-                )));
-            }
-            Ok((out_u32, in_u32, groups_x))
         }
 
         pub fn q4_g64_gemv(
