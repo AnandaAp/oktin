@@ -441,7 +441,10 @@ fn q8_view(x: PreparedInputRef<'_>) -> oktin_kernels_cpu::Q8InputView<'_> {
     oktin_kernels_cpu::Q8InputView {
         q8_eo: x.q8_eo,
         q8_scales: x.q8_scales,
+        #[cfg(target_arch = "x86_64")]
         q8_bias: x.q8_bias,
+        #[cfg(target_arch = "aarch64")]
+        q8_bias: &[],
     }
 }
 
@@ -1708,9 +1711,9 @@ impl HostWeight {
                             // SAFETY: ARM64 dotprod, `m.tiled_4row`, alignment, and slice lengths verified.
                             unsafe {
                                 dot_q4_g64_aarch64_dotprod_4rows_tiled(
-                                    m,
+                                    q4_view(m),
                                     r0 + i,
-                                    xs[j].as_ref(),
+                                    q8_view(xs[j].as_ref()),
                                     &mut tmp4,
                                 )
                             };
