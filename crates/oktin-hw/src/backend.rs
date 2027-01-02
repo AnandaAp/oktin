@@ -112,11 +112,8 @@ impl UnifiedMemoryBudget {
 }
 
 /// Detects whether the current host uses a unified CPU/GPU physical memory pool
-/// (Apple Silicon macOS or NVIDIA Jetson Tegra SoCs).
+/// (Apple Silicon macOS, Android mobile SoCs, or NVIDIA Jetson Tegra SoCs).
 pub fn is_unified_memory_host() -> bool {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
         if let Ok(model) = std::fs::read_to_string("/proc/device-tree/model") {
@@ -125,16 +122,22 @@ pub fn is_unified_memory_host() -> bool {
                 return true;
             }
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(all(target_os = "macos", target_arch = "aarch64")) || cfg!(target_os = "android")
+    }
 }
 
-/// Preflight result for Vulkan 1.3 FP64-free compute availability (AMD, Intel Arc, lavapipe).
+/// Preflight result for Vulkan 1.3 FP64-free compute availability (AMD, Intel Arc, Mali, lavapipe).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanPreflight {
     pub available: bool,
     pub api_version: String,
     pub device_name: String,
+    pub driver_version: String,
+    pub is_integrated: bool,
     pub meets_vulkan_1_3: bool,
     pub fp64_free_ready: bool,
 }
@@ -144,50 +147,78 @@ impl VulkanPreflight {
     /// Scans all GPU entries and prefers a real hardware GPU over software rasterizers
     /// (`llvmpipe`, `lavapipe`, `swiftshader`) when multiple devices are reported.
     pub fn parse_vulkaninfo(summary: &str) -> Self {
-        let mut devices: Vec<(String, String)> = Vec::new();
-        let mut cur_api = String::new();
-        let mut cur_name = String::new();
-        let flush = |devices: &mut Vec<(String, String)>, api: &mut String, name: &mut String| {
-            if !api.is_empty() && !name.is_empty() {
-                devices.push((std::mem::take(api), std::mem::take(name)));
+        #[derive(Default, Clone)]
+        struct ParsedGpu {
+            api: String,
+            name: String,
+            driver_version: String,
+            is_integrated: bool,
+        }
+        let mut devices: Vec<ParsedGpu> = Vec::new();
+        let mut cur = ParsedGpu::default();
+        let flush = |devices: &mut Vec<ParsedGpu>, cur: &mut ParsedGpu| {
+            if !cur.api.is_empty() && !cur.name.is_empty() {
+                devices.push(std::mem::take(cur));
             } else {
-                api.clear();
-                name.clear();
+                *cur = ParsedGpu::default();
             }
         };
         for line in summary.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("GPU") && trimmed.ends_with(':') {
-                flush(&mut devices, &mut cur_api, &mut cur_name);
-            } else if cur_api.is_empty() && trimmed.starts_with("apiVersion") {
+                flush(&mut devices, &mut cur);
+            } else if cur.api.is_empty() && trimmed.starts_with("apiVersion") {
                 if let Some((_, val)) = trimmed.split_once('=') {
-                    cur_api = val.trim().to_string();
+                    cur.api = val.trim().to_string();
                 }
-            } else if cur_name.is_empty()
+            } else if cur.name.is_empty()
                 && trimmed.starts_with("deviceName")
                 && let Some((_, val)) = trimmed.split_once('=')
             {
-                cur_name = val.trim().to_string();
+                cur.name = val.trim().to_string();
+            } else if cur.driver_version.is_empty()
+                && trimmed.starts_with("driverVersion")
+                && let Some((_, val)) = trimmed.split_once('=')
+            {
+                let v = val.trim();
+                cur.driver_version = if let Some((before, rest)) = v.split_once('(') {
+                    let before = before.trim();
+                    if before.starts_with("0x") || before.starts_with("0X") {
+                        rest.split_once(')')
+                            .map(|(inside, _)| inside.trim().to_string())
+                            .unwrap_or_else(|| before.to_string())
+                    } else {
+                        before.to_string()
+                    }
+                } else {
+                    v.to_string()
+                };
+            } else if trimmed.starts_with("deviceType")
+                && let Some((_, val)) = trimmed.split_once('=')
+                && val.trim().contains("INTEGRATED_GPU")
+            {
+                cur.is_integrated = true;
             }
         }
-        flush(&mut devices, &mut cur_api, &mut cur_name);
+        flush(&mut devices, &mut cur);
 
         let is_software = |name: &str| {
             let l = name.to_ascii_lowercase();
             l.contains("llvmpipe") || l.contains("lavapipe") || l.contains("swiftshader")
         };
-        let (api_version, device_name) = devices
+        let picked = devices
             .iter()
-            .find(|(_, n)| !is_software(n))
+            .find(|g| !is_software(&g.name))
             .or_else(|| devices.first())
             .cloned()
             .unwrap_or_default();
 
-        let ver_token = api_version
+        let ver_token = picked
+            .api
             .split_once('(')
             .and_then(|(_, rest)| rest.split_once(')'))
             .map(|(inside, _)| inside)
-            .unwrap_or(&api_version);
+            .unwrap_or(&picked.api);
         let parts: Vec<u32> = ver_token
             .trim()
             .split('.')
@@ -195,11 +226,13 @@ impl VulkanPreflight {
             .filter_map(|p| p.parse::<u32>().ok())
             .collect();
         let meets_1_3 = parts.len() >= 2 && (parts[0], parts[1]) >= (1, 3);
-        let available = !device_name.is_empty() && !api_version.is_empty();
+        let available = !picked.name.is_empty() && !picked.api.is_empty();
         Self {
             available,
-            api_version,
-            device_name,
+            api_version: picked.api,
+            device_name: picked.name,
+            driver_version: picked.driver_version,
+            is_integrated: picked.is_integrated,
             meets_vulkan_1_3: meets_1_3,
             fp64_free_ready: available && meets_1_3,
         }
@@ -221,6 +254,8 @@ impl VulkanPreflight {
                     available: false,
                     api_version: String::new(),
                     device_name: String::new(),
+                    driver_version: String::new(),
+                    is_integrated: false,
                     meets_vulkan_1_3: false,
                     fp64_free_ready: false,
                 }
@@ -427,6 +462,20 @@ GPU1:
         let vk_hw = VulkanPreflight::parse_vulkaninfo(mixed);
         assert_eq!(vk_hw.device_name, "AMD Radeon RX 7900 XTX");
         assert!(vk_hw.fp64_free_ready);
+
+        let mali = "\
+GPU0:
+    apiVersion         = 1.3.219
+    driverVersion      = 38.1.0 (0x09804000)
+    deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+    deviceName         = Mali-G68
+";
+        let vk_mali = VulkanPreflight::parse_vulkaninfo(mali);
+        assert!(vk_mali.available);
+        assert!(vk_mali.fp64_free_ready);
+        assert!(vk_mali.is_integrated);
+        assert_eq!(vk_mali.device_name, "Mali-G68");
+        assert_eq!(vk_mali.driver_version, "38.1.0");
     }
 
     #[test]

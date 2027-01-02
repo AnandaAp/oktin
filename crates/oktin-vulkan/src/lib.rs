@@ -37,6 +37,111 @@ pub fn is_compiled() -> bool {
     cfg!(feature = "vulkan")
 }
 
+/// Lightweight physical device metadata probed directly via the Vulkan loader
+/// (without allocating compute queues or compiling shader pipelines).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VulkanDeviceSummary {
+    pub device_name: String,
+    pub api_version: String,
+    pub driver_version: String,
+    pub device_local_mb: u64,
+    pub is_integrated: bool,
+    pub is_unified_memory: bool,
+}
+
+#[cfg(feature = "vulkan")]
+pub fn probe_device_summary() -> Option<VulkanDeviceSummary> {
+    use ash::vk;
+    use std::ffi::CStr;
+
+    // SAFETY: dynamically loads the system Vulkan loader (libvulkan.so / libvulkan.so.1 / vulkan-1.dll).
+    let entry = unsafe { ash::Entry::load() }.ok()?;
+    let app_name = c"oktin";
+    let app_info = vk::ApplicationInfo::default()
+        .application_name(app_name)
+        .application_version(vk::make_api_version(0, 0, 1, 2))
+        .api_version(vk::API_VERSION_1_3);
+    let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+    let instance = unsafe { entry.create_instance(&create_info, None) }.ok()?;
+
+    let pdevs = unsafe { instance.enumerate_physical_devices() }.ok();
+    let mut best: Option<(u32, VulkanDeviceSummary)> = None;
+    if let Some(pdevs) = pdevs {
+        for pdev in pdevs {
+            let props = unsafe { instance.get_physical_device_properties(pdev) };
+            let qfams = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+            if !qfams
+                .iter()
+                .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            {
+                continue;
+            }
+            let score = match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+                vk::PhysicalDeviceType::OTHER => 1,
+                _ => 0,
+            };
+            if best.as_ref().is_some_and(|b| score <= b.0) {
+                continue;
+            }
+            let device_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .to_string();
+            let api_version = format!(
+                "{}.{}.{}",
+                vk::api_version_major(props.api_version),
+                vk::api_version_minor(props.api_version),
+                vk::api_version_patch(props.api_version),
+            );
+            let driver_version = format!(
+                "{}.{}.{}",
+                vk::api_version_major(props.driver_version),
+                vk::api_version_minor(props.driver_version),
+                vk::api_version_patch(props.driver_version),
+            );
+            let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
+            let heap_count =
+                (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
+            let device_local_bytes = mem_props.memory_heaps[..heap_count]
+                .iter()
+                .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|h| h.size)
+                .max()
+                .unwrap_or(0);
+            let type_count =
+                (mem_props.memory_type_count as usize).min(mem_props.memory_types.len());
+            let unified_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let is_integrated = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+            let is_unified_memory = is_integrated
+                || mem_props.memory_types[..type_count]
+                    .iter()
+                    .any(|t| t.property_flags.contains(unified_flags));
+            best = Some((
+                score,
+                VulkanDeviceSummary {
+                    device_name,
+                    api_version,
+                    driver_version,
+                    device_local_mb: device_local_bytes / (1024 * 1024),
+                    is_integrated,
+                    is_unified_memory,
+                },
+            ));
+        }
+    }
+    unsafe { instance.destroy_instance(None) };
+    best.map(|(_, s)| s)
+}
+
+#[cfg(not(feature = "vulkan"))]
+pub fn probe_device_summary() -> Option<VulkanDeviceSummary> {
+    None
+}
+
 #[cfg(feature = "vulkan")]
 mod runtime {
     use super::VulkanError;
@@ -1314,14 +1419,41 @@ mod tests {
             let mat = oktin_quant::quant::Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim)
                 .expect("Q4Matrix");
             let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.11).cos()).collect();
+            // Compare Vulkan FP32 Q4_G64 GEMV against exact FP32 dequant reference
+            // (`mat.matvec(&x)` quantizes activations to Q8 on ARM64 dotprod / x86 VNNI).
+            let groups = in_dim / 64;
+            let row_bytes = in_dim / 2;
+            let mut ref_y = vec![0.0f32; out_dim];
+            for (r, out) in ref_y.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for g in 0..groups {
+                    let sc = mat.scales[r * groups + g];
+                    let p_base = r * row_bytes + g * 32;
+                    let x_base = g * 64;
+                    let mut gsum = 0.0f32;
+                    for p in 0..32 {
+                        let b = mat.packed[p_base + p];
+                        let q0 = ((b & 0x0F) as i32 - 8) as f32;
+                        let q1 = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                        gsum += q0 * x[x_base + p * 2] + q1 * x[x_base + p * 2 + 1];
+                    }
+                    acc += gsum * sc;
+                }
+                *out = acc;
+            }
             let cpu_y = mat.matvec(&x);
             let gpu_y = dev
                 .q4_g64_gemv(&mat.packed, &mat.scales, &x, out_dim, in_dim)
                 .expect("vulkan q4_g64_gemv");
-            for (r, (&c, &g)) in cpu_y.iter().zip(gpu_y.iter()).enumerate() {
+            for (r, (&ref_v, &g)) in ref_y.iter().zip(gpu_y.iter()).enumerate() {
                 assert!(
-                    (c - g).abs() < 1e-3,
-                    "q4_g64_gemv row {r} mismatch: cpu={c} gpu={g}"
+                    (ref_v - g).abs() < 1e-3,
+                    "q4_g64_gemv row {r} FP32 mismatch: ref={ref_v} gpu={g}"
+                );
+                assert!(
+                    (cpu_y[r] - g).abs() < 2e-2,
+                    "q4_g64_gemv row {r} Q8 matvec mismatch: cpu={} gpu={g}",
+                    cpu_y[r]
                 );
             }
 

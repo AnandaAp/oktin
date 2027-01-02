@@ -16,6 +16,7 @@ pub(crate) fn cmd_doctor() {
     let cuda_compiled = cfg!(feature = "cuda");
 
     let vk = oktin_hw::backend::VulkanPreflight::detect();
+    let vk_summary = oktin_vulkan::probe_device_summary();
     if as_json {
         let cuda_arg = if gpu.available {
             Some((gpu.name.clone(), gpu.compute_cap.clone()))
@@ -33,6 +34,7 @@ pub(crate) fn cmd_doctor() {
                 profile: &profile,
                 gpu: &gpu,
                 vk: &vk,
+                vk_summary: vk_summary.as_ref(),
                 vram: &vram,
                 dev_profile: &dev_profile,
                 exec_plan: &exec_plan,
@@ -108,7 +110,11 @@ pub(crate) fn cmd_doctor() {
             &gpu.compute_cap
         )
     );
-    let unified = oktin_hw::backend::is_unified_memory_host();
+    let unified = oktin_hw::backend::is_unified_memory_host()
+        || (!gpu.available && vk.is_integrated)
+        || vk_summary
+            .as_ref()
+            .is_some_and(|s| s.is_unified_memory || s.is_integrated);
     if unified {
         let ub = oktin_hw::backend::UnifiedMemoryBudget::compute(
             true,
@@ -281,6 +287,7 @@ struct DoctorJsonContext<'a> {
     profile: &'a HardwareProfile,
     gpu: &'a CudaDeviceInfo,
     vk: &'a oktin_hw::backend::VulkanPreflight,
+    vk_summary: Option<&'a oktin_vulkan::VulkanDeviceSummary>,
     vram: &'a VramBudget,
     dev_profile: &'a oktin_hw::profile::OktinDeviceProfile,
     exec_plan: &'a oktin_hw::profile::ExecutionPlan,
@@ -294,6 +301,7 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         profile,
         gpu,
         vk,
+        vk_summary,
         vram,
         dev_profile,
         exec_plan,
@@ -307,23 +315,52 @@ fn format_doctor_json(ctx: &DoctorJsonContext<'_>) -> String {
         .map(|s| format!("\"{}\"", oktin_ipc::escape_json(s)))
         .collect();
     let all_gpus = CudaDeviceInfo::detect_all();
-    let fallback_vk_gpu = (!gpu.available && vk.available).then(|| CudaDeviceInfo {
-        device_id: 0,
-        available: true,
-        name: vk.device_name.clone(),
-        total_vram_mb: 0,
-        free_vram_mb: 0,
-        driver_version: String::new(),
-        compute_cap: format!("vulkan-{}", vk.api_version),
-        has_tensor_cores: false,
-        has_dp4a: false,
+    let fallback_vk_gpu = (!gpu.available && (vk.available || vk_summary.is_some())).then(|| {
+        let name = vk_summary
+            .map(|s| s.device_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| vk.device_name.clone());
+        let api_version = vk_summary
+            .map(|s| s.api_version.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| vk.api_version.clone());
+        let driver_version = if !vk.driver_version.is_empty() {
+            vk.driver_version.clone()
+        } else {
+            vk_summary
+                .map(|s| s.driver_version.clone())
+                .unwrap_or_default()
+        };
+        let total_vram_mb = vk_summary.map(|s| s.device_local_mb).unwrap_or(0);
+        let unified_vk = oktin_hw::backend::is_unified_memory_host()
+            || vk.is_integrated
+            || vk_summary.is_some_and(|s| s.is_unified_memory || s.is_integrated);
+        let free_vram_mb = if unified_vk && total_vram_mb > 0 {
+            profile.memory.available_mb.min(total_vram_mb)
+        } else {
+            0
+        };
+        CudaDeviceInfo {
+            device_id: 0,
+            available: true,
+            name,
+            total_vram_mb,
+            free_vram_mb,
+            driver_version,
+            compute_cap: format!("vulkan-{api_version}"),
+            has_tensor_cores: false,
+            has_dp4a: false,
+        }
     });
     let gpu = fallback_vk_gpu.as_ref().unwrap_or(gpu);
     let gpus_json: Vec<String> = if all_gpus.is_empty() && fallback_vk_gpu.is_some() {
         vec![format!(
-            "{{\"id\":0,\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"\",\"vram_total_mb\":0,\"vram_free_mb\":0,\"has_tensor_cores\":false,\"has_dp4a\":false}}",
+            "{{\"id\":0,\"name\":\"{}\",\"sm\":\"{}\",\"driver_version\":\"{}\",\"vram_total_mb\":{},\"vram_free_mb\":{},\"has_tensor_cores\":false,\"has_dp4a\":false}}",
             oktin_ipc::escape_json(&gpu.name),
             oktin_ipc::escape_json(&gpu.compute_cap),
+            oktin_ipc::escape_json(&gpu.driver_version),
+            gpu.total_vram_mb,
+            gpu.free_vram_mb,
         )]
     } else {
         all_gpus
@@ -424,10 +461,12 @@ mod tests {
         );
         let exec_plan = dev_profile.build_execution_plan(None);
         let vk = oktin_hw::backend::VulkanPreflight::detect();
+        let vk_summary = oktin_vulkan::probe_device_summary();
         let json = format_doctor_json(&DoctorJsonContext {
             profile: &profile,
             gpu: &gpu,
             vk: &vk,
+            vk_summary: vk_summary.as_ref(),
             vram: &vram,
             dev_profile: &dev_profile,
             exec_plan: &exec_plan,
@@ -445,6 +484,57 @@ mod tests {
         assert!(json.contains(
             "\"daemon\":{\"online\":false,\"socket\":\"/run/user/1000/oktin/oktin.sock\"}"
         ));
+    }
+
+    #[test]
+    fn doctor_json_populates_vulkan_driver_and_vram_metadata() {
+        let mut profile = HardwareProfile::detect();
+        profile.memory.available_mb = 3500;
+        let gpu = CudaDeviceInfo {
+            device_id: 0,
+            available: false,
+            name: String::new(),
+            total_vram_mb: 0,
+            free_vram_mb: 0,
+            driver_version: String::new(),
+            compute_cap: String::new(),
+            has_tensor_cores: false,
+            has_dp4a: false,
+        };
+        let vram = VramBudget::from_info(&gpu, 512);
+        let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(
+            oktin_hw::governor::GovernorMode::Auto,
+            None,
+        );
+        let exec_plan = dev_profile.build_execution_plan(None);
+        let vk = oktin_hw::backend::VulkanPreflight::parse_vulkaninfo(
+            "GPU0:\n  apiVersion = 1.3.219\n  driverVersion = 38.1.0 (0x09804000)\n  deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n  deviceName = Mali-G68\n",
+        );
+        let summary = oktin_vulkan::VulkanDeviceSummary {
+            device_name: "Mali-G68".to_string(),
+            api_version: "1.3.219".to_string(),
+            driver_version: "38.1.0".to_string(),
+            device_local_mb: 5862,
+            is_integrated: true,
+            is_unified_memory: true,
+        };
+        let json = format_doctor_json(&DoctorJsonContext {
+            profile: &profile,
+            gpu: &gpu,
+            vk: &vk,
+            vk_summary: Some(&summary),
+            vram: &vram,
+            dev_profile: &dev_profile,
+            exec_plan: &exec_plan,
+            models_installed: 0,
+            daemon_online: false,
+            sock: std::path::Path::new("/tmp/oktin.sock"),
+        });
+        assert!(json.contains("\"name\":\"Mali-G68\""));
+        assert!(json.contains("\"sm\":\"vulkan-1.3.219\""));
+        assert!(json.contains("\"driver_version\":\"38.1.0\""));
+        assert!(json.contains("\"vram_total_mb\":5862"));
+        assert!(json.contains("\"vram_free_mb\":3500"));
     }
 
     #[test]

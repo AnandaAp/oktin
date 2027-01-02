@@ -2,9 +2,9 @@
 //! and adaptive (`auto`) execution across laptops, desktops, servers, and ARM64 SBCs.
 
 use std::fmt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::path::Path;
 
 /// Live-switchable resource governance profile.
@@ -157,7 +157,7 @@ pub fn parse_psi_pressure(contents: &str) -> PsiSample {
 
 /// Reads Linux `/proc/pressure/memory` if available.
 pub fn read_psi_memory() -> PsiSample {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(text) = fs::read_to_string("/proc/pressure/memory") {
             return parse_psi_pressure(&text);
@@ -168,7 +168,7 @@ pub fn read_psi_memory() -> PsiSample {
 
 /// Reads Linux `/proc/pressure/cpu` if available.
 pub fn read_psi_cpu() -> PsiSample {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(text) = fs::read_to_string("/proc/pressure/cpu") {
             return parse_psi_pressure(&text);
@@ -188,7 +188,7 @@ pub fn parse_thermal_millic(raw: &str) -> Option<f32> {
 
 /// Reads the hottest valid temperature (°C) across `/sys/class/thermal/thermal_zone*/temp`.
 pub fn read_thermal_max_c() -> Option<f32> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let base = Path::new("/sys/class/thermal");
         let entries = fs::read_dir(base).ok()?;
@@ -207,7 +207,7 @@ pub fn read_thermal_max_c() -> Option<f32> {
         }
         hottest
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     None
 }
 
@@ -221,7 +221,7 @@ pub struct CoreTopology {
 
 /// Detects big/LITTLE or P/E topology using Linux `cpu_capacity` sysfs entries when present.
 pub fn detect_core_topology(logical_cores: usize) -> CoreTopology {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let base = Path::new("/sys/devices/system/cpu");
         let mut caps: Vec<u64> = Vec::new();
@@ -365,7 +365,7 @@ fn is_host_idle_and_cool(psi_mem: PsiSample, psi_cpu: PsiSample, thermal_c: Opti
 }
 
 /// Target POSIX `nice` value for the given governor mode and contention state.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn target_nice(mode: GovernorMode, pressured: bool) -> i32 {
     match mode {
         GovernorMode::Shared => 5,
@@ -507,10 +507,10 @@ pub fn apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) {
 
 /// Applies OS-native scheduling priority / QoS and returns `true` when the OS accepted the change.
 pub fn try_apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) -> bool {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let soften = matches!(mode, GovernorMode::Shared) || (mode == GovernorMode::Auto && pressured);
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         unsafe extern "C" {
             fn setpriority(which: i32, who: u32, prio: i32) -> i32;
@@ -587,7 +587,12 @@ pub fn try_apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) -> bo
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         let _ = soften;
         true
