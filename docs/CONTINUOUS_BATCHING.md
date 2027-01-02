@@ -41,7 +41,7 @@ The daemon tokenizes the formatted prompt before admission. An explicit `max_tok
 
 ## Supported paths
 
-Use a resident causal text model. CPU uses BF16 KV pages. Full GPU execution supports BF16, Q8 and K8V4 cache layouts with even head dimensions up to 256. CUDA hybrid offload, speculative decoding, linear attention, CPU Turbo KV and strict-mode CPU MoE are unsupported in this path. Pages are private to each request. Cross-request prefix reuse and CUDA Graph replay are disabled for packed steps. Dedicated JSON workers such as `oktin-owl` keep their own execution paths. Use a separate daemon for non-generation workloads or image requests.
+Use a resident causal text model. CPU uses BF16 KV pages. Full GPU execution supports BF16, Q8 and K8V4 cache layouts with even head dimensions up to 256. CUDA hybrid offload, speculative decoding, linear attention, CPU Turbo KV and strict-mode CPU MoE are unsupported in this path. Pages are private to each request. Optional [SSD snapshots](PREFIX_SNAPSHOTS.md) restore exact prefixes into fresh pages. Without that opt-in there is no cross-request prefix reuse. CUDA Graph replay remains disabled for packed steps. Dedicated JSON workers such as `oktin-owl` keep their own execution paths. Use a separate daemon for non-generation workloads or image requests.
 
 ## Dedicated workers
 

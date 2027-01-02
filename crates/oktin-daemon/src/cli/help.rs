@@ -59,6 +59,9 @@ pub fn print_command_help(cmd: &str) -> bool {
                --max-num-seqs <n>     Continuous batching, limit live sequences (default: 1)\n\
                --max-model-len <n>    Paged context per request, prompt + output (alias: --ctx)\n\
                --max-num-batched-tokens <n>  Mixed step budget, at least max-num-seqs (default: 256 or more)\n\
+               --kv-cache-ssd <dir>   Save KV prefixes (build with --features kv-ssd)\n\
+               --kv-cache-ssd-mib <n> Total disk limit in MiB (default 8192)\n\
+               --kv-cache-scope <id>  Private single-tenant deployment ID, required for SSD\n\
                --kv-cache-tokens <n>  Shared pool in tokens (default: one rounded context per sequence)\n\
                --block-size <n>       Tokens per physical KV block (default: 16)\n\
                --max-queue-depth <n>  Waiting requests (default: 32)\n\

@@ -418,6 +418,7 @@ pub struct DaemonState {
     pub continuous_scheduler: Mutex<oktin_scheduler::continuous::ContinuousScheduler>,
     pub next_seq_id: AtomicU64,
     pub model_context: AtomicUsize,
+    pub snapshots: std::sync::OnceLock<oktin_backend::PrefixSnapshots>,
     pub batching: std::sync::OnceLock<batching::BatchService>,
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
@@ -500,6 +501,7 @@ impl DaemonState {
                 ),
             ),
             next_seq_id: AtomicU64::new(1),
+            snapshots: std::sync::OnceLock::new(),
             batching: std::sync::OnceLock::new(),
             model_context: AtomicUsize::new(0),
             profiles: Mutex::new(profile_registry),
@@ -543,6 +545,12 @@ impl DaemonState {
     }
 
     pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
+        if !ResidentPrefixBridge::is_enabled(&zdr) || !zdr.allow_kv_spill {
+            self.snapshots.take();
+            if let Some(service) = self.batching.get() {
+                service.revoke_snapshots();
+            }
+        }
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
         }

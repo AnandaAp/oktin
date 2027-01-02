@@ -787,10 +787,18 @@ pub(crate) fn dispatch_request(
                 {
                     let mut output_tokens: usize = 0;
                     let mut cancelled = false;
-                    // Reset backend KV state per request for ZDR isolation and clean seq_pos.
-                    be.trim();
-                    match be.prefill(token_ids) {
-                        Ok(mut logits) => {
+                    let prefill = if cfg!(feature = "kv-ssd")
+                        && state.zdr.allow_kv_spill
+                        && ResidentPrefixBridge::is_enabled(&state.zdr)
+                        && let Some(cache) = state.snapshots.get()
+                    {
+                        cache.prefill(be.as_mut(), token_ids)
+                    } else {
+                        be.trim();
+                        be.prefill(token_ids).map(|logits| (logits, 0))
+                    };
+                    match prefill {
+                        Ok((mut logits, cached)) => {
                             let ttft_ms = started.elapsed().as_millis() as u64;
                             let max_new = effective_max_tokens;
                             let mut pos = token_ids.len();
@@ -841,7 +849,7 @@ pub(crate) fn dispatch_request(
                                         &req.id,
                                         TokenUsage {
                                             prompt_tokens: token_ids.len() as u64,
-                                            cached_tokens: 0,
+                                            cached_tokens: cached as u64,
                                             output_tokens: output_tokens as u64,
                                             ttft_ms,
                                         },

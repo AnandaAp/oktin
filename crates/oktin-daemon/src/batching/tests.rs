@@ -6,6 +6,20 @@ struct Probe {
     cleared: Vec<usize>,
     fail: bool,
 }
+impl KvTransfer for Probe {
+    fn kv_layout(&self) -> Result<String, String> {
+        Ok("probe-u32".into())
+    }
+    fn kv_block_bytes(&self, block: usize) -> Result<usize, String> {
+        Ok(block * 4)
+    }
+    fn export_kv(&mut self, _: usize, _: &[usize]) -> Result<Vec<u8>, String> {
+        unreachable!()
+    }
+    fn import_kv(&mut self, _: usize, _: &[usize], _: &[u8]) -> Result<(), String> {
+        unreachable!()
+    }
+}
 impl PagedBackend for Probe {
     fn prepare_paged(&mut self, _: usize, _: usize) -> Result<(), String> {
         Ok(())
@@ -272,7 +286,8 @@ fn independent_rng_matches_solo_and_eos_is_not_emitted() {
 
 #[test]
 fn owner_wakes_when_idle_for_trim_and_new_requests() {
-    let service = BatchService::start(config(), Probe::default(), |_| [10, 20, 30, 40]).unwrap();
+    let service =
+        BatchService::start(config(), Probe::default(), |_| [10, 20, 30, 40], None).unwrap();
 
     assert_eq!(*service.request_trim().wait(), 777);
     assert_eq!(service.memory(), [10, 20, 30, 40]);
@@ -392,4 +407,37 @@ fn losing_the_owner_rejects_new_work_and_flushes_waiters() {
             )
             .is_err()
     );
+}
+
+#[test]
+#[cfg(feature = "kv-ssd")]
+fn revoking_persistence_stops_publication_before_returning() {
+    use oktin_protocol::{ZdrMode, ZdrPolicy};
+    let dir = std::env::temp_dir().join(format!(
+        "oktin-revoke-{}-{}",
+        std::process::id(),
+        oktin_kv::process_boot_nonce()
+    ));
+    let options = SnapshotConfig {
+        directory: dir.clone(),
+        scope: "test".into(),
+        fingerprint: [1; 32],
+        quota_bytes: 1 << 20,
+    };
+    let standard = ZdrPolicy::from_flags(ZdrMode::Standard, true, false, true, false, false);
+    let svc = BatchService::start(
+        config(),
+        Probe::default(),
+        |_| [0; 4],
+        Some((&options, standard)),
+    )
+    .unwrap();
+    svc.revoke_snapshots();
+    assert_eq!(collect(submit(&svc, &[1, 2, 3], 1)), vec![4]);
+    assert!(
+        std::fs::read_dir(dir.join("oktin-ssd-v1"))
+            .unwrap()
+            .all(|e| e.unwrap().path().extension().is_none())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
