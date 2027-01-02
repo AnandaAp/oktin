@@ -141,6 +141,8 @@ impl Drop for Stream {
 struct Job {
     tokens: Vec<u32>,
     prompt_len: usize,
+    scope: Option<u64>,
+    follow: Option<(Arc<AtomicBool>, usize)>,
     cfg: SamplingConfig,
     rng: u64,
     eos: Option<u32>,
@@ -243,12 +245,24 @@ impl BatchService {
         Ok(service)
     }
 
-    pub(crate) fn submit(
+    #[cfg(test)]
+    fn submit(
         &self,
         prompt: &[u32],
         cfg: SamplingConfig,
         eos: Option<u32>,
         cancel: Arc<AtomicBool>,
+    ) -> Result<Stream, (&'static str, String)> {
+        self.submit_scoped(prompt, cfg, eos, cancel, None)
+    }
+
+    pub(crate) fn submit_scoped(
+        &self,
+        prompt: &[u32],
+        cfg: SamplingConfig,
+        eos: Option<u32>,
+        cancel: Arc<AtomicBool>,
+        scope: Option<u64>,
     ) -> Result<Stream, (&'static str, String)> {
         let limit = self.config.max_model_len;
         if prompt.is_empty()
@@ -274,6 +288,8 @@ impl BatchService {
         queue.pending.push_back(Job {
             tokens: history,
             prompt_len: prompt.len(),
+            scope,
+            follow: None,
             cfg,
             rng: cfg.seed,
             eos,
