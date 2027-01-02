@@ -1610,10 +1610,11 @@ fn stream_prompt(
                             client_decode_ms,
                             delta_chunks,
                         ) {
+                            let rule = "─".repeat(summary.chars().count());
                             if should_dim_stderr() {
-                                eprintln!("\n\x1b[2m{summary}\x1b[0m");
+                                eprintln!("\n\x1b[2m{rule}\n{summary}\n{rule}\x1b[0m");
                             } else {
-                                eprintln!("\n{summary}");
+                                eprintln!("\n{rule}\n{summary}\n{rule}");
                             }
                         }
                     }
