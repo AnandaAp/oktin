@@ -563,10 +563,7 @@ fn run_gate_up_single_fused(
     });
 }
 
-#[inline(always)]
-fn bf16_bits_to_f32(b: u16) -> f32 {
-    f32::from_bits((b as u32) << 16)
-}
+use oktin_kernels_cpu::bf16_to_f32;
 
 /// Zero-cost proof that the current CPU supports AVX2+FMA (only constructible via `avx2_fma_token()`).
 #[derive(Clone, Copy)]
@@ -587,17 +584,14 @@ fn avx2_fma_token() -> Option<Avx2FmaToken> {
 /// Scalar `sum(q[i] * bf16(k[i]))` reference / fallback.
 #[inline]
 fn bf16_dot_scalar(q: &[f32], k: &[u16]) -> f32 {
-    q.iter()
-        .zip(k)
-        .map(|(&a, &b)| a * bf16_bits_to_f32(b))
-        .sum()
+    q.iter().zip(k).map(|(&a, &b)| a * bf16_to_f32(b)).sum()
 }
 
 /// Scalar `o[i] = o[i] * corr + w * bf16(v[i])` reference / fallback.
 #[inline]
 fn bf16_axpy_scalar(o: &mut [f32], corr: f32, w: f32, v: &[u16]) {
     for (x, &b) in o.iter_mut().zip(v) {
-        *x = *x * corr + w * bf16_bits_to_f32(b);
+        *x = *x * corr + w * bf16_to_f32(b);
     }
 }
 
@@ -2697,7 +2691,11 @@ impl CpuLayer {
                 let hit = cache.get(&name).and_then(|(od, id, q4, scales)| {
                     if od == e.shape[0] && id == e.shape[1] {
                         if HostWeight::use_q4_tiled4() {
-                            Q4Matrix::from_raw_bf16_scales_tiled4(q4, scales, od, id)
+                            if selected_cpu_tier() == CpuSimdTier::Avx512Vnni16Row && od >= 16 {
+                                Q4Matrix::from_raw_bf16_scales_tiled16(q4, scales, od, id)
+                            } else {
+                                Q4Matrix::from_raw_bf16_scales_tiled4(q4, scales, od, id)
+                            }
                         } else {
                             Q4Matrix::from_raw_bf16_scales(q4, scales, od, id)
                         }
@@ -2742,7 +2740,7 @@ impl CpuLayer {
                 });
                 local_timings.borrow_mut().cache_write += t_cw.elapsed();
             }
-            w.repack_q4_4row_tiles();
+            w.repack_q4_auto_tiles();
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             Ok(w)
         };
@@ -3038,9 +3036,9 @@ impl CpuLayer {
             let mut qw = HostWeight::from_bf16_with_tier(q_slice, qd, hidden, q_t)?;
             let mut kw = HostWeight::from_bf16_with_tier(k_slice, kvd, hidden, k_t)?;
             let mut vw = HostWeight::from_bf16_with_tier(v_slice, kvd, hidden, v_t)?;
-            qw.repack_q4_4row_tiles();
-            kw.repack_q4_4row_tiles();
-            vw.repack_q4_4row_tiles();
+            qw.repack_q4_auto_tiles();
+            kw.repack_q4_auto_tiles();
+            vw.repack_q4_auto_tiles();
             local_timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (qw, qb, kw, kb, vw, vb)
@@ -3117,8 +3115,8 @@ impl CpuLayer {
             let t_q = std::time::Instant::now();
             let mut gw = HostWeight::from_bf16_with_tier(&bf16[..mid], id, in_dim, gt)?;
             let mut uw = HostWeight::from_bf16_with_tier(&bf16[mid..total_b], id, in_dim, ut)?;
-            gw.repack_q4_4row_tiles();
-            uw.repack_q4_4row_tiles();
+            gw.repack_q4_auto_tiles();
+            uw.repack_q4_auto_tiles();
             local_timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(&name, AdviceHint::DontNeed);
             (gw, uw, weight("mlp.down_proj.weight")?, None)
@@ -3939,33 +3937,45 @@ impl CpuLayer {
                     .collect(),
                 strict_paged,
             );
-            let mut gate = SensitiveF32::new(vec![0.0f32; t * id], strict_paged);
-            let mut up = SensitiveF32::new(vec![0.0f32; t * id], strict_paged);
+            let mut gate = std::mem::take(&mut scratch.gate);
+            gate.resize(t * id, 0.0);
+            let mut up = std::mem::take(&mut scratch.up);
+            up.resize(t * id, 0.0);
             self.gate_w.matmul(&post, &mut gate);
             self.up_w.matmul(&post, &mut up);
+            if !use_gelu {
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma() {
+                    // SAFETY: AVX2+FMA availability verified at runtime and slices have length `t * id`.
+                    unsafe { silu_mul_inplace_avx2(&mut up[..t * id], &gate[..t * id]) };
+                } else {
+                    for (u, &g) in up[..t * id].iter_mut().zip(&gate[..t * id]) {
+                        *u *= g / (1.0 + (-g).exp());
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                for (u, &g) in up[..t * id].iter_mut().zip(&gate[..t * id]) {
+                    *u *= g / (1.0 + (-g).exp());
+                }
+            } else {
+                for (u, &g) in up[..t * id].iter_mut().zip(&gate[..t * id]) {
+                    *u *= gelu_tanh(g);
+                }
+            }
             let act = SensitiveInputs::new(
-                gate.chunks_exact(id)
-                    .zip(up.chunks_exact(id))
-                    .map(|(g, u)| {
-                        PreparedInput::new_for(
-                            g.iter()
-                                .zip(u)
-                                .map(|(&g, &u)| {
-                                    let a = if use_gelu {
-                                        gelu_tanh(g)
-                                    } else {
-                                        g / (1.0 + (-g).exp())
-                                    };
-                                    a * u
-                                })
-                                .collect(),
-                            need_down_prep,
-                        )
-                    })
+                up[..t * id]
+                    .chunks_exact(id)
+                    .map(|u| PreparedInput::new_for(u.to_vec(), need_down_prep))
                     .collect(),
                 strict_paged,
             );
             self.down_w.matmul(&act, &mut proj);
+            if strict_paged {
+                oktin_protocol::zeroize_f32(&mut gate);
+                oktin_protocol::zeroize_f32(&mut up);
+            }
+            scratch.gate = gate;
+            scratch.up = up;
         }
         if let Some(ref pfn) = self.post_ffn_norm {
             for row in proj.chunks_exact_mut(h) {
@@ -4159,6 +4169,8 @@ pub struct CpuDecodeScratch {
     attn: Vec<f32>,
     proj: Vec<f32>,
     fused: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
     pub(crate) hidden_buf: Vec<f32>,
     pub(crate) normed_buf: Vec<f32>,
     pub(crate) prep: PreparedScratch,
@@ -4203,6 +4215,8 @@ impl CpuDecodeScratch {
             &mut self.attn,
             &mut self.proj,
             &mut self.fused,
+            &mut self.gate,
+            &mut self.up,
             &mut self.hidden_buf,
             &mut self.normed_buf,
         ] {
@@ -4222,6 +4236,8 @@ impl CpuDecodeScratch {
             + self.attn.capacity()
             + self.proj.capacity()
             + self.fused.capacity()
+            + self.gate.capacity()
+            + self.up.capacity()
             + self.hidden_buf.capacity()
             + self.normed_buf.capacity()
             + self.seen_buf.capacity())
@@ -4281,11 +4297,7 @@ mod v014_arch_tests {
         ] {
             let q: Vec<f32> = (0..n).map(|_| next()).collect();
             let kb: Vec<u16> = (0..n).map(|_| (next().to_bits() >> 16) as u16).collect();
-            let scalar: f32 = q
-                .iter()
-                .zip(&kb)
-                .map(|(&a, &b)| a * bf16_bits_to_f32(b))
-                .sum();
+            let scalar: f32 = q.iter().zip(&kb).map(|(&a, &b)| a * bf16_to_f32(b)).sum();
             // SAFETY: AVX2+FMA checked above.
             let got = unsafe { bf16_dot_f32_avx2(&q, &kb) };
             assert!(
@@ -4298,7 +4310,7 @@ mod v014_arch_tests {
             let expect: Vec<f32> = o
                 .iter()
                 .zip(&kb)
-                .map(|(&x, &b)| x * corr + w * bf16_bits_to_f32(b))
+                .map(|(&x, &b)| x * corr + w * bf16_to_f32(b))
                 .collect();
             // SAFETY: AVX2+FMA checked above.
             unsafe { bf16_scale_axpy_avx2(&mut o, corr, w, &kb) };
