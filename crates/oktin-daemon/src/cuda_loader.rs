@@ -341,14 +341,29 @@ pub fn load_resident_cuda_with_options_and_label(
                     "vram_insufficient_for_resident_qwen4: free={free_mb} MiB < required={required_mb} MiB + 1024 MiB margin"
                 ));
             }
-            // Fail fast before falling through to the dense self_attn/model.norm loader below.
-            // Keep a direct reference to the 3D BF16 expert quantization helper for GPU wiring.
-            let _qwen4_3d_quant_fn: fn(&[u8], usize, usize, usize) -> Option<(Vec<u8>, Vec<u8>)> =
-                oktin_quant::quant::quantize_bf16_3d_flattened_bf16scale;
-            return Err(
-            "qwen4_cuda_resident_loader_unwired: hybrid VRAM admission passed, but full ResidentCudaEngine Qwen4-MoE forward-path wiring requires CUDA host verification"
-                .to_string(),
-        );
+            return load_qwen4_moe_resident(
+                &loader,
+                entries,
+                &meta,
+                kv_quant,
+                max_seq,
+                n_layers,
+                num_full,
+                num_gdn,
+                full_head_dim,
+                gdn_k_heads,
+                gdn_v_heads,
+                gdn_k_dim,
+                gdn_v_dim,
+                gdn_conv_dim,
+                gdn_conv_kernel,
+                indexer_head_dim,
+                indexer_compress_ratio,
+                hc_count,
+                ple_conv_kernel,
+                QWEN4_PLE_CONV_DILATION,
+                t_load_start,
+            );
         }
         #[cfg(not(feature = "qwen4-cuda"))]
         {
@@ -1071,6 +1086,477 @@ pub fn load_resident_cuda_with_options_and_label(
         "cuda_load_timings",
         "{}",
         timings.into_inner().format_summary(t_load_start.elapsed())
+    );
+    Ok(engine)
+}
+
+#[cfg(feature = "qwen4-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn load_qwen4_moe_resident(
+    loader: &oktin_loader::ShardedSafeTensorsLoader,
+    entries: &[oktin_loader::TensorEntry],
+    meta: &oktin_loader::ModelMetadata,
+    kv_quant: oktin_protocol::KvMode,
+    max_seq: usize,
+    n_layers: usize,
+    num_full: usize,
+    num_gdn: usize,
+    full_head_dim: usize,
+    gdn_k_heads: usize,
+    gdn_v_heads: usize,
+    gdn_k_dim: usize,
+    gdn_v_dim: usize,
+    gdn_conv_dim: usize,
+    gdn_conv_kernel: usize,
+    indexer_head_dim: usize,
+    indexer_compress_ratio: usize,
+    hc_count: usize,
+    ple_conv_kernel: usize,
+    ple_conv_dilation: usize,
+    t_load_start: std::time::Instant,
+) -> Result<ResidentCudaEngine, String> {
+    use oktin_cuda::resident::{
+        AttnBlockCuda, FfnBlockCuda, FullAttnKvPool, GdnStatePool, HyperConnCuda, PleConvStateCuda,
+        PleCuda, QsaIndexerCuda, Qwen4HybridStateCuda, Qwen4MoeLayerCuda, Qwen4ScratchCuda,
+    };
+
+    let find_entry = |name: &str| -> Option<&oktin_loader::TensorEntry> {
+        entries.iter().find(|e| e.name == name)
+    };
+    let read_bf16 = |name: &str| -> Result<(Vec<usize>, Vec<u8>), String> {
+        let e = find_entry(name).ok_or_else(|| format!("missing qwen4 tensor: {name}"))?;
+        let raw = loader
+            .weights_slice(&e.name)
+            .map_err(|err| format!("read {}: {err}", e.name))?;
+        let bf16 = to_bf16_bytes(&e.name, e.dtype, raw)?;
+        let out = bf16.into_owned();
+        let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
+        Ok((e.shape.clone(), out))
+    };
+    let read_f32_buf = |name: &str| -> Result<DeviceBuf, String> {
+        let e = find_entry(name).ok_or_else(|| format!("missing qwen4 tensor: {name}"))?;
+        let raw = loader
+            .weights_slice(&e.name)
+            .map_err(|err| format!("read {}: {err}", e.name))?;
+        let f32_bytes: Vec<u8> = match e.dtype {
+            TensorDtype::F32 => raw.to_vec(),
+            TensorDtype::BF16 => {
+                if !raw.len().is_multiple_of(2) {
+                    return Err(format!("tensor '{name}' has odd BF16 byte length"));
+                }
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for c in raw.as_chunks::<2>().0 {
+                    let bits = (u16::from_le_bytes([c[0], c[1]]) as u32) << 16;
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+                out
+            }
+            TensorDtype::F16 => {
+                if !raw.len().is_multiple_of(2) {
+                    return Err(format!("tensor '{name}' has odd F16 byte length"));
+                }
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for c in raw.as_chunks::<2>().0 {
+                    let f = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                out
+            }
+            other => {
+                return Err(format!(
+                    "unsupported dtype {other:?} for f32 qwen4 tensor '{name}'"
+                ));
+            }
+        };
+        let _ = loader.advise_tensor(&e.name, AdviceHint::DontNeed);
+        DeviceBuf::upload_bytes(&f32_bytes).map_err(|err| format!("upload {name}: {err}"))
+    };
+    let upload_bf16_weight = |name: &str| -> Result<DeviceWeight, String> {
+        let (_shape, bf16) = read_bf16(name)?;
+        DeviceWeight::upload_bf16(&bf16).map_err(|err| format!("upload {name}: {err}"))
+    };
+    let upload_q4_bf16scale = |name: &str| -> Result<(usize, usize, DeviceBuf, DeviceBuf), String> {
+        let (shape, bf16) = read_bf16(name)?;
+        if shape.len() != 2 {
+            return Err(format!("expected 2D tensor for '{name}', got {:?}", shape));
+        }
+        let (out_dim, in_dim) = (shape[0], shape[1]);
+        let (q4, scales) =
+            oktin_quant::quant::quantize_bf16_3d_flattened_bf16scale(&bf16, 1, out_dim, in_dim)
+                .ok_or_else(|| {
+                    format!("failed to quantize 2D tensor '{name}' [{out_dim}, {in_dim}] to Q4_G64")
+                })?;
+        let d_q4 =
+            DeviceBuf::upload_bytes(&q4).map_err(|err| format!("upload {name} q4: {err}"))?;
+        let d_s =
+            DeviceBuf::upload_bytes(&scales).map_err(|err| format!("upload {name} s: {err}"))?;
+        Ok((out_dim, in_dim, d_q4, d_s))
+    };
+    let upload_q4_weight = |name: &str| -> Result<DeviceWeight, String> {
+        let (shape, bf16) = read_bf16(name)?;
+        if shape.len() == 2 && shape[1].is_multiple_of(64) {
+            if let Some((q4, scales)) = oktin_quant::quant::quantize_bf16_3d_flattened_bf16scale(
+                &bf16, 1, shape[0], shape[1],
+            ) {
+                return DeviceWeight::upload_q4_raw(&q4, &scales)
+                    .map_err(|err| format!("upload {name} q4: {err}"));
+            }
+        }
+        DeviceWeight::upload_bf16(&bf16).map_err(|err| format!("upload {name} bf16: {err}"))
+    };
+    let hidden = meta.hidden_size.max(1) as usize;
+    let load_hc = |prefix: &str, require_inject: bool| -> Result<HyperConnCuda, String> {
+        let hc_norm = read_f32_buf(&format!("{prefix}.hc_norm.weight"))?;
+        let (lowrank, _in_d, mix_down_q4, mix_down_s) =
+            upload_q4_bf16scale(&format!("{prefix}.input_mix_weight_down.weight"))?;
+        let (_out_d, _lr, mix_up_q4, mix_up_s) =
+            upload_q4_bf16scale(&format!("{prefix}.input_mix_weight_up.weight"))?;
+        let inj_name = format!("{prefix}.block_inject_weight.weight");
+        let (inject_q4, inject_s) = if require_inject || find_entry(&inj_name).is_some() {
+            let (_io, _ii, q4, s) = upload_q4_bf16scale(&inj_name)?;
+            (Some(q4), Some(s))
+        } else {
+            (None, None)
+        };
+        Ok(HyperConnCuda {
+            hc_count,
+            hidden,
+            lowrank,
+            hc_norm,
+            mix_down_q4,
+            mix_down_s,
+            mix_up_q4,
+            mix_up_s,
+            inject_q4,
+            inject_s,
+        })
+    };
+
+    let embed_w = upload_bf16_weight("model.embed_tokens.weight")?;
+    let lm_head_w = if find_entry("lm_head.weight").is_some() {
+        Some(upload_bf16_weight("lm_head.weight")?)
+    } else {
+        None
+    };
+    let final_hc = load_hc("model.hyper_connection_mixer", false)?;
+    // Placeholder 1D norm buffer for ResidentCudaEngine::new_with_kv_quant; Qwen4 forward uses final_hc.
+    let final_norm_w = DeviceBuf::alloc(hidden * 4)
+        .map_err(|err| format!("alloc final_norm placeholder: {err}"))?;
+
+    let mut qwen4_layers = Vec::with_capacity(n_layers);
+    let mut full_layer_to_slot = Vec::with_capacity(n_layers);
+    let mut gdn_layer_to_slot = Vec::with_capacity(n_layers);
+    let mut full_slots = 0usize;
+    let mut gdn_slots = 0usize;
+    let mut detected_num_experts = meta.num_experts.unwrap_or(0) as usize;
+    let mut detected_moe_inter = meta.moe_intermediate_size.unwrap_or(0) as usize;
+    let mut detected_shared_inter = 0usize;
+    let mut detected_idx_heads = if meta.indexer_n_heads > 0 {
+        meta.indexer_n_heads
+    } else {
+        4
+    };
+    let mut detected_idx_budget = meta.indexer_budget;
+    let mut has_ple = false;
+
+    for l in 0..n_layers {
+        let base = format!("model.layers.{l}");
+        let hc_pre_attn = load_hc(&format!("{base}.attn_hyper_connection"), true)?;
+        let hc_pre_ffn = load_hc(&format!("{base}.mlp_hyper_connection"), true)?;
+
+        let qkv_gdn_name = format!("{base}.linear_attn.in_proj_qkv.weight");
+        let attn = if find_entry(&qkv_gdn_name).is_some() {
+            gdn_layer_to_slot.push(Some(gdn_slots));
+            full_layer_to_slot.push(None);
+            gdn_slots += 1;
+            let conv_b_name = format!("{base}.linear_attn.conv1d.bias");
+            let conv_b = if find_entry(&conv_b_name).is_some() {
+                Some(read_f32_buf(&conv_b_name)?)
+            } else {
+                None
+            };
+            AttnBlockCuda::LinearGdn {
+                in_proj_qkv: upload_q4_weight(&qkv_gdn_name)?,
+                in_proj_z: upload_q4_weight(&format!("{base}.linear_attn.in_proj_z.weight"))?,
+                in_proj_a: upload_bf16_weight(&format!("{base}.linear_attn.in_proj_a.weight"))?,
+                in_proj_b: upload_bf16_weight(&format!("{base}.linear_attn.in_proj_b.weight"))?,
+                out_proj: upload_q4_weight(&format!("{base}.linear_attn.out_proj.weight"))?,
+                conv_w: read_f32_buf(&format!("{base}.linear_attn.conv1d.weight"))?,
+                conv_b,
+                a_log: read_f32_buf(&format!("{base}.linear_attn.A_log"))?,
+                dt_bias: read_f32_buf(&format!("{base}.linear_attn.dt_bias"))?,
+                norm_w: read_f32_buf(&format!("{base}.linear_attn.norm.weight"))?,
+                num_heads: gdn_v_heads,
+                head_dim: gdn_v_dim.max(gdn_k_dim),
+                conv_dim: gdn_conv_dim,
+                conv_kernel_size: gdn_conv_kernel,
+            }
+        } else {
+            full_layer_to_slot.push(Some(full_slots));
+            gdn_layer_to_slot.push(None);
+            full_slots += 1;
+            let q_norm_name = format!("{base}.self_attn.q_norm.weight");
+            let k_norm_name = format!("{base}.self_attn.k_norm.weight");
+            let q_norm = if find_entry(&q_norm_name).is_some() {
+                Some(read_f32_buf(&q_norm_name)?)
+            } else {
+                None
+            };
+            let k_norm = if find_entry(&k_norm_name).is_some() {
+                Some(read_f32_buf(&k_norm_name)?)
+            } else {
+                None
+            };
+            let idx_proj_name = format!("{base}.self_attn.indexer.index_qk_proj.weight");
+            let qsa_indexer = if find_entry(&idx_proj_name).is_some() {
+                let q_ln = read_f32_buf(&format!("{base}.self_attn.indexer.q_layernorm.weight"))?;
+                let k_ln = read_f32_buf(&format!("{base}.self_attn.indexer.k_layernorm.weight"))?;
+                let n_h = if meta.indexer_n_heads > 0 {
+                    meta.indexer_n_heads
+                } else {
+                    4
+                };
+                detected_idx_heads = n_h;
+                detected_idx_budget = meta.indexer_budget;
+                Some(QsaIndexerCuda {
+                    n_heads: n_h,
+                    head_dim: indexer_head_dim,
+                    compress_ratio: indexer_compress_ratio,
+                    budget_blocks: meta.indexer_budget,
+                    index_qk_proj: upload_q4_weight(&idx_proj_name)?,
+                    q_norm_w: q_ln,
+                    k_norm_w: k_ln,
+                })
+            } else {
+                None
+            };
+            AttnBlockCuda::FullAttn {
+                q_w: upload_q4_weight(&format!("{base}.self_attn.q_proj.weight"))?,
+                k_w: upload_q4_weight(&format!("{base}.self_attn.k_proj.weight"))?,
+                v_w: upload_q4_weight(&format!("{base}.self_attn.v_proj.weight"))?,
+                o_w: upload_q4_weight(&format!("{base}.self_attn.o_proj.weight"))?,
+                q_norm,
+                k_norm,
+                qsa_indexer,
+            }
+        };
+
+        let fused_gu_name = format!("{base}.mlp.experts.gate_up_proj");
+        let ffn = if find_entry(&fused_gu_name).is_some() {
+            let (gu_shape, gu_bf16) = read_bf16(&fused_gu_name)?;
+            if gu_shape.len() != 3 || !gu_shape[1].is_multiple_of(2) {
+                return Err(format!(
+                    "layer {l}: invalid 3D experts.gate_up_proj shape {:?}",
+                    gu_shape
+                ));
+            }
+            let num_experts = gu_shape[0];
+            let two_inter = gu_shape[1];
+            let inter_dim = two_inter / 2;
+            let in_dim = gu_shape[2];
+            detected_num_experts = detected_num_experts.max(num_experts);
+            detected_moe_inter = detected_moe_inter.max(inter_dim);
+            let (gu_q4, gu_s) = oktin_quant::quant::quantize_bf16_3d_flattened_bf16scale(
+                &gu_bf16,
+                num_experts,
+                two_inter,
+                in_dim,
+            )
+            .ok_or_else(|| format!("layer {l}: failed to quantize 3D gate_up_proj"))?;
+            let (down_shape, down_bf16) = read_bf16(&format!("{base}.mlp.experts.down_proj"))?;
+            if down_shape.len() != 3 {
+                return Err(format!(
+                    "layer {l}: invalid 3D experts.down_proj shape {:?}",
+                    down_shape
+                ));
+            }
+            let (down_q4, down_s) = oktin_quant::quant::quantize_bf16_3d_flattened_bf16scale(
+                &down_bf16,
+                down_shape[0],
+                down_shape[1],
+                down_shape[2],
+            )
+            .ok_or_else(|| format!("layer {l}: failed to quantize 3D down_proj"))?;
+
+            let (_, router_bf16) = read_bf16(&format!("{base}.mlp.gate.weight"))?;
+            let shared_gate_name = format!("{base}.mlp.shared_expert.gate_proj.weight");
+            let shared_inter_dim = find_entry(&shared_gate_name)
+                .and_then(|e| e.shape.first().copied())
+                .unwrap_or(inter_dim);
+            detected_shared_inter = detected_shared_inter.max(shared_inter_dim);
+
+            FfnBlockCuda::Moe {
+                router_gate_bf16: DeviceBuf::upload_bytes(&router_bf16)
+                    .map_err(|err| format!("layer {l}: upload router_gate: {err}"))?,
+                gate_up_q4: DeviceBuf::upload_bytes(&gu_q4)
+                    .map_err(|err| format!("layer {l}: upload gate_up_q4: {err}"))?,
+                gate_up_s: DeviceBuf::upload_bytes(&gu_s)
+                    .map_err(|err| format!("layer {l}: upload gate_up_s: {err}"))?,
+                down_q4: DeviceBuf::upload_bytes(&down_q4)
+                    .map_err(|err| format!("layer {l}: upload down_q4: {err}"))?,
+                down_s: DeviceBuf::upload_bytes(&down_s)
+                    .map_err(|err| format!("layer {l}: upload down_s: {err}"))?,
+                shared_gate_w: upload_q4_weight(&shared_gate_name)?,
+                shared_up_w: upload_q4_weight(&format!("{base}.mlp.shared_expert.up_proj.weight"))?,
+                shared_down_w: upload_q4_weight(&format!(
+                    "{base}.mlp.shared_expert.down_proj.weight"
+                ))?,
+                shared_gate_scaler: upload_bf16_weight(&format!(
+                    "{base}.mlp.shared_expert_gate.weight"
+                ))?,
+                num_experts,
+                inter_dim,
+                shared_inter_dim,
+                norm_topk_prob: meta.norm_topk_prob,
+            }
+        } else {
+            FfnBlockCuda::Dense {
+                gate_w: upload_q4_weight(&format!("{base}.mlp.gate_proj.weight"))?,
+                up_w: upload_q4_weight(&format!("{base}.mlp.up_proj.weight"))?,
+                down_w: upload_q4_weight(&format!("{base}.mlp.down_proj.weight"))?,
+            }
+        };
+
+        let ple_key_name = format!("{base}.ple.key_proj.weight");
+        let ple = if find_entry(&ple_key_name).is_some() {
+            has_ple = true;
+            let (_ko, _ki, key_proj_q4, key_proj_s) = upload_q4_bf16scale(&ple_key_name)?;
+            let (_vo, _vi, val_proj_q4, val_proj_s) =
+                upload_q4_bf16scale(&format!("{base}.ple.value_proj.weight"))?;
+            Some(PleCuda {
+                hc_count,
+                hidden,
+                kernel_size: ple_conv_kernel,
+                dilation: ple_conv_dilation,
+                key_proj_q4,
+                key_proj_s,
+                val_proj_q4,
+                val_proj_s,
+                norm_key: read_f32_buf(&format!("{base}.ple.norm_key.weight"))?,
+                norm_query: read_f32_buf(&format!("{base}.ple.norm_query.weight"))?,
+                norm_conv: read_f32_buf(&format!("{base}.ple.norm_conv.weight"))?,
+                conv_w: read_f32_buf(&format!("{base}.ple.conv1d.weight"))?,
+            })
+        } else {
+            None
+        };
+
+        qwen4_layers.push(Qwen4MoeLayerCuda {
+            layer_idx: l,
+            hc_pre_attn,
+            attn,
+            hc_pre_ffn,
+            ffn,
+            ple,
+        });
+    }
+
+    let num_kv_heads = meta.num_key_value_heads.max(1) as usize;
+    let kv_dim = num_kv_heads * full_head_dim;
+    let num_heads = meta.num_attention_heads.max(1) as usize;
+    let q_dim = num_heads * full_head_dim;
+    let max_batch = 64usize;
+    let rope_theta = if meta.rope_theta > 0.0 {
+        meta.rope_theta
+    } else {
+        10_000_000.0
+    };
+    let rms_eps = if meta.rms_norm_eps > 0.0 {
+        meta.rms_norm_eps
+    } else {
+        1e-6
+    };
+
+    let full_attn_pool = FullAttnKvPool::alloc(
+        full_layer_to_slot,
+        max_seq,
+        kv_dim,
+        num_kv_heads,
+        kv_quant,
+        indexer_head_dim,
+        indexer_compress_ratio,
+        detected_idx_budget,
+        max_batch,
+    )
+    .map_err(|err| format!("alloc FullAttnKvPool: {err}"))?;
+    let gdn_pool = GdnStatePool::alloc(
+        gdn_layer_to_slot,
+        gdn_v_heads,
+        gdn_k_dim,
+        gdn_v_dim,
+        gdn_conv_dim,
+        gdn_conv_kernel,
+    )
+    .map_err(|err| format!("alloc GdnStatePool: {err}"))?;
+    let ple_state = if has_ple {
+        Some(
+            PleConvStateCuda::alloc(
+                hc_count,
+                hidden,
+                ple_conv_kernel,
+                ple_conv_dilation,
+                0,
+                oktin_cuda::resident::PLE_H2D_STAGING_MAX_BYTES,
+            )
+            .map_err(|err| format!("alloc PleConvStateCuda: {err}"))?,
+        )
+    } else {
+        None
+    };
+    let scratch = Qwen4ScratchCuda::alloc(
+        max_batch,
+        max_seq,
+        hc_count,
+        hidden,
+        detected_num_experts.max(1),
+        detected_moe_inter.max(1),
+        detected_shared_inter.max(1),
+        detected_idx_heads.max(1),
+        indexer_head_dim.max(1),
+        rope_theta,
+    )
+    .map_err(|err| format!("alloc Qwen4ScratchCuda: {err}"))?;
+    let qwen4_state = Qwen4HybridStateCuda {
+        full_attn_pool,
+        gdn_pool,
+        ple_state,
+        scratch,
+    };
+
+    let cfg = ResidentConfig {
+        hidden,
+        q_dim,
+        kv_dim,
+        inter_dim: detected_moe_inter
+            .max(meta.intermediate_size as usize)
+            .max(1),
+        vocab: meta.vocab_size.max(1) as usize,
+        num_heads,
+        num_kv_heads,
+        head_dim: full_head_dim,
+        rotary_dim: meta.rotary_dim.unwrap_or(full_head_dim as u32) as usize,
+        rms_eps,
+        rope_theta,
+        max_seq,
+    };
+
+    let mut engine = ResidentCudaEngine::new_with_kv_quant(
+        cfg,
+        embed_w,
+        final_norm_w,
+        lm_head_w,
+        Vec::new(),
+        kv_quant,
+    )
+    .map_err(|err| format!("init ResidentCudaEngine for qwen4: {err}"))?;
+    engine.attach_qwen4_moe(qwen4_layers, final_hc, qwen4_state);
+
+    oktin_protocol::oktin_log!(
+        oktin_protocol::LogLevel::Info,
+        "oktin-daemon",
+        "qwen4_cuda_loaded",
+        "layers={n_layers} (full={num_full}, gdn={num_gdn}, ple={has_ple}) experts={detected_num_experts} elapsed_ms={}",
+        t_load_start.elapsed().as_millis()
     );
     Ok(engine)
 }

@@ -30,6 +30,10 @@ impl ResidentCudaEngine {
         compute_logits: bool,
     ) -> Result<u32, CudaError> {
         self.ensure_kv_allocated()?;
+        #[cfg(feature = "qwen4-cuda")]
+        if self.is_qwen4_moe() {
+            return self.forward_qwen4_token(token_id, pos, None, compute_logits);
+        }
         if self.use_cuda_graph {
             if self.cpu_layer_count() == 0 {
                 return self.forward_token_graph(token_id, pos, compute_logits);
@@ -538,13 +542,34 @@ impl ResidentCudaEngine {
         let last_prompt_idx = effective_prompt.len().saturating_sub(1);
         let mut next_tok = 0u32;
         if new_prefill >= 4 {
-            let Some(tok) = self.prefill_batch_gpu_cancellable(
-                &effective_prompt[common_len..],
-                common_len,
-                is_cancelled,
-            )?
-            else {
-                return Ok((common_len, 0, 0));
+            #[cfg(feature = "qwen4-cuda")]
+            let tok = if self.is_qwen4_moe() {
+                if is_cancelled() {
+                    return Ok((common_len, 0, 0));
+                }
+                self.prefill_qwen4_batch(&effective_prompt[common_len..], common_len, None)?
+            } else {
+                let Some(tok) = self.prefill_batch_gpu_cancellable(
+                    &effective_prompt[common_len..],
+                    common_len,
+                    is_cancelled,
+                )?
+                else {
+                    return Ok((common_len, 0, 0));
+                };
+                tok
+            };
+            #[cfg(not(feature = "qwen4-cuda"))]
+            let tok = {
+                let Some(tok) = self.prefill_batch_gpu_cancellable(
+                    &effective_prompt[common_len..],
+                    common_len,
+                    is_cancelled,
+                )?
+                else {
+                    return Ok((common_len, 0, 0));
+                };
+                tok
             };
             next_tok = tok;
             self.cached_tokens
