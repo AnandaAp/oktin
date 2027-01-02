@@ -5890,6 +5890,86 @@ mod v014_arch_tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn q4_q8_x86_reductions_match_f64_reference() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // AVX2 combines even/odd integer sums before scaling (8 lanes).
+        // VNNI scales them separately (16 lanes). Check both against the same
+        // centered dot product, without assuming identical f32 reduction order.
+        for width in [64, 256, 896, 2048] {
+            let rows = 7;
+            let raw: Vec<_> = (0..rows * width)
+                .flat_map(|i| f32_to_bf16_bits((i as f32 * 0.013).sin()).to_le_bytes())
+                .collect();
+            let weight = HostWeight::from_bf16(&raw, rows, width, true);
+            let HostWeight::Q4(m) = &weight else {
+                panic!("expected Q4")
+            };
+            assert!(!m.tiled_4row);
+            let groups = width / Q4_GROUP_SIZE;
+            for offset in [0, 11, 33] {
+                let input = PreparedInput::new(
+                    (0..width)
+                        .map(|i| ((i + offset) as f32 * 0.023).cos())
+                        .collect(),
+                );
+                let x = input.as_ref();
+                let mut avx = [0.0; 4];
+                let mut vnni = [0.0; 4];
+                // SAFETY: Features checked, four complete rows, aligned group
+                // lengths, and prepared input matching the matrix width.
+                unsafe {
+                    dot_q4_g64_avx2_4rows(m, 0, x, &mut avx);
+                    if has_avx512_vnni() {
+                        dot_q4_g64_vnni_4rows(m, 0, x, &mut vnni);
+                    }
+                }
+                for row in 0..rows {
+                    let mut reference = 0.0;
+                    let mut magnitude = 0.0;
+                    for g in 0..groups {
+                        let idx = row * groups + g;
+                        let scale = f64::from(m.scales[idx]) * f64::from(x.q8_scales[g]);
+                        for j in 0..32 {
+                            let byte = m.packed[idx * 32 + j];
+                            for (half, w) in [byte & 15, byte >> 4].into_iter().enumerate() {
+                                let q = x.q8_eo[g * 64 + half * 32 + j];
+                                let term = scale * f64::from(q);
+                                reference += term * (f64::from(w) - 8.0);
+                                magnitude += term.abs() * (f64::from(w) + 8.0);
+                            }
+                        }
+                    }
+                    // Allow for scale rounding, group FMAs, four reduction
+                    // levels and bias addition, including cancellation.
+                    let bound = (groups + 7) as f64 * f64::from(f32::EPSILON) * magnitude;
+                    let check = |value: f32| {
+                        assert!(
+                            (f64::from(value) - reference).abs() <= bound,
+                            "width={width} row={row} got={value} expected={reference} bound={bound}"
+                        );
+                    };
+                    // SAFETY: Same feature and length checks as above, row < rows.
+                    unsafe {
+                        check(dot_q4_g64_avx2_q8(m, row, x.q8_eo, x.q8_scales, x.q8_bias));
+                        if has_avx512_vnni() {
+                            check(dot_q4_g64_vnni(m, row, x.q8_eo, x.q8_scales, x.q8_bias));
+                        }
+                    }
+                    if row < 4 {
+                        check(avx[row]);
+                        if has_avx512_vnni() {
+                            check(vnni[row]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn test_avx2_q8_eo_pack_and_4row_dot_parity() {
         if !has_avx2_fma() {
             return;

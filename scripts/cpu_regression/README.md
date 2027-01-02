@@ -28,6 +28,14 @@ to match the available quota. Affinity does not reserve exclusive cores.
 
 ## Cases
 
+The CLI shows actual token counts. JSON includes a `workloads` object keyed
+by case, with `fixture`, `prompt_tokens`, `cached_tokens`, and `generated_tokens`
+for generation or `batch_vectors` for kernels. Each raw row also carries
+these fields. Use `run.workload(case)` in
+custom wrappers. The numeric values in `CASES` are worker protocol codes.
+For example, `6524.ids` contains 963 tokens. Warm reuses 221 of 222 tokens.
+
+
 Without a model only mv and mm run. With a model all cases run by default.
 For a shorter comparison append `--cases mv mm short medium`.
 

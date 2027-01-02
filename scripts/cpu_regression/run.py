@@ -15,6 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# Worker protocol codes. Fixture names count characters, not tokens.
 CASES = {
     "mv": 1,
     "mm": 64,
@@ -24,6 +25,35 @@ CASES = {
     "very_long": 6524,
     "warm": 0,
 }
+
+
+def output_count(case):
+    return 64 if case == "short" else 16
+
+
+def workload(case):
+    code = CASES[case]
+    if case in ("mv", "mm"):
+        return {"batch_vectors": code}
+    fixture = f"{code or CASES['medium']}.ids"
+    tokens = (HERE / fixture).read_text(encoding="ascii").split()
+    if not tokens or any(not t.isdecimal() or int(t) >= 2**32 for t in tokens):
+        raise ValueError(f"invalid token IDs in {fixture}")
+    return {
+        "fixture": fixture,
+        "prompt_tokens": len(tokens),
+        "cached_tokens": len(tokens) - 1 if case == "warm" else 0,
+        "generated_tokens": output_count(case),
+    }
+
+
+def case_label(case, spec):
+    if "batch_vectors" in spec:
+        return f"{case} (batch size {spec['batch_vectors']})"
+    return (
+        f"{case} ({spec['prompt_tokens']} prompt tokens, "
+        f"{spec['cached_tokens']} cached, {spec['generated_tokens']} generated)"
+    )
 
 
 def schedule(n, seed):
@@ -68,7 +98,7 @@ def decode(line, case):
     values = json.loads(values)
     n = CASES[case]
     kernel = n in (1, 64)
-    count = 1 if kernel else 64 if n == 40 else 16
+    count = 1 if kernel else output_count(case)
     if (
         int(code) != n
         or len(times) != count
@@ -116,6 +146,7 @@ def decode_setting(value, threads):
 
 
 def collect(binaries, env, cases, orders, overrides=None):
+    workloads = {case: workload(case) for case in cases}
     reference = {}
     rows = []
     with ExitStack() as stack:
@@ -143,7 +174,7 @@ def collect(binaries, env, cases, orders, overrides=None):
         for i, order in enumerate(orders):
             for case in cases[:: 1 if i % 2 == 0 else -1]:
                 row = {k: measure(workers[k], case, reference) for k in order}
-                rows.append(dict(pair=i, order=order, case=case, **row))
+                rows.append(dict(pair=i, order=order, case=case, **workloads[case], **row))
             print(f"pair {i + 1}/{len(orders)}", flush=True)
     return rows, {
         k: hashlib.sha256(json.dumps(v).encode()).hexdigest()
@@ -264,6 +295,7 @@ def main():
             ).returncode
         ):
             parser.error(f"{key} lacks OKTIN_DECODE_THREADS support")
+    workloads = {case: workload(case) for case in cases}
     cpus = cpus[: args.threads]
     with tempfile.TemporaryDirectory() as temp:
         binaries = {}
@@ -287,6 +319,7 @@ def main():
         "seed": args.seed,
         "budget": args.budget,
         "worker_overrides": settings,
+        "workloads": workloads,
         "output_sha256": hashes,
         "rows": rows,
         "summary": summary,
@@ -294,9 +327,11 @@ def main():
     with args.output.open("x") as stream:
         json.dump(data, stream, indent=2)
     for name, result in summary.items():
+        case, metric = name.split(".")
+        label = case_label(case, workloads[case])
         lo, hi = result["interval"]
         print(
-            f"{name:20} {result['ratio'] - 1:+.2%} [{lo - 1:+.2%}, {hi - 1:+.2%}] {result['verdict']}"
+            f"{label} {metric} {result['ratio'] - 1:+.2%} [{lo - 1:+.2%}, {hi - 1:+.2%}] {result['verdict']}"
         )
     return int(any(r["verdict"] == "regression" for r in summary.values()))
 

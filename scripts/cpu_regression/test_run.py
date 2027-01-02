@@ -79,6 +79,28 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(len(ids), count)
             self.assertTrue(all(0 <= int(x) < 151000 for x in ids))
 
+    def test_workload_labels(self):
+        for case, count in [("short", 9), ("medium", 222), ("long", 444),
+                            ("very_long", 963), ("warm", 222)]:
+            spec = run.workload(case)
+            self.assertEqual(spec["prompt_tokens"], count)
+            self.assertEqual(spec["cached_tokens"], 221 if case == "warm" else 0)
+            self.assertEqual(spec["generated_tokens"], 64 if case == "short" else 16)
+            self.assertIn(f"{count} prompt tokens", run.case_label(case, spec))
+        self.assertEqual(run.workload("warm")["fixture"], "1500.ids")
+        for case, batch in [("mv", 1), ("mm", 64)]:
+            self.assertEqual(run.workload(case), {"batch_vectors": batch})
+
+    def test_labels_follow_fixture_contents(self):
+        from unittest.mock import patch
+
+        with patch("pathlib.Path.read_text", return_value="5 9 42"):
+            self.assertEqual(run.workload("warm")["cached_tokens"], 2)
+        for bad in ["", "4 -2", "4294967296"]:
+            with patch("pathlib.Path.read_text", return_value=bad):
+                with self.assertRaises(ValueError):
+                    run.workload("short")
+
     def test_worker_pairing(self):
         import sys
         import tempfile
@@ -104,6 +126,7 @@ class RegressionTests(unittest.TestCase):
                 {"B": run.decode_setting("auto", 4)},
             )
         self.assertEqual([r["order"] for r in rows], orders)
+        self.assertTrue(all(r["batch_vectors"] == 1 for r in rows))
         self.assertEqual(set(hashes), {"mv"})
         result = run.report(rows, 0.05)["mv.matmul"]
         self.assertEqual(result["base_ms"], 1)
