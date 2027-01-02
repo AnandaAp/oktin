@@ -1421,26 +1421,30 @@ mod tests {
             let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.11).cos()).collect();
             // Compare Vulkan FP32 Q4_G64 GEMV against exact FP32 dequant reference
             // (`mat.matvec(&x)` quantizes activations to Q8 on ARM64 dotprod / x86 VNNI).
-            let groups = in_dim / 64;
-            let row_bytes = in_dim / 2;
-            let mut ref_y = vec![0.0f32; out_dim];
-            for (r, out) in ref_y.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for g in 0..groups {
-                    let sc = mat.scales[r * groups + g];
-                    let p_base = r * row_bytes + g * 32;
-                    let x_base = g * 64;
-                    let mut gsum = 0.0f32;
-                    for p in 0..32 {
-                        let b = mat.packed[p_base + p];
-                        let q0 = ((b & 0x0F) as i32 - 8) as f32;
-                        let q1 = (((b >> 4) & 0x0F) as i32 - 8) as f32;
-                        gsum += q0 * x[x_base + p * 2] + q1 * x[x_base + p * 2 + 1];
+            let ref_q4_g64_matvec = |m: &oktin_quant::quant::Q4Matrix, inp: &[f32]| -> Vec<f32> {
+                let groups = m.in_dim / 64;
+                let row_bytes = m.in_dim / 2;
+                let mut out = vec![0.0f32; m.out_dim];
+                for (r, dst) in out.iter_mut().enumerate() {
+                    let mut acc = 0.0f32;
+                    for g in 0..groups {
+                        let sc = m.scales[r * groups + g];
+                        let p_base = r * row_bytes + g * 32;
+                        let x_base = g * 64;
+                        let mut gsum = 0.0f32;
+                        for p in 0..32 {
+                            let b = m.packed[p_base + p];
+                            let q0 = ((b & 0x0F) as i32 - 8) as f32;
+                            let q1 = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                            gsum += q0 * inp[x_base + p * 2] + q1 * inp[x_base + p * 2 + 1];
+                        }
+                        acc += gsum * sc;
                     }
-                    acc += gsum * sc;
+                    *dst = acc;
                 }
-                *out = acc;
-            }
+                out
+            };
+            let ref_y = ref_q4_g64_matvec(&mat, &x);
             let cpu_y = mat.matvec(&x);
             let gpu_y = dev
                 .q4_g64_gemv(&mat.packed, &mat.scales, &x, out_dim, in_dim)
@@ -1503,18 +1507,29 @@ mod tests {
                 eps: 1e-6,
             };
             let vk_out = model.forward_residual(&xr).expect("vulkan multi-layer");
+            let mut ref_out = xr.clone();
             let mut cpu_out = xr.clone();
             for (lnorm, lmat) in &cpu_layers {
-                let normed = oktin_core::rms_norm_weighted(&cpu_out, lnorm, 1e-6);
-                let delta = lmat.matvec(&normed);
-                for (dst, d) in cpu_out.iter_mut().zip(delta.iter()) {
+                let ref_normed = oktin_core::rms_norm_weighted(&ref_out, lnorm, 1e-6);
+                let ref_delta = ref_q4_g64_matvec(lmat, &ref_normed);
+                for (dst, d) in ref_out.iter_mut().zip(ref_delta.iter()) {
+                    *dst += *d;
+                }
+                let cpu_normed = oktin_core::rms_norm_weighted(&cpu_out, lnorm, 1e-6);
+                let cpu_delta = lmat.matvec(&cpu_normed);
+                for (dst, d) in cpu_out.iter_mut().zip(cpu_delta.iter()) {
                     *dst += *d;
                 }
             }
-            for (i, (&c, &g)) in cpu_out.iter().zip(vk_out.iter()).enumerate() {
+            for (i, (&r, &g)) in ref_out.iter().zip(vk_out.iter()).enumerate() {
                 assert!(
-                    (c - g).abs() < 1e-3,
-                    "vulkan resident multi-layer[{i}] mismatch: cpu={c} gpu={g}"
+                    (r - g).abs() < 1e-3,
+                    "vulkan resident multi-layer[{i}] FP32 mismatch: ref={r} gpu={g}"
+                );
+                assert!(
+                    (cpu_out[i] - g).abs() < 2e-2,
+                    "vulkan resident multi-layer[{i}] Q8 matvec mismatch: cpu={} gpu={g}",
+                    cpu_out[i]
                 );
             }
         }
