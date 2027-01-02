@@ -1189,8 +1189,8 @@ __global__ void kernel_quantize_q8_g64_batch(
     __syncthreads();
 
     float max_abs = fmaxf(s_max[0], s_max[1]);
-    float scale = max_abs * (1.0f / 127.0f);
-    float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+    float scale = (max_abs > 1e-30f) ? (max_abs * (1.0f / 127.0f)) : 0.0f;
+    float inv_scale = (max_abs > 1e-30f) ? (127.0f / max_abs) : 0.0f;
 
     int q = __float2int_rn(v * inv_scale);
     if (q > 127) q = 127;
@@ -1259,8 +1259,8 @@ __global__ void kernel_swiglu_silu_mul_quantize_q8_g64_batch(
     __syncthreads();
 
     float max_abs = fmaxf(s_max[0], s_max[1]);
-    float scale = max_abs * (1.0f / 127.0f);
-    float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+    float scale = (max_abs > 1e-30f) ? (max_abs * (1.0f / 127.0f)) : 0.0f;
+    float inv_scale = (max_abs > 1e-30f) ? (127.0f / max_abs) : 0.0f;
 
     int q = __float2int_rn(v * inv_scale);
     if (q > 127) q = 127;
@@ -1982,8 +1982,8 @@ __device__ __forceinline__ void oktin_attn_pack_q8_g64(
         for (int off = 16; off > 0; off >>= 1) {
             a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
         }
-        float qscale = a * (1.0f / 127.0f);
-        float inv_scale = (a > 0.0f) ? (127.0f / a) : 0.0f;
+        float qscale = (a > 1e-30f) ? (a * (1.0f / 127.0f)) : 0.0f;
+        float inv_scale = (a > 1e-30f) ? (127.0f / a) : 0.0f;
         int q0 = __float2int_rn(v0 * inv_scale);
         int q1 = __float2int_rn(v1 * inv_scale);
         if (q0 > 127) q0 = 127;
@@ -2191,8 +2191,8 @@ __global__ void kernel_quantize_q8_g64(
     __syncthreads();
 
     float max_abs = fmaxf(s_max[0], s_max[1]);
-    float scale = max_abs * (1.0f / 127.0f);
-    float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+    float scale = (max_abs > 1e-30f) ? (max_abs * (1.0f / 127.0f)) : 0.0f;
+    float inv_scale = (max_abs > 1e-30f) ? (127.0f / max_abs) : 0.0f;
 
     int q = __float2int_rn(v * inv_scale);
     if (q > 127) q = 127;
@@ -3056,7 +3056,7 @@ __global__ void kernel_q4_gemv_swiglu_q8_dp4a_impl(
 
     if (tid < 64) {
         float max_abs = fmaxf(s_max[0], s_max[1]);
-        float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+        float inv_scale = (max_abs > 1e-30f) ? (127.0f / max_abs) : 0.0f;
         int q = __float2int_rn(s_y[tid] * inv_scale);
         if (q > 127) q = 127;
         if (q < -127) q = -127;
@@ -3071,7 +3071,7 @@ __global__ void kernel_q4_gemv_swiglu_q8_dp4a_impl(
 
     if (tid == 0) {
         float max_abs = fmaxf(s_max[0], s_max[1]);
-        float scale = max_abs * (1.0f / 127.0f);
+        float scale = (max_abs > 1e-30f) ? (max_abs * (1.0f / 127.0f)) : 0.0f;
         out_scales[g_out] = scale;
         out_bias[g_out] = -8.0f * (float)(s_sum[0] + s_sum[1]) * scale;
     }
@@ -3247,8 +3247,8 @@ __global__ void kernel_residual_add_rmsnorm_q8(
         for (int off = 16; off > 0; off >>= 1) {
             a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
         }
-        float scale = a * (1.0f / 127.0f);
-        float inv_scale = (a > 0.0f) ? (127.0f / a) : 0.0f;
+        float scale = (a > 1e-30f) ? (a * (1.0f / 127.0f)) : 0.0f;
+        float inv_scale = (a > 1e-30f) ? (127.0f / a) : 0.0f;
         int q0 = __float2int_rn(v0 * inv_scale);
         int q1 = __float2int_rn(v1 * inv_scale);
         if (q0 > 127) q0 = 127;
@@ -4125,10 +4125,10 @@ __global__ void kernel_rope_kv_append_q8_g(
 
         float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
         float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
-        float ks = km * (1.0f / 127.0f);
-        float vs = vm * (1.0f / 127.0f);
-        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
-        float ivs = (vm > 0.0f) ? (127.0f / vm) : 0.0f;
+        float ks = (km > 1e-30f) ? (km * (1.0f / 127.0f)) : 0.0f;
+        float vs = (vm > 1e-30f) ? (vm * (1.0f / 127.0f)) : 0.0f;
+        float iks = (km > 1e-30f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 1e-30f) ? (127.0f / vm) : 0.0f;
 
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
         k_cache_q8[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
@@ -4229,10 +4229,10 @@ __global__ void kernel_rope_kv_append_q8_batch(
 
         float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
         float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
-        float ks = km * (1.0f / 127.0f);
-        float vs = vm * (1.0f / 127.0f);
-        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
-        float ivs = (vm > 0.0f) ? (127.0f / vm) : 0.0f;
+        float ks = (km > 1e-30f) ? (km * (1.0f / 127.0f)) : 0.0f;
+        float vs = (vm > 1e-30f) ? (vm * (1.0f / 127.0f)) : 0.0f;
+        float iks = (km > 1e-30f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 1e-30f) ? (127.0f / vm) : 0.0f;
 
         size_t base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
         k_cache_q8[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
@@ -5396,10 +5396,10 @@ __global__ void kernel_rope_kv_append_k8v4_g(
 
         float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
         float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
-        float ks = km * (1.0f / 127.0f);
-        float vs = vm * (1.0f / 7.0f);
-        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
-        float ivs = (vm > 0.0f) ? (7.0f / vm) : 0.0f;
+        float ks = (km > 1e-30f) ? (km * (1.0f / 127.0f)) : 0.0f;
+        float vs = (vm > 1e-30f) ? (vm * (1.0f / 7.0f)) : 0.0f;
+        float iks = (km > 1e-30f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 1e-30f) ? (7.0f / vm) : 0.0f;
 
         size_t k_base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
         k_cache_q8[k_base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
@@ -5505,10 +5505,10 @@ __global__ void kernel_rope_kv_append_k8v4_batch(
 
         float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
         float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
-        float ks = km * (1.0f / 127.0f);
-        float vs = vm * (1.0f / 7.0f);
-        float iks = (km > 0.0f) ? (127.0f / km) : 0.0f;
-        float ivs = (vm > 0.0f) ? (7.0f / vm) : 0.0f;
+        float ks = (km > 1e-30f) ? (km * (1.0f / 127.0f)) : 0.0f;
+        float vs = (vm > 1e-30f) ? (vm * (1.0f / 7.0f)) : 0.0f;
+        float iks = (km > 1e-30f) ? (127.0f / km) : 0.0f;
+        float ivs = (vm > 1e-30f) ? (7.0f / vm) : 0.0f;
 
         size_t k_base = (size_t)pos * kv_dim + (size_t)kh * head_dim;
         k_cache_q8[k_base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
@@ -8218,9 +8218,9 @@ __global__ void kernel_rope_kv_append_paged(
     const float v1 = mode == 2 ? vp[idx + half] : vp[i1];
     const float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
     const float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
-    const float iks = km > 0 ? 127.0f / km : 0.0f;
+    const float iks = (km > 1e-30f) ? (127.0f / km) : 0.0f;
     const float vmax = mode == 2 ? 7.0f : 127.0f;
-    const float ivs = vm > 0 ? vmax / vm : 0.0f;
+    const float ivs = (vm > 1e-30f) ? (vmax / vm) : 0.0f;
     int8_t* kc = (int8_t*)k_cache;
     kc[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
     kc[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
@@ -8235,8 +8235,8 @@ __global__ void kernel_rope_kv_append_paged(
     }
     if (idx == 0) {
         const size_t s = (size_t)slots[row] * num_kv_heads + kh;
-        k_scales[s] = km / 127.0f;
-        v_scales[s] = vm / vmax;
+        k_scales[s] = (km > 1e-30f) ? (km * (1.0f / 127.0f)) : 0.0f;
+        v_scales[s] = (vm > 1e-30f) ? (vm / vmax) : 0.0f;
     }
 }
 

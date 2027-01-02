@@ -4,7 +4,10 @@ use oktin_daemon::{
     serve_server,
 };
 use oktin_hw::HardwareProfile;
-use oktin_ipc::{IpcClient, IpcServer, Method, Request, default_socket_path, extract_json_string};
+use oktin_ipc::{
+    IpcClient, IpcServer, Method, Request, default_socket_path, extract_json_f64,
+    extract_json_string,
+};
 use oktin_loader::open_model_auto;
 use oktin_protocol::{LogLevel, SpeculativeMode, clean_debug_tags, oktin_log};
 use std::env;
@@ -1368,6 +1371,85 @@ fn emit_parsed_event(ev: oktin_protocol::structured::ParsedEvent, json_stream: b
     }
 }
 
+fn format_duration_ms(ms: f64) -> String {
+    if ms >= 1000.0 {
+        format!("{:.2}s", ms / 1000.0)
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+fn format_run_speed_summary(
+    done_line: &str,
+    total_ms: f64,
+    client_ttft_ms: Option<f64>,
+    client_decode_ms: Option<f64>,
+    delta_chunks: usize,
+) -> Option<String> {
+    let usage_slice = done_line
+        .find("\"usage\":")
+        .map(|idx| &done_line[idx..])
+        .unwrap_or(done_line);
+
+    let parse_u64 = |key: &str| -> Option<u64> {
+        extract_json_f64(usage_slice, key)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+    };
+
+    let output_tokens = parse_u64("output_tokens").unwrap_or(delta_chunks as u64);
+    if output_tokens == 0 {
+        return None;
+    }
+
+    let cached_tokens = parse_u64("cached_tokens").unwrap_or(0);
+    let total_ms = if total_ms.is_finite() && total_ms >= 0.0 {
+        total_ms
+    } else {
+        0.0
+    };
+    let ttft_ms = extract_json_f64(usage_slice, "ttft_ms")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| client_ttft_ms.filter(|v| v.is_finite() && *v >= 0.0))
+        .unwrap_or(total_ms);
+
+    let decode_ms = if delta_chunks > 1 {
+        client_decode_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| (total_ms - ttft_ms).max(0.0))
+    } else {
+        (total_ms - ttft_ms).max(0.0)
+    };
+
+    let decode_s = decode_ms / 1000.0;
+    let total_s = total_ms / 1000.0;
+    let ttft_fmt = format_duration_ms(ttft_ms);
+
+    let mut details = format!("started in {ttft_fmt}, took {total_s:.2}s total");
+    if cached_tokens > 0 {
+        let noun = if cached_tokens == 1 {
+            "token"
+        } else {
+            "tokens"
+        };
+        details.push_str(&format!(", reused {cached_tokens} cached prompt {noun}"));
+    }
+
+    let summary = if output_tokens > 1 && decode_s >= 1e-4 {
+        let decode_tps = (output_tokens - 1) as f64 / decode_s;
+        format!("Generated {output_tokens} tokens at {decode_tps:.2} tokens/s ({details})")
+    } else if output_tokens == 1 {
+        format!("Generated 1 token ({details})")
+    } else {
+        format!("Generated {output_tokens} tokens ({details})")
+    };
+    Some(summary)
+}
+
+fn should_dim_stderr() -> bool {
+    io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
 fn stream_prompt(
     client: &mut IpcClient,
     req_id: &str,
@@ -1377,6 +1459,7 @@ fn stream_prompt(
 ) -> bool {
     // Cancellation targets must be unambiguous across concurrent CLI processes.
     let req_id = format!("{}-{req_id}", process::id());
+    let t_start = Instant::now();
     if let Err(err) = client.send_request(&Request {
         id: req_id.to_string(),
         method: Method::InferStream,
@@ -1455,10 +1538,16 @@ fn stream_prompt(
             buf.drain(..emit_len);
             emit
         };
+    let mut first_delta_at: Option<Instant> = None;
+    let mut delta_chunks: usize = 0;
     while let Ok(Some(line)) = client.read_line() {
         match extract_json_string(&line, "event").as_deref() {
             Some("progress") => continue,
             Some("delta") => {
+                if first_delta_at.is_none() {
+                    first_delta_at = Some(Instant::now());
+                }
+                delta_chunks += 1;
                 if let Some(text) = extract_json_string(&line, "text") {
                     if opts.json_stream {
                         // Preserve <think>, </think>, <tool_call>, and [TOOL_CALLS] tags so
@@ -1506,7 +1595,29 @@ fn stream_prompt(
                     if !tail.is_empty() {
                         let _ = write_stdout_or_broken_pipe(&tail);
                     }
-                    let _ = write_stdout_or_broken_pipe("\n");
+                    let wrote_nl = write_stdout_or_broken_pipe("\n");
+                    if wrote_nl && !opts.quiet {
+                        let t_end = Instant::now();
+                        let total_ms = t_end.duration_since(t_start).as_secs_f64() * 1000.0;
+                        let client_ttft_ms = first_delta_at
+                            .map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0);
+                        let client_decode_ms =
+                            first_delta_at.map(|t| t_end.duration_since(t).as_secs_f64() * 1000.0);
+                        if let Some(summary) = format_run_speed_summary(
+                            &line,
+                            total_ms,
+                            client_ttft_ms,
+                            client_decode_ms,
+                            delta_chunks,
+                        ) {
+                            let rule = "─".repeat(summary.chars().count());
+                            if should_dim_stderr() {
+                                eprintln!("\n\x1b[2m{rule}\n{summary}\n{rule}\x1b[0m");
+                            } else {
+                                eprintln!("\n{rule}\n{summary}\n{rule}");
+                            }
+                        }
+                    }
                 }
                 return true;
             }
@@ -2249,6 +2360,56 @@ mod daemon_timeout_tests {
         assert_eq!(
             daemon_start_timeout_secs(StorageClass::EmmcSd, Some("bad")),
             300
+        );
+    }
+
+    #[test]
+    fn test_format_run_speed_summary_with_daemon_usage() {
+        let done = r#"{"id":"1-run-1","ok":true,"event":"done","usage":{"prompt_tokens":32,"cached_tokens":0,"output_tokens":51,"ttft_ms":250}}"#;
+        let out = super::format_run_speed_summary(done, 2750.0, Some(255.0), Some(2500.0), 51)
+            .expect("summary should be emitted");
+        assert_eq!(
+            out,
+            "Generated 51 tokens at 20.00 tokens/s (started in 250 ms, took 2.75s total)"
+        );
+    }
+
+    #[test]
+    fn test_format_run_speed_summary_with_cache_and_long_ttft() {
+        let done = r#"{"id":"1-run-2","ok":true,"event":"done","usage":{"prompt_tokens":1024,"cached_tokens":512,"output_tokens":21,"ttft_ms":1450}}"#;
+        let out = super::format_run_speed_summary(done, 3450.0, Some(1460.0), Some(2000.0), 21)
+            .expect("summary should be emitted");
+        assert_eq!(
+            out,
+            "Generated 21 tokens at 10.00 tokens/s (started in 1.45s, took 3.45s total, reused 512 cached prompt tokens)"
+        );
+    }
+
+    #[test]
+    fn test_format_run_speed_summary_single_token_and_zero_tokens() {
+        let single = r#"{"id":"1-run-3","ok":true,"event":"done","usage":{"prompt_tokens":8,"cached_tokens":0,"output_tokens":1,"ttft_ms":95}}"#;
+        let out = super::format_run_speed_summary(single, 98.0, Some(96.0), Some(0.0), 1)
+            .expect("single-token summary should be emitted");
+        assert_eq!(
+            out,
+            "Generated 1 token (started in 95 ms, took 0.10s total)"
+        );
+
+        let empty = r#"{"id":"1-run-4","ok":true,"event":"done","usage":{"prompt_tokens":8,"cached_tokens":0,"output_tokens":0,"ttft_ms":40}}"#;
+        assert_eq!(
+            super::format_run_speed_summary(empty, 40.0, None, None, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn test_format_run_speed_summary_fallback_without_usage_fields() {
+        let done = r#"{"id":"1-run-5","ok":true,"event":"done"}"#;
+        let out = super::format_run_speed_summary(done, 1200.0, Some(200.0), Some(1000.0), 11)
+            .expect("fallback summary should use delta count and client timers");
+        assert_eq!(
+            out,
+            "Generated 11 tokens at 10.00 tokens/s (started in 200 ms, took 1.20s total)"
         );
     }
 }

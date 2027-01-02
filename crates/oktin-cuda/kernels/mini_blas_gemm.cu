@@ -2,24 +2,21 @@
 #include <cstdlib>
 #include "config_arch.cuh"
 static_assert(OKTIN_ARCH_MIN_BLOCKS_MMA >= 1 && OKTIN_ARCH_PREFILL_WARPS >= 4, "invalid arch config");
+#include <cuda_runtime.h>
+#include <stdint.h>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
-typedef __nv_bfloat16 mini_bf16_t;
-#else
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 #include <cuda_fp16.h>
 #endif
-#include <cuda_runtime.h>
-#include <stdint.h>
+// Keep mini_bf16_t identical (uint16_t) across host and device passes so __global__
+// symbol mangling never diverges between cudafe++ (host) and cicc (sm_80+ device).
 typedef uint16_t mini_bf16_t;
-#endif
-#include <cuda_runtime.h>
-#include <stdint.h>
 
 // Portable BF16 -> FP32 conversion matching oktin_kernels.cu (sm_61+ safe).
 static __device__ __forceinline__ float mini_blas_bf16_to_f32(mini_bf16_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return __bfloat162float(v);
+    return __bfloat162float(__ushort_as_bfloat16(v));
 #else
     return __uint_as_float((uint32_t)v << 16);
 #endif
@@ -1467,14 +1464,79 @@ static __device__ __forceinline__ uint32_t q4_byte_to_bf16x2_scaled(
 }
 #endif
 
-__global__ void kernel_mini_blas_q4_w4a16_mma_64x128_prefill(
+__global__ void kernel_mini_blas_f32_to_bf16(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    size_t n
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t idx4 = tid << 2;
+    if (idx4 + 3 < n) {
+        const float4 f = __ldg(reinterpret_cast<const float4*>(src + idx4));
+        union {
+            uint2 u2;
+            __nv_bfloat162 b2[2];
+        } pack;
+        pack.b2[0] = __float22bfloat162_rn(make_float2(f.x, f.y));
+        pack.b2[1] = __float22bfloat162_rn(make_float2(f.z, f.w));
+        *reinterpret_cast<uint2*>(dst + idx4) = pack.u2;
+    } else {
+        for (size_t i = idx4; i < n && i < idx4 + 4; ++i) {
+            __nv_bfloat16 b = __float2bfloat16_rn(src[i]);
+            dst[i] = *reinterpret_cast<const uint16_t*>(&b);
+        }
+    }
+#else
+    (void)src; (void)dst; (void)n;
+#endif
+}
+
+__global__ void kernel_mini_blas_swiglu_silu_mul_bf16(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    uint16_t* __restrict__ dst,
+    size_t n
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t idx4 = tid << 2;
+    if (idx4 + 3 < n) {
+        const float4 g = __ldg(reinterpret_cast<const float4*>(gate + idx4));
+        const float4 u = __ldg(reinterpret_cast<const float4*>(up + idx4));
+        const float r0 = (g.x / (1.0f + __expf(-g.x))) * u.x;
+        const float r1 = (g.y / (1.0f + __expf(-g.y))) * u.y;
+        const float r2 = (g.z / (1.0f + __expf(-g.z))) * u.z;
+        const float r3 = (g.w / (1.0f + __expf(-g.w))) * u.w;
+        union {
+            uint2 u2;
+            __nv_bfloat162 b2[2];
+        } pack;
+        pack.b2[0] = __float22bfloat162_rn(make_float2(r0, r1));
+        pack.b2[1] = __float22bfloat162_rn(make_float2(r2, r3));
+        *reinterpret_cast<uint2*>(dst + idx4) = pack.u2;
+    } else {
+        for (size_t i = idx4; i < n && i < idx4 + 4; ++i) {
+            const float gv = gate[i];
+            const float rv = (gv / (1.0f + __expf(-gv))) * up[i];
+            __nv_bfloat16 b = __float2bfloat16_rn(rv);
+            dst[i] = *reinterpret_cast<const uint16_t*>(&b);
+        }
+    }
+#else
+    (void)gate; (void)up; (void)dst; (void)n;
+#endif
+}
+
+__global__ __launch_bounds__(256, 2) void kernel_mini_blas_q4_w4a16_mma_64x128_prefill(
     const uint8_t* __restrict__ w_q4,
-    const mini_bf16_t* __restrict__ w_scales,
-    const float* __restrict__ x,
+    const uint16_t* __restrict__ w_scales,
+    const void* __restrict__ x,
     float* __restrict__ out,
     int M,
     int N,
-    int K
+    int K,
+    int x_is_bf16
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static constexpr int WM = 64;
@@ -1501,7 +1563,7 @@ __global__ void kernel_mini_blas_q4_w4a16_mma_64x128_prefill(
     if (groups_k <= 0) return;
 
     const float4* x_f4 = reinterpret_cast<const float4*>(x);
-    const uint16_t* w_scales_u16 = reinterpret_cast<const uint16_t*>(w_scales);
+    const uint16_t* x_bf16 = reinterpret_cast<const uint16_t*>(x);
     const int k_f4 = K >> 2;
     const int k_half = K >> 1;
 
@@ -1518,41 +1580,61 @@ __global__ void kernel_mini_blas_q4_w4a16_mma_64x128_prefill(
         );
         const void* b_gmem_ptr = &w_q4[(size_t)b_ng_safe * k_half + (g << 5) + (b_c << 4)];
         cp_async_cg_16(b_smem_addr, b_gmem_ptr, b_src_sz);
-        cp_async_commit();
 
         // 2. Stage B_scales BF16 (128 values)
         if (tid < WN) {
             int s_ng = n0 + tid;
             s_b_scales[stage][tid] = (s_ng < N)
-                ? __ldg(&w_scales_u16[(size_t)s_ng * groups_k + g])
+                ? __ldg(&w_scales[(size_t)s_ng * groups_k + g])
                 : (uint16_t)0;
         }
 
-        // 3. Stage A FP32 -> BF16 (64 x 64 = 512 16B chunks = 2 chunks/thread) with XOR swizzle
-        #pragma unroll
-        for (int iter = 0; iter < 2; ++iter) {
-            int chunk_id = tid + iter * 256;
-            int row = chunk_id >> 3;       // 0..63
-            int c = chunk_id & 7;          // 0..7
-            int c_swz = c ^ (row & 7);
-            int mg = m0 + row;
-            if (mg < M) {
-                size_t base_f4 = (size_t)mg * k_f4 + (g << 4) + (c << 1);
-                float4 f0 = __ldg(&x_f4[base_f4]);
-                float4 f1 = __ldg(&x_f4[base_f4 + 1]);
-                union {
-                    uint4 u4;
-                    __nv_bfloat162 b2[4];
-                } pack;
-                pack.b2[0] = __float22bfloat162_rn(make_float2(f0.x, f0.y));
-                pack.b2[1] = __float22bfloat162_rn(make_float2(f0.z, f0.w));
-                pack.b2[2] = __float22bfloat162_rn(make_float2(f1.x, f1.y));
-                pack.b2[3] = __float22bfloat162_rn(make_float2(f1.z, f1.w));
-                *reinterpret_cast<uint4*>(&s_a[stage][row][c_swz << 3]) = pack.u4;
-            } else {
-                *reinterpret_cast<uint4*>(&s_a[stage][row][c_swz << 3]) = make_uint4(0u, 0u, 0u, 0u);
+        // 3. Stage A (64 x 64 BF16 = 512 16B chunks = 2 chunks/thread) with XOR swizzle.
+        // Warp-uniform `x_is_bf16` keeps a single MMA SASS image (zero fatbin duplication).
+        if (x_is_bf16) {
+            #pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                int chunk_id = tid + iter * 256;
+                int row = chunk_id >> 3;       // 0..63
+                int c = chunk_id & 7;          // 0..7
+                int c_swz = c ^ (row & 7);
+                int mg = m0 + row;
+                int mg_safe = (mg < M) ? mg : 0;
+                int a_src_sz = (mg < M) ? 16 : 0;
+                uint32_t a_smem_addr = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&s_a[stage][row][c_swz << 3])
+                );
+                const void* a_gmem_ptr = &x_bf16[(size_t)mg_safe * K + (g << 6) + (c << 3)];
+                cp_async_cg_16(a_smem_addr, a_gmem_ptr, a_src_sz);
+            }
+        } else {
+            #pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                int chunk_id = tid + iter * 256;
+                int row = chunk_id >> 3;       // 0..63
+                int c = chunk_id & 7;          // 0..7
+                int c_swz = c ^ (row & 7);
+                int mg = m0 + row;
+                if (mg < M) {
+                    size_t base_f4 = (size_t)mg * k_f4 + (g << 4) + (c << 1);
+                    float4 f0 = __ldg(&x_f4[base_f4]);
+                    float4 f1 = __ldg(&x_f4[base_f4 + 1]);
+                    union {
+                        uint4 u4;
+                        __nv_bfloat162 b2[4];
+                    } pack;
+                    pack.b2[0] = __float22bfloat162_rn(make_float2(f0.x, f0.y));
+                    pack.b2[1] = __float22bfloat162_rn(make_float2(f0.z, f0.w));
+                    pack.b2[2] = __float22bfloat162_rn(make_float2(f1.x, f1.y));
+                    pack.b2[3] = __float22bfloat162_rn(make_float2(f1.z, f1.w));
+                    *reinterpret_cast<uint4*>(&s_a[stage][row][c_swz << 3]) = pack.u4;
+                } else {
+                    *reinterpret_cast<uint4*>(&s_a[stage][row][c_swz << 3]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
+        // Single commit group per stage covers B_q4 (and A_bf16 when x_is_bf16 != 0).
+        cp_async_commit();
     };
 
     float acc[2][NI][4];
@@ -1673,7 +1755,7 @@ __global__ void kernel_mini_blas_q4_w4a16_mma_64x128_prefill(
         }
     }
 #else
-    (void)w_q4; (void)w_scales; (void)x; (void)out; (void)M; (void)N; (void)K;
+    (void)w_q4; (void)w_scales; (void)x; (void)out; (void)M; (void)N; (void)K; (void)x_is_bf16;
 #endif
 }
 
@@ -1913,9 +1995,17 @@ int oktin_mini_blas_q4_w4a16_is_available(void) {
             cudaError_t e_min = cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
             int cc = (e_maj == cudaSuccess && e_min == cudaSuccess) ? (maj * 10 + min) : 0;
             if (cc >= 80) {
-                cudaFuncAttributes attr{};
-                if (cudaFuncGetAttributes(&attr, kernel_mini_blas_q4_w4a16_mma_64x128_prefill) == cudaSuccess) {
-                    st = (attr.binaryVersion >= 80 && attr.ptxVersion >= 80) ? 2 : 1;
+                cudaFuncAttributes attr_mma{}, attr_cast{}, attr_swi{};
+                bool ok_attrs =
+                    cudaFuncGetAttributes(&attr_mma, kernel_mini_blas_q4_w4a16_mma_64x128_prefill) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attr_cast, kernel_mini_blas_f32_to_bf16) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attr_swi, kernel_mini_blas_swiglu_silu_mul_bf16) == cudaSuccess;
+                if (ok_attrs) {
+                    bool ver_ok =
+                        attr_mma.binaryVersion >= 80 && attr_mma.ptxVersion >= 80 &&
+                        attr_cast.binaryVersion >= 80 && attr_cast.ptxVersion >= 80 &&
+                        attr_swi.binaryVersion >= 80 && attr_swi.ptxVersion >= 80;
+                    st = ver_ok ? 2 : 1;
                     if (st == 2) {
                         (void)cudaFuncSetAttribute(
                             kernel_mini_blas_q4_w4a16_mma_64x128_prefill,
@@ -1948,6 +2038,57 @@ int oktin_mini_blas_q4_w4a16_is_available(void) {
         }
     }
     return (st >= 2) ? 1 : 0;
+}
+
+int oktin_mini_blas_f32_to_bf16(
+    const float* src,
+    void* dst_bf16,
+    size_t n,
+    void* stream
+) {
+    if (n == 0) return 0;
+    if (!src || !dst_bf16) return (int)cudaErrorInvalidValue;
+    if ((((uintptr_t)src & 15u) != 0u) || (((uintptr_t)dst_bf16 & 7u) != 0u)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (!oktin_mini_blas_q4_w4a16_is_available()) {
+        return (int)cudaErrorNotSupported;
+    }
+    size_t blocks = (n - 1u) / 1024u + 1u;
+    if (blocks > 2147483647u) return (int)cudaErrorInvalidValue;
+    kernel_mini_blas_f32_to_bf16<<<(unsigned int)blocks, 256, 0, (cudaStream_t)stream>>>(
+        src,
+        (uint16_t*)dst_bf16,
+        n
+    );
+    return (int)cudaGetLastError();
+}
+
+int oktin_mini_blas_swiglu_silu_mul_bf16(
+    const float* gate,
+    const float* up,
+    void* dst_bf16,
+    size_t n,
+    void* stream
+) {
+    if (n == 0) return 0;
+    if (!gate || !up || !dst_bf16) return (int)cudaErrorInvalidValue;
+    if ((((uintptr_t)gate & 15u) != 0u) || (((uintptr_t)up & 15u) != 0u) ||
+        (((uintptr_t)dst_bf16 & 7u) != 0u)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (!oktin_mini_blas_q4_w4a16_is_available()) {
+        return (int)cudaErrorNotSupported;
+    }
+    size_t blocks = (n - 1u) / 1024u + 1u;
+    if (blocks > 2147483647u) return (int)cudaErrorInvalidValue;
+    kernel_mini_blas_swiglu_silu_mul_bf16<<<(unsigned int)blocks, 256, 0, (cudaStream_t)stream>>>(
+        gate,
+        up,
+        (uint16_t*)dst_bf16,
+        n
+    );
+    return (int)cudaGetLastError();
 }
 
 int oktin_mini_blas_q4_w4a16_prefill(
@@ -1999,12 +2140,51 @@ int oktin_mini_blas_q4_w4a16_prefill(
     );
     kernel_mini_blas_q4_w4a16_mma_64x128_prefill<<<grid, 256, 0, (cudaStream_t)stream>>>(
         w_q4,
-        (const mini_bf16_t*)w_scales_bf16,
-        x,
+        (const uint16_t*)w_scales_bf16,
+        (const void*)x,
         out,
         M,
         N,
-        K
+        K,
+        0
+    );
+    return (int)cudaGetLastError();
+}
+
+int oktin_mini_blas_q4_w4a16_prefill_bf16_in(
+    const uint8_t* w_q4,
+    const void* w_scales_bf16,
+    const void* x_bf16,
+    float* out,
+    int M,
+    int N,
+    int K,
+    void* stream
+) {
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if (!w_q4 || !w_scales_bf16 || !x_bf16 || !out) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if ((K & 63) != 0) return (int)cudaErrorInvalidValue;
+    if ((((uintptr_t)w_q4 & 15u) != 0u) || (((uintptr_t)x_bf16 & 15u) != 0u)) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (!oktin_mini_blas_q4_w4a16_is_available()) {
+        return (int)cudaErrorNotSupported;
+    }
+    dim3 grid(
+        ((unsigned int)N + 127u) / 128u,
+        ((unsigned int)M + 63u) / 64u
+    );
+    kernel_mini_blas_q4_w4a16_mma_64x128_prefill<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        w_q4,
+        (const uint16_t*)w_scales_bf16,
+        x_bf16,
+        out,
+        M,
+        N,
+        K,
+        1
     );
     return (int)cudaGetLastError();
 }

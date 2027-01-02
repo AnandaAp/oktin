@@ -832,6 +832,57 @@ impl DeviceWeight {
         }
     }
 
+    /// BF16-activation variant of [`Self::gemm_batch_w4a16_on_stream`] that reads pre-cast
+    /// `d_x_bf16` via `cp.async.cg.shared.global` for `Q4` weights (`batch_m >= 64`, `in_dim % 64 == 0`),
+    /// falling back to `d_x_f32` for `Bf16` weights or smaller batches.
+    ///
+    /// # Safety
+    /// Caller must ensure `d_x_f32` (`[batch_m, in_dim]` f32), `d_x_bf16` (`[batch_m, in_dim]` bf16),
+    /// and `d_out` (`[batch_m, out_dim]` f32) are valid 16-byte-aligned device buffers, `stream` is
+    /// the active CUDA stream, and `crate::mini_blas::q4_w4a16_is_available()` is true.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_batch_w4a16_bf16_in_on_stream(
+        &self,
+        d_x_f32: *const f32,
+        d_x_bf16: *const c_void,
+        d_out: *mut f32,
+        batch_m: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32 {
+        if batch_m <= 0 || out_dim <= 0 || in_dim <= 0 {
+            return 0;
+        }
+        if let Self::Q4 { data, scales } = self
+            && batch_m >= 64
+            && (in_dim % 64) == 0
+        {
+            // SAFETY: Caller guarantees aligned device buffers, `in_dim % 64 == 0`, and W4A16 support.
+            return unsafe {
+                crate::mini_blas::q4_w4a16_prefill_bf16_in_device(
+                    crate::mini_blas::Q4W4a16PrefillBf16Args {
+                        d_weight_q4: data.as_ptr() as *const u8,
+                        d_scales_bf16: scales.as_ptr() as *const c_void,
+                        d_x_bf16,
+                        d_out,
+                        m: batch_m as usize,
+                        n: out_dim as usize,
+                        k: in_dim as usize,
+                        stream,
+                    },
+                )
+            };
+        }
+        // SAFETY: Caller satisfies all `gemm_batch_w4a16_min_m_on_stream` preconditions.
+        unsafe {
+            self.gemm_batch_w4a16_min_m_on_stream(
+                d_x_f32, d_out, batch_m, out_dim, in_dim, 64, stream,
+            )
+        }
+    }
+
     /// Speculative-verification variant of [`Self::gemm_batch_w4a16_on_stream`] that routes
     /// small verification batches (`batch_m >= 2`, e.g. `K+1 = 2..=9`) through the Ampere+
     /// W4A16 BF16 Tensor Core kernel directly on FP32 activations, skipping runtime Q8
@@ -1121,6 +1172,65 @@ impl GpuQ4Quantizer {
     }
 }
 
+/// Computes the 256-byte-aligned contiguous byte size for the attention-phase scratch arena
+/// (`b_normed`, `b_q`, `b_k`, `b_v`, `b_attn`). All five views are simultaneously dead during
+/// `SwiGLU -> down_w`, giving a single contiguous buffer large enough to hold `m * inter_dim * 2`
+/// BF16 bytes on full prefill chunks (`m == max_m`) across major SwiGLU LLMs at 0 B extra VRAM.
+#[cfg(any(test, feature = "cuda"))]
+pub(super) fn prefill_attn_arena_layout(
+    hidden: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    chunk: usize,
+) -> (usize, [usize; 5], [usize; 5]) {
+    let align256 = |n: usize| n.max(4).saturating_add(255) & !255usize;
+    let sizes = [
+        chunk.saturating_mul(hidden).saturating_mul(4).max(4),
+        chunk.saturating_mul(q_dim).saturating_mul(4).max(4),
+        chunk.saturating_mul(kv_dim).saturating_mul(4).max(4),
+        chunk.saturating_mul(kv_dim).saturating_mul(4).max(4),
+        chunk.saturating_mul(q_dim).saturating_mul(4).max(4),
+    ];
+    let mut offsets = [0usize; 5];
+    let mut total = 0usize;
+    for i in 0..5 {
+        offsets[i] = total;
+        total = total.saturating_add(align256(sizes[i]));
+    }
+    (total, offsets, sizes)
+}
+
+/// Non-owning 256-byte-aligned sub-view into an owning [`DeviceBuf`] arena.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub(super) struct DeviceView {
+    ptr: *mut c_void,
+    bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+unsafe impl Send for DeviceView {}
+#[cfg(feature = "cuda")]
+unsafe impl Sync for DeviceView {}
+
+#[cfg(feature = "cuda")]
+impl DeviceView {
+    #[inline]
+    pub(super) fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    #[inline]
+    pub(super) fn as_f32_ptr(&self) -> *mut f32 {
+        self.ptr as *mut f32
+    }
+
+    #[inline]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// Returns exact device scratchpad bytes required for `PrefillScratch::alloc(cfg, chunk)`.
 #[cfg(feature = "cuda")]
 pub fn prefill_scratch_bytes(cfg: &ResidentConfig, chunk: usize) -> usize {
@@ -1131,13 +1241,11 @@ pub fn prefill_scratch_bytes(cfg: &ResidentConfig, chunk: usize) -> usize {
     let max_pairs = chunk.saturating_mul(max_dim.div_ceil(8));
     let max_groups = chunk.saturating_mul(max_dim.div_ceil(64));
     let alloc_sz = |n: usize| n.max(4);
+    let (attn_arena_bytes, _, _) =
+        prefill_attn_arena_layout(cfg.hidden, cfg.q_dim, cfg.kv_dim, chunk);
     alloc_sz(chunk.saturating_mul(4))
         .saturating_add(alloc_sz(chunk.saturating_mul(cfg.hidden).saturating_mul(4)))
-        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.hidden).saturating_mul(4)))
-        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.q_dim).saturating_mul(4)))
-        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.kv_dim).saturating_mul(4)))
-        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.kv_dim).saturating_mul(4)))
-        .saturating_add(alloc_sz(chunk.saturating_mul(cfg.q_dim).saturating_mul(4)))
+        .saturating_add(alloc_sz(attn_arena_bytes))
         .saturating_add(alloc_sz(chunk.saturating_mul(cfg.hidden).saturating_mul(4)))
         .saturating_add(alloc_sz(
             chunk.saturating_mul(cfg.inter_dim).saturating_mul(4),
@@ -1155,11 +1263,14 @@ pub(super) struct PrefillScratch {
     pub(super) max_m: usize,
     pub(super) b_tokens: DeviceBuf,
     pub(super) b_hidden: DeviceBuf,
-    pub(super) b_normed: DeviceBuf,
-    pub(super) b_q: DeviceBuf,
-    pub(super) b_k: DeviceBuf,
-    pub(super) b_v: DeviceBuf,
-    pub(super) b_attn: DeviceBuf,
+    /// Contiguous backing arena for `b_normed`, `b_q`, `b_k`, `b_v`, and `b_attn`.
+    /// Dead during `SwiGLU -> down_w`, allowing 1-launch fused `SwiGLU -> BF16` at 0 B extra VRAM.
+    pub(super) attn_arena: DeviceBuf,
+    pub(super) b_normed: DeviceView,
+    pub(super) b_q: DeviceView,
+    pub(super) b_k: DeviceView,
+    pub(super) b_v: DeviceView,
+    pub(super) b_attn: DeviceView,
     pub(super) b_proj: DeviceBuf,
     pub(super) b_gate: DeviceBuf,
     pub(super) b_up: DeviceBuf,
@@ -1174,15 +1285,25 @@ impl PrefillScratch {
         let max_dim = cfg.hidden.max(cfg.q_dim).max(cfg.inter_dim);
         let max_pairs = max_m * max_dim.div_ceil(8);
         let max_groups = max_m * max_dim.div_ceil(64);
+        let (arena_bytes, offsets, sizes) =
+            prefill_attn_arena_layout(cfg.hidden, cfg.q_dim, cfg.kv_dim, max_m);
+        let attn_arena = DeviceBuf::alloc(arena_bytes)?;
+        let base = attn_arena.as_ptr();
+        // SAFETY: All offsets + sizes are 256B-aligned disjoint sub-regions inside `attn_arena`.
+        let view = |idx: usize| DeviceView {
+            ptr: unsafe { base.byte_add(offsets[idx]) },
+            bytes: sizes[idx],
+        };
         Ok(Self {
             max_m,
             b_tokens: DeviceBuf::alloc(max_m * 4)?,
             b_hidden: DeviceBuf::alloc(max_m * cfg.hidden * 4)?,
-            b_normed: DeviceBuf::alloc(max_m * cfg.hidden * 4)?,
-            b_q: DeviceBuf::alloc(max_m * cfg.q_dim * 4)?,
-            b_k: DeviceBuf::alloc(max_m * cfg.kv_dim * 4)?,
-            b_v: DeviceBuf::alloc(max_m * cfg.kv_dim * 4)?,
-            b_attn: DeviceBuf::alloc(max_m * cfg.q_dim * 4)?,
+            b_normed: view(0),
+            b_q: view(1),
+            b_k: view(2),
+            b_v: view(3),
+            b_attn: view(4),
+            attn_arena,
             b_proj: DeviceBuf::alloc(max_m * cfg.hidden * 4)?,
             b_gate: DeviceBuf::alloc(max_m * cfg.inter_dim * 4)?,
             b_up: DeviceBuf::alloc(max_m * cfg.inter_dim * 4)?,
@@ -1190,6 +1311,62 @@ impl PrefillScratch {
             b_x_scales: DeviceBuf::alloc(max_groups * 4)?,
             b_x_bias: DeviceBuf::alloc(max_groups * 4)?,
         })
+    }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        self.b_tokens.bytes()
+            + self.b_hidden.bytes()
+            + self.attn_arena.bytes()
+            + self.b_proj.bytes()
+            + self.b_gate.bytes()
+            + self.b_up.bytes()
+            + self.b_x_pairs.bytes()
+            + self.b_x_scales.bytes()
+            + self.b_x_bias.bytes()
+    }
+}
+
+#[cfg(test)]
+mod prefill_arena_tests {
+    use super::prefill_attn_arena_layout;
+
+    #[test]
+    fn test_attn_arena_fits_fused_swiglu_bf16_at_full_chunk() {
+        // (name, hidden, q_dim, kv_dim, inter_dim) across major SwiGLU LLMs.
+        let models = [
+            ("qwen2.5-0.5b", 896usize, 896usize, 128usize, 4864usize),
+            ("qwen3-0.6b", 1024, 2048, 1024, 3072),
+            ("qwen3-1.7b", 2048, 2048, 1024, 6144),
+            ("qwen3-4b", 2560, 4096, 1024, 9728),
+            ("qwen3-8b", 4096, 4096, 1024, 12288),
+            ("llama-3-8b", 4096, 4096, 1024, 14336),
+            ("qwen2.5-7b", 3584, 3584, 512, 18944),
+            ("qwen3-14b", 5120, 5120, 1024, 17408),
+            ("phi-4", 5120, 5120, 1280, 17920),
+            ("qwen3-32b", 5120, 8192, 1024, 25600),
+            ("gemma-3-12b", 3840, 4096, 2048, 15360),
+        ];
+        for max_m in [64usize, 256, 512] {
+            for &(name, hidden, q_dim, kv_dim, inter_dim) in &models {
+                let (arena_bytes, offsets, sizes) =
+                    prefill_attn_arena_layout(hidden, q_dim, kv_dim, max_m);
+                // Verify 256B alignment and non-overlap of all 5 sub-views.
+                for i in 0..5 {
+                    assert_eq!(offsets[i] % 256, 0, "{name} view {i} unaligned");
+                    let end = offsets[i] + sizes[i];
+                    if i + 1 < 5 {
+                        assert!(end <= offsets[i + 1], "{name} view {i} overlaps next");
+                    } else {
+                        assert!(end <= arena_bytes, "{name} view {i} exceeds arena");
+                    }
+                }
+                let down_bf16_bytes = max_m * inter_dim * 2;
+                assert!(
+                    arena_bytes >= down_bf16_bytes,
+                    "{name} max_m={max_m}: attn_arena ({arena_bytes} B) < down_bf16 ({down_bf16_bytes} B)"
+                );
+            }
+        }
     }
 }
 
