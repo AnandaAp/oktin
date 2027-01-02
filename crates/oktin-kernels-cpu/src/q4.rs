@@ -995,19 +995,27 @@ pub unsafe fn dot_q4_16rows_avx512_vnni(
         let ts = m.scales.as_ptr().add(tile * (16 * gpr));
 
         let mut acc = [_mm512_setzero_ps(); 16];
-        let mut bias = [0.0f32; 16];
+        let mut bias = _mm512_setzero_ps();
 
         for g in 0..gpr {
             let tpg = tp.add(g * 512);
             if g + 1 < gpr {
                 let next = tpg.add(512);
-                _mm_prefetch(next as *const i8, _MM_HINT_NTA);
-                _mm_prefetch(next.add(256) as *const i8, _MM_HINT_NTA);
+                _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(128) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(192) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(256) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(320) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(384) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(next.add(448) as *const i8, _MM_HINT_T0);
             }
             let tsg = ts.add(g * 16);
             let x64 = _mm512_loadu_si512(xp.add(g * 64) as *const __m512i);
             let xs = *x.q8_scales.get_unchecked(g);
             let xb = *x.q8_bias.get_unchecked(g);
+            let sw_v = _mm512_loadu_ps(tsg);
+            bias = _mm512_fmadd_ps(sw_v, _mm512_set1_ps(xb), bias);
 
             for k in 0..16 {
                 let pv = _mm256_loadu_si256(tpg.add(k * 32) as *const __m256i);
@@ -1017,12 +1025,13 @@ pub unsafe fn dot_q4_16rows_avx512_vnni(
                 let d16 = _mm512_dpbusd_epi32(zero, w64, x64);
                 let sw = *tsg.add(k);
                 acc[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d16), _mm512_set1_ps(sw * xs), acc[k]);
-                bias[k] += sw * xb;
             }
         }
 
+        let mut bias_arr = [0.0f32; 16];
+        _mm512_storeu_ps(bias_arr.as_mut_ptr(), bias);
         for k in 0..16 {
-            out16[k] = _mm512_reduce_add_ps(acc[k]) + bias[k];
+            out16[k] = _mm512_reduce_add_ps(acc[k]) + bias_arr[k];
         }
     }
 }
