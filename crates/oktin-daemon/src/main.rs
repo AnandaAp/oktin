@@ -1427,16 +1427,19 @@ fn format_run_speed_summary(
 
     let mut summary = if output_tokens > 1 && decode_s >= 1e-4 {
         let decode_tps = (output_tokens - 1) as f64 / decode_s;
-        format!("[{output_tokens} tok | {decode_tps:.2} tok/s | TTFT {ttft_fmt} | {total_s:.2}s")
+        format!("{output_tokens} tok · {decode_tps:.2} tok/s · TTFT {ttft_fmt} · {total_s:.2}s")
     } else {
-        format!("[{output_tokens} tok | TTFT {ttft_fmt} | {total_s:.2}s")
+        format!("{output_tokens} tok · TTFT {ttft_fmt} · {total_s:.2}s")
     };
 
     if cached_tokens > 0 {
-        summary.push_str(&format!(" | cache {cached_tokens}"));
+        summary.push_str(&format!(" · cache {cached_tokens}"));
     }
-    summary.push(']');
     Some(summary)
+}
+
+fn should_dim_stderr() -> bool {
+    io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
 fn stream_prompt(
@@ -1599,7 +1602,11 @@ fn stream_prompt(
                             client_decode_ms,
                             delta_chunks,
                         ) {
-                            eprintln!("{summary}");
+                            if should_dim_stderr() {
+                                eprintln!("\n\x1b[2m{summary}\x1b[0m");
+                            } else {
+                                eprintln!("\n{summary}");
+                            }
                         }
                     }
                 }
@@ -2352,7 +2359,7 @@ mod daemon_timeout_tests {
         let done = r#"{"id":"1-run-1","ok":true,"event":"done","usage":{"prompt_tokens":32,"cached_tokens":0,"output_tokens":51,"ttft_ms":250}}"#;
         let out = super::format_run_speed_summary(done, 2750.0, Some(255.0), Some(2500.0), 51)
             .expect("summary should be emitted");
-        assert_eq!(out, "[51 tok | 20.00 tok/s | TTFT 250 ms | 2.75s]");
+        assert_eq!(out, "51 tok · 20.00 tok/s · TTFT 250 ms · 2.75s");
     }
 
     #[test]
@@ -2360,10 +2367,7 @@ mod daemon_timeout_tests {
         let done = r#"{"id":"1-run-2","ok":true,"event":"done","usage":{"prompt_tokens":1024,"cached_tokens":512,"output_tokens":21,"ttft_ms":1450}}"#;
         let out = super::format_run_speed_summary(done, 3450.0, Some(1460.0), Some(2000.0), 21)
             .expect("summary should be emitted");
-        assert_eq!(
-            out,
-            "[21 tok | 10.00 tok/s | TTFT 1.45s | 3.45s | cache 512]"
-        );
+        assert_eq!(out, "21 tok · 10.00 tok/s · TTFT 1.45s · 3.45s · cache 512");
     }
 
     #[test]
@@ -2371,7 +2375,7 @@ mod daemon_timeout_tests {
         let single = r#"{"id":"1-run-3","ok":true,"event":"done","usage":{"prompt_tokens":8,"cached_tokens":0,"output_tokens":1,"ttft_ms":95}}"#;
         let out = super::format_run_speed_summary(single, 98.0, Some(96.0), Some(0.0), 1)
             .expect("single-token summary should be emitted");
-        assert_eq!(out, "[1 tok | TTFT 95 ms | 0.10s]");
+        assert_eq!(out, "1 tok · TTFT 95 ms · 0.10s");
 
         let empty = r#"{"id":"1-run-4","ok":true,"event":"done","usage":{"prompt_tokens":8,"cached_tokens":0,"output_tokens":0,"ttft_ms":40}}"#;
         assert_eq!(
@@ -2385,6 +2389,6 @@ mod daemon_timeout_tests {
         let done = r#"{"id":"1-run-5","ok":true,"event":"done"}"#;
         let out = super::format_run_speed_summary(done, 1200.0, Some(200.0), Some(1000.0), 11)
             .expect("fallback summary should use delta count and client timers");
-        assert_eq!(out, "[11 tok | 10.00 tok/s | TTFT 200 ms | 1.20s]");
+        assert_eq!(out, "11 tok · 10.00 tok/s · TTFT 200 ms · 1.20s");
     }
 }
