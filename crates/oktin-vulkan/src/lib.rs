@@ -188,8 +188,14 @@ pub fn probe_device_summary() -> Option<VulkanDeviceSummary> {
 }
 
 #[cfg(feature = "vulkan")]
+mod pipeline_table;
+
+#[cfg(feature = "vulkan")]
 mod runtime {
     use super::VulkanError;
+    use super::pipeline_table::{
+        DeviceArena, PipelineTable, SubgroupCapabilities, cmd_compute_barrier, cmd_record_dispatch,
+    };
     use ash::vk;
     use std::ffi::CStr;
     use std::sync::Mutex;
@@ -473,6 +479,32 @@ mod runtime {
             Ok(())
         }
 
+        fn ensure_capacity(
+            &mut self,
+            device: &ash::Device,
+            mem_props: &vk::PhysicalDeviceMemoryProperties,
+            needed_bytes: usize,
+        ) -> Result<(), VulkanError> {
+            self.ensure(device, mem_props, false, true, needed_bytes)
+        }
+
+        #[inline]
+        fn write(&mut self, src: &[u8]) {
+            self.write_bytes(src);
+        }
+
+        #[inline]
+        fn read_vec(&self, len: usize) -> Vec<u8> {
+            debug_assert!(len <= self.capacity && !self.ptr.is_null());
+            let mut out = vec![0u8; len];
+            if len > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), len);
+                }
+            }
+            out
+        }
+
         fn write_bytes(&mut self, src: &[u8]) {
             debug_assert!(src.len() <= self.capacity);
             if !src.is_empty() {
@@ -557,6 +589,11 @@ mod runtime {
         out0: MappedScratchBuf,
         out1: MappedScratchBuf,
         out2: MappedScratchBuf,
+        in0: MappedScratchBuf,
+        in1: MappedScratchBuf,
+        in2: MappedScratchBuf,
+        in3: MappedScratchBuf,
+        out: MappedScratchBuf,
     }
 
     // SAFETY: `VulkanScratch` is only accessed through `Mutex<VulkanScratch>`.
@@ -582,10 +619,10 @@ mod runtime {
             };
             let pool_sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(64)];
+                .descriptor_count(256)];
             let dp_ci = vk::DescriptorPoolCreateInfo::default()
                 .pool_sizes(&pool_sizes)
-                .max_sets(16);
+                .max_sets(64);
             let desc_pool = match unsafe { device.create_descriptor_pool(&dp_ci, None) } {
                 Ok(p) => p,
                 Err(e) => {
@@ -612,6 +649,11 @@ mod runtime {
                 out0: MappedScratchBuf::empty(),
                 out1: MappedScratchBuf::empty(),
                 out2: MappedScratchBuf::empty(),
+                in0: MappedScratchBuf::empty(),
+                in1: MappedScratchBuf::empty(),
+                in2: MappedScratchBuf::empty(),
+                in3: MappedScratchBuf::empty(),
+                out: MappedScratchBuf::empty(),
             })
         }
 
@@ -812,6 +854,11 @@ mod runtime {
             self.out0.destroy(device);
             self.out1.destroy(device);
             self.out2.destroy(device);
+            self.in0.destroy(device);
+            self.in1.destroy(device);
+            self.in2.destroy(device);
+            self.in3.destroy(device);
+            self.out.destroy(device);
             unsafe {
                 if self.desc_pool != vk::DescriptorPool::null() {
                     device.destroy_descriptor_pool(self.desc_pool, None);
@@ -860,19 +907,6 @@ mod runtime {
         )
     }
 
-    fn destroy_pipeline_triple(
-        device: &ash::Device,
-        dsl: vk::DescriptorSetLayout,
-        pl: vk::PipelineLayout,
-        pipe: vk::Pipeline,
-    ) {
-        unsafe {
-            device.destroy_pipeline(pipe, None);
-            device.destroy_pipeline_layout(pl, None);
-            device.destroy_descriptor_set_layout(dsl, None);
-        }
-    }
-
     #[inline]
     fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
         debug_assert_eq!(x.len(), w.len());
@@ -901,25 +935,26 @@ mod runtime {
         device: ash::Device,
         queue: vk::Queue,
         queue_family_index: u32,
+        dedicated_compute_queue: bool,
+        device_local_vram_bytes: u64,
+        subgroup_caps: SubgroupCapabilities,
         mem_props: vk::PhysicalDeviceMemoryProperties,
         is_unified_memory: bool,
         max_storage_buffer_range: u64,
         max_compute_work_group_count_x: u32,
         cmd_pool: vk::CommandPool,
-        q4_dsl: vk::DescriptorSetLayout,
-        q4_pl: vk::PipelineLayout,
-        q4_pipe: vk::Pipeline,
-        rms_dsl: vk::DescriptorSetLayout,
-        rms_pl: vk::PipelineLayout,
-        rms_pipe: vk::Pipeline,
-        res_rms_dsl: vk::DescriptorSetLayout,
-        res_rms_pl: vk::PipelineLayout,
-        res_rms_pipe: vk::Pipeline,
-        swiglu_dsl: vk::DescriptorSetLayout,
-        swiglu_pl: vk::PipelineLayout,
-        swiglu_pipe: vk::Pipeline,
         scratch: Mutex<VulkanScratch>,
+        pipelines: PipelineTable,
         pub device_name: String,
+    }
+
+    struct DispatchSpec<'a> {
+        pipe: &'a super::pipeline_table::CachedPipeline,
+        bufs: &'a [(vk::Buffer, u64)],
+        push_consts: &'a [u8],
+        groups_x: u32,
+        out_buf_mem: vk::DeviceMemory,
+        out_len_bytes: usize,
     }
 
     impl VulkanComputeDevice {
@@ -959,6 +994,8 @@ mod runtime {
                 u64,
                 u32,
                 u32,
+                bool,
+                u32,
                 String,
             )> = None;
             for pdev in pdevs {
@@ -969,18 +1006,18 @@ mod runtime {
                 let qfams = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
                 // Prefer a dedicated async COMPUTE queue family (no GRAPHICS bit) when exposed
                 // (e.g. Intel Arc A750 qfam[1]); fall back to any COMPUTE-capable family.
-                let Some(qfi) = qfams
+                let dedicated_pos = qfams.iter().position(|q| {
+                    q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                });
+                let (qfi, dedicated) = if let Some(idx) = dedicated_pos {
+                    (idx, true)
+                } else if let Some(idx) = qfams
                     .iter()
-                    .position(|q| {
-                        q.queue_flags.contains(vk::QueueFlags::COMPUTE)
-                            && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                    })
-                    .or_else(|| {
-                        qfams
-                            .iter()
-                            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-                    })
-                else {
+                    .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                {
+                    (idx, false)
+                } else {
                     continue;
                 };
                 let score = match props.device_type {
@@ -998,6 +1035,8 @@ mod runtime {
                         props.limits.max_storage_buffer_range as u64,
                         props.limits.max_compute_work_group_count[0],
                         qfi as u32,
+                        dedicated,
+                        props.vendor_id,
                         name,
                     ));
                 }
@@ -1009,12 +1048,15 @@ mod runtime {
                 max_storage_buffer_range,
                 max_compute_work_group_count_x,
                 queue_family_index,
+                dedicated_compute_queue,
+                vendor_id,
                 device_name,
             )) = best
             else {
                 unsafe { instance.destroy_instance(None) };
                 return Err(VulkanError::NoComputeQueue);
             };
+            let subgroup_caps = SubgroupCapabilities::query(&instance, pdev, vendor_id);
 
             let priorities = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
@@ -1038,6 +1080,14 @@ mod runtime {
                     .all(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
             let is_unified_memory = device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
                 || (device_type != vk::PhysicalDeviceType::DISCRETE_GPU && all_heaps_device_local);
+            let device_local_vram_bytes: u64 = (0..mem_props.memory_heap_count as usize)
+                .filter(|&i| {
+                    mem_props.memory_heaps[i]
+                        .flags
+                        .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                })
+                .map(|i| mem_props.memory_heaps[i].size)
+                .sum();
 
             let pool_ci = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(queue_family_index)
@@ -1055,8 +1105,8 @@ mod runtime {
                 }
             };
 
-            let (q4_dsl, q4_pl, q4_pipe) = match Self::build_pipeline(&device, Q4_GEMV_SPV, 4, 8) {
-                Ok(t) => t,
+            let pipelines = match PipelineTable::new(&device, ALL_SPIRV_MODULES) {
+                Ok(p) => p,
                 Err(e) => {
                     unsafe {
                         device.destroy_command_pool(cmd_pool, None);
@@ -1066,55 +1116,11 @@ mod runtime {
                     return Err(e);
                 }
             };
-            let (rms_dsl, rms_pl, rms_pipe) = match Self::build_pipeline(&device, RMSNORM_SPV, 3, 8)
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    destroy_pipeline_triple(&device, q4_dsl, q4_pl, q4_pipe);
-                    unsafe {
-                        device.destroy_command_pool(cmd_pool, None);
-                        device.destroy_device(None);
-                        instance.destroy_instance(None);
-                    }
-                    return Err(e);
-                }
-            };
-            let (res_rms_dsl, res_rms_pl, res_rms_pipe) =
-                match Self::build_pipeline(&device, RESIDUAL_ADD_RMSNORM_SPV, 4, 8) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        destroy_pipeline_triple(&device, rms_dsl, rms_pl, rms_pipe);
-                        destroy_pipeline_triple(&device, q4_dsl, q4_pl, q4_pipe);
-                        unsafe {
-                            device.destroy_command_pool(cmd_pool, None);
-                            device.destroy_device(None);
-                            instance.destroy_instance(None);
-                        }
-                        return Err(e);
-                    }
-                };
-            let (swiglu_dsl, swiglu_pl, swiglu_pipe) =
-                match Self::build_pipeline(&device, SWIGLU_FUSED_SPV, 3, 4) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        destroy_pipeline_triple(&device, res_rms_dsl, res_rms_pl, res_rms_pipe);
-                        destroy_pipeline_triple(&device, rms_dsl, rms_pl, rms_pipe);
-                        destroy_pipeline_triple(&device, q4_dsl, q4_pl, q4_pipe);
-                        unsafe {
-                            device.destroy_command_pool(cmd_pool, None);
-                            device.destroy_device(None);
-                            instance.destroy_instance(None);
-                        }
-                        return Err(e);
-                    }
-                };
             let scratch = match VulkanScratch::new(&device, cmd_pool) {
                 Ok(s) => s,
                 Err(e) => {
-                    destroy_pipeline_triple(&device, swiglu_dsl, swiglu_pl, swiglu_pipe);
-                    destroy_pipeline_triple(&device, res_rms_dsl, res_rms_pl, res_rms_pipe);
-                    destroy_pipeline_triple(&device, rms_dsl, rms_pl, rms_pipe);
-                    destroy_pipeline_triple(&device, q4_dsl, q4_pl, q4_pipe);
+                    let mut pipelines = pipelines;
+                    pipelines.destroy(&device);
                     unsafe {
                         device.destroy_command_pool(cmd_pool, None);
                         device.destroy_device(None);
@@ -1130,104 +1136,18 @@ mod runtime {
                 device,
                 queue,
                 queue_family_index,
+                dedicated_compute_queue,
+                device_local_vram_bytes,
+                subgroup_caps,
                 mem_props,
                 is_unified_memory,
                 max_storage_buffer_range,
                 max_compute_work_group_count_x,
                 cmd_pool,
-                q4_dsl,
-                q4_pl,
-                q4_pipe,
-                rms_dsl,
-                rms_pl,
-                rms_pipe,
-                res_rms_dsl,
-                res_rms_pl,
-                res_rms_pipe,
-                swiglu_dsl,
-                swiglu_pl,
-                swiglu_pipe,
                 scratch: Mutex::new(scratch),
+                pipelines,
                 device_name,
             })
-        }
-
-        fn build_pipeline(
-            device: &ash::Device,
-            spv_bytes: &[u8],
-            num_bindings: u32,
-            push_const_bytes: u32,
-        ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), VulkanError>
-        {
-            let words = bytes_to_words(spv_bytes);
-            let sm_ci = vk::ShaderModuleCreateInfo::default().code(&words);
-            let sm = unsafe { device.create_shader_module(&sm_ci, None) }
-                .map_err(|e| VulkanError::DriverError(format!("create_shader_module: {e}")))?;
-
-            let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..num_bindings)
-                .map(|b| {
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(b)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                })
-                .collect();
-            let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-            let dsl = match unsafe { device.create_descriptor_set_layout(&dsl_ci, None) } {
-                Ok(d) => d,
-                Err(e) => {
-                    unsafe { device.destroy_shader_module(sm, None) };
-                    return Err(VulkanError::DriverError(format!("create_dsl: {e}")));
-                }
-            };
-
-            let pc_ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .offset(0)
-                .size(push_const_bytes)];
-            let set_layouts = [dsl];
-            let pl_ci = vk::PipelineLayoutCreateInfo::default()
-                .set_layouts(&set_layouts)
-                .push_constant_ranges(&pc_ranges);
-            let pl = match unsafe { device.create_pipeline_layout(&pl_ci, None) } {
-                Ok(p) => p,
-                Err(e) => {
-                    unsafe {
-                        device.destroy_descriptor_set_layout(dsl, None);
-                        device.destroy_shader_module(sm, None);
-                    }
-                    return Err(VulkanError::DriverError(format!(
-                        "create_pipeline_layout: {e}"
-                    )));
-                }
-            };
-
-            let entry_name = c"main";
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(sm)
-                .name(entry_name);
-            let cp_ci = [vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(pl)];
-            let pipe = match unsafe {
-                device.create_compute_pipelines(vk::PipelineCache::null(), &cp_ci, None)
-            } {
-                Ok(pipes) => pipes[0],
-                Err((_, e)) => {
-                    unsafe {
-                        device.destroy_pipeline_layout(pl, None);
-                        device.destroy_descriptor_set_layout(dsl, None);
-                        device.destroy_shader_module(sm, None);
-                    }
-                    return Err(VulkanError::DriverError(format!(
-                        "create_compute_pipeline: {e}"
-                    )));
-                }
-            };
-            unsafe { device.destroy_shader_module(sm, None) };
-            Ok((dsl, pl, pipe))
         }
 
         fn find_host_coherent_mem(&self, type_bits: u32) -> Result<u32, VulkanError> {
@@ -1471,6 +1391,90 @@ mod runtime {
                     "q4_g64_gemv requires in_dim multiple of 64, got {in_dim}"
                 )));
             }
+            Ok(range)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_with_scratch(
+            &self,
+            scratch: &mut VulkanScratch,
+            pipe: &super::pipeline_table::CachedPipeline,
+            bufs: &[(vk::Buffer, u64)],
+            push_consts: &[u8],
+            groups_x: u32,
+            groups_y: u32,
+        ) -> Result<(), VulkanError> {
+            unsafe {
+                self.device
+                    .reset_descriptor_pool(scratch.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                    .map_err(|e| VulkanError::DriverError(format!("reset_dpool: {e}")))?;
+                self.device
+                    .reset_command_buffer(scratch.cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| VulkanError::DriverError(format!("reset_cmd: {e}")))?;
+                let bi = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                self.device
+                    .begin_command_buffer(scratch.cmd, &bi)
+                    .map_err(|e| VulkanError::DriverError(format!("begin_cmd: {e}")))?;
+                cmd_record_dispatch(
+                    &self.device,
+                    scratch.desc_pool,
+                    scratch.cmd,
+                    pipe,
+                    bufs,
+                    push_consts,
+                    groups_x,
+                    groups_y,
+                )?;
+                self.device
+                    .end_command_buffer(scratch.cmd)
+                    .map_err(|e| VulkanError::DriverError(format!("end_cmd: {e}")))?;
+
+                self.device
+                    .reset_fences(&[scratch.fence])
+                    .map_err(|e| VulkanError::DriverError(format!("reset_fence: {e}")))?;
+                let submits = [
+                    vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&scratch.cmd))
+                ];
+                self.device
+                    .queue_submit(self.queue, &submits, scratch.fence)
+                    .map_err(|e| VulkanError::DriverError(format!("queue_submit: {e}")))?;
+                self.device
+                    .wait_for_fences(&[scratch.fence], true, u64::MAX)
+                    .map_err(|e| VulkanError::DriverError(format!("wait_for_fences: {e}")))?;
+            }
+            Ok(())
+        }
+
+        fn dispatch_and_read(&self, spec: DispatchSpec<'_>) -> Result<Vec<u8>, VulkanError> {
+            let DispatchSpec {
+                pipe,
+                bufs,
+                push_consts,
+                groups_x,
+                out_buf_mem,
+                out_len_bytes,
+            } = spec;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            self.dispatch_with_scratch(&mut scratch, pipe, bufs, push_consts, groups_x, 1)?;
+            unsafe {
+                let mut out = vec![0u8; out_len_bytes];
+                let ptr = self
+                    .device
+                    .map_memory(
+                        out_buf_mem,
+                        0,
+                        out_len_bytes.max(16) as u64,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                    .map_err(|e| VulkanError::DriverError(format!("map_out: {e}")))?;
+                std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), out_len_bytes);
+                self.device.unmap_memory(out_buf_mem);
+                Ok(out)
+            }
             let out_u32 = u32::try_from(out_dim).map_err(|_| {
                 VulkanError::DriverError(format!("out_dim {out_dim} exceeds u32::MAX"))
             })?;
@@ -1570,9 +1574,7 @@ mod runtime {
                 sc.begin_batch(&self.device, self.queue)?;
                 sc.record_dispatch(
                     &self.device,
-                    self.q4_dsl,
-                    self.q4_pl,
-                    self.q4_pipe,
+                    &self.pipelines.q4_gemv,
                     &[
                         (sc.w_tmp.buf, w_range),
                         (sc.s_tmp.buf, s_range),
@@ -1642,9 +1644,7 @@ mod runtime {
             sc.begin_batch(&self.device, self.queue)?;
             sc.record_dispatch(
                 &self.device,
-                self.rms_dsl,
-                self.rms_pl,
-                self.rms_pipe,
+                &self.pipelines.rmsnorm,
                 &[
                     (sc.h.buf, range),
                     (sc.norm_w.buf, range),
@@ -1657,8 +1657,1042 @@ mod runtime {
             Ok(sc.normed.read_f32(n))
         }
 
+        /// Returns the cached 18-shader [`PipelineTable`].
+        pub fn pipelines(&self) -> &PipelineTable {
+            &self.pipelines
+        }
+
+        /// Returns probed hardware subgroup capabilities for this Vulkan device.
+        pub fn subgroup_caps(&self) -> SubgroupCapabilities {
+            self.subgroup_caps
+        }
+
+        /// Allocates a `DEVICE_LOCAL` arena buffer (with UMA `HOST_VISIBLE` fallback).
+        pub fn alloc_arena(&self, size_bytes: u64) -> Result<DeviceArena, VulkanError> {
+            DeviceArena::new(
+                &self.device,
+                &self.mem_props,
+                size_bytes,
+                vk::BufferUsageFlags::empty(),
+            )
+        }
+
+        /// Destroys a [`DeviceArena`] previously allocated on this device.
+        pub fn free_arena(&self, mut arena: DeviceArena) {
+            arena.destroy(&self.device);
+        }
+
+        /// Zero-fills a [`DeviceArena`] via `vkCmdFillBuffer(0)` (`ZdrMode::Strict` wipe).
+        pub fn zero_fill_arena(&self, arena: &DeviceArena) -> Result<(), VulkanError> {
+            let scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            unsafe {
+                self.device
+                    .reset_command_buffer(scratch.cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| VulkanError::DriverError(format!("reset_cmd: {e}")))?;
+                let bi = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                self.device
+                    .begin_command_buffer(scratch.cmd, &bi)
+                    .map_err(|e| VulkanError::DriverError(format!("begin_cmd: {e}")))?;
+                arena.cmd_zero_fill(&self.device, scratch.cmd);
+                cmd_compute_barrier(&self.device, scratch.cmd);
+                self.device
+                    .end_command_buffer(scratch.cmd)
+                    .map_err(|e| VulkanError::DriverError(format!("end_cmd: {e}")))?;
+                self.device
+                    .reset_fences(&[scratch.fence])
+                    .map_err(|e| VulkanError::DriverError(format!("reset_fence: {e}")))?;
+                let submits = [
+                    vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&scratch.cmd))
+                ];
+                self.device
+                    .queue_submit(self.queue, &submits, scratch.fence)
+                    .map_err(|e| VulkanError::DriverError(format!("queue_submit: {e}")))?;
+                self.device
+                    .wait_for_fences(&[scratch.fence], true, u64::MAX)
+                    .map_err(|e| VulkanError::DriverError(format!("wait_for_fences: {e}")))?;
+            }
+            Ok(())
+        }
+
+        fn as_bytes<T>(slice: &[T]) -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr() as *const u8,
+                    std::mem::size_of_val(slice),
+                )
+            }
+        }
+
+        fn bytes_to_f32(raw: &[u8]) -> Vec<f32> {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+
+        fn bytes_to_i32(raw: &[u8]) -> Vec<i32> {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+
+        fn bytes_to_u32(raw: &[u8]) -> Vec<u32> {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+
+        /// Dispatches `embed_lookup` shader against `table [vocab, hidden]`.
+        pub fn embed_lookup(
+            &self,
+            table: &[f32],
+            vocab: usize,
+            hidden: usize,
+            token_id: u32,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let t_bytes = Self::as_bytes(table);
+            let out_bytes = hidden * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, t_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, out_bytes)?;
+            scratch.in0.write(t_bytes);
+            let mut pc = [0u8; 12];
+            pc[0..4].copy_from_slice(&token_id.to_le_bytes());
+            pc[4..8].copy_from_slice(&(hidden as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&(vocab as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, t_bytes.len().max(16) as u64),
+                (scratch.out.buf, out_bytes.max(16) as u64),
+            ];
+            let groups_x = (hidden as u32).div_ceil(64).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.embed_lookup,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(out_bytes)))
+        }
+
+        /// Dispatches fused `residual_add_rmsnorm` shader, updating `residual` in place.
+        pub fn residual_add_rmsnorm(
+            &self,
+            residual: &mut [f32],
+            delta: &[f32],
+            w: &[f32],
+            eps: f32,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let n = residual.len().min(delta.len()).min(w.len());
+            let byte_len = n * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch.in0.write(Self::as_bytes(&residual[..n]));
+            scratch.in1.write(Self::as_bytes(&delta[..n]));
+            scratch.in2.write(Self::as_bytes(&w[..n]));
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&eps.to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, byte_len.max(16) as u64),
+                (scratch.in1.buf, byte_len.max(16) as u64),
+                (scratch.in2.buf, byte_len.max(16) as u64),
+                (scratch.out.buf, byte_len.max(16) as u64),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.residual_add_rmsnorm,
+                &bufs,
+                &pc,
+                1,
+                1,
+            )?;
+            let updated = Self::bytes_to_f32(&scratch.in0.read_vec(byte_len));
+            residual[..n].copy_from_slice(&updated);
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(byte_len)))
+        }
+
+        /// Dispatches per-group (G=64) symmetric `quantize_act_q8` activation quantizer.
+        pub fn quantize_act_q8(&self, x: &[f32]) -> Result<(Vec<i32>, Vec<f32>), VulkanError> {
+            let n = x.len();
+            let groups = n.div_ceil(64).max(1);
+            let x_bytes = Self::as_bytes(x);
+            let q_bytes = n * 4;
+            let s_bytes = groups * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, x_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, q_bytes)?;
+            scratch
+                .out1
+                .ensure_capacity(&self.device, &self.mem_props, s_bytes)?;
+            scratch.in0.write(x_bytes);
+            let pc = (n as u32).to_le_bytes();
+            let bufs = [
+                (scratch.in0.buf, x_bytes.len().max(16) as u64),
+                (scratch.out.buf, q_bytes.max(16) as u64),
+                (scratch.out1.buf, s_bytes.max(16) as u64),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.quantize_act_q8,
+                &bufs,
+                &pc,
+                groups as u32,
+                1,
+            )?;
+            let q = Self::bytes_to_i32(&scratch.out.read_vec(q_bytes));
+            let s = Self::bytes_to_f32(&scratch.out1.read_vec(s_bytes));
+            Ok((q, s))
+        }
+
+        /// Dispatches batched `gemm_prefill` Q4_G64 GEMM for prompt prefill.
+        pub fn gemm_prefill(
+            &self,
+            packed: &[u8],
+            scales: &[f32],
+            x: &[f32],
+            batch_m: usize,
+            out_dim: usize,
+            in_dim: usize,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let s_bytes = Self::as_bytes(scales);
+            let x_bytes = Self::as_bytes(x);
+            let y_bytes = batch_m * out_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, packed.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, s_bytes.len())?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, x_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, y_bytes)?;
+            scratch.in0.write(packed);
+            scratch.in1.write(s_bytes);
+            scratch.in2.write(x_bytes);
+            let mut pc = [0u8; 12];
+            pc[0..4].copy_from_slice(&(batch_m as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(out_dim as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&(in_dim as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, packed.len().max(16) as u64),
+                (scratch.in1.buf, s_bytes.len().max(16) as u64),
+                (scratch.in2.buf, x_bytes.len().max(16) as u64),
+                (scratch.out.buf, y_bytes.max(16) as u64),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.gemm_prefill,
+                &bufs,
+                &pc,
+                out_dim as u32,
+                batch_m as u32,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(y_bytes)))
+        }
+
+        /// Dispatches fused `qkv_proj_fused` Q4_G64 projection into `(q, k, v)`.
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        pub fn qkv_proj_fused(
+            &self,
+            packed: &[u8],
+            scales: &[f32],
+            x: &[f32],
+            q_dim: usize,
+            k_dim: usize,
+            v_dim: usize,
+            in_dim: usize,
+        ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), VulkanError> {
+            let s_bytes = Self::as_bytes(scales);
+            let x_bytes = Self::as_bytes(x);
+            let q_bytes = q_dim * 4;
+            let k_bytes = k_dim * 4;
+            let v_bytes = v_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, packed.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, s_bytes.len())?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, x_bytes.len())?;
+            scratch
+                .in3
+                .ensure_capacity(&self.device, &self.mem_props, v_bytes)?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, q_bytes)?;
+            scratch
+                .out1
+                .ensure_capacity(&self.device, &self.mem_props, k_bytes)?;
+            scratch.in0.write(packed);
+            scratch.in1.write(s_bytes);
+            scratch.in2.write(x_bytes);
+            let mut pc = [0u8; 16];
+            pc[0..4].copy_from_slice(&(q_dim as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(k_dim as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&(v_dim as u32).to_le_bytes());
+            pc[12..16].copy_from_slice(&(in_dim as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, packed.len().max(16) as u64),
+                (scratch.in1.buf, s_bytes.len().max(16) as u64),
+                (scratch.in2.buf, x_bytes.len().max(16) as u64),
+                (scratch.out.buf, q_bytes.max(16) as u64),
+                (scratch.out1.buf, k_bytes.max(16) as u64),
+                (scratch.in3.buf, v_bytes.max(16) as u64),
+            ];
+            let groups_x = (q_dim + k_dim + v_dim) as u32;
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.qkv_proj_fused,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            let q = Self::bytes_to_f32(&scratch.out.read_vec(q_bytes));
+            let k = Self::bytes_to_f32(&scratch.out1.read_vec(k_bytes));
+            let v = Self::bytes_to_f32(&scratch.in3.read_vec(v_bytes));
+            Ok((q, k, v))
+        }
+
+        /// Dispatches fused `swiglu_fused` activation (`silu(gate) * up`).
+        pub fn swiglu_fused(&self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, VulkanError> {
+            let n = gate.len().min(up.len());
+            let byte_len = n * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch.in0.write(Self::as_bytes(&gate[..n]));
+            scratch.in1.write(Self::as_bytes(&up[..n]));
+            let pc = (n as u32).to_le_bytes();
+            let bufs = [
+                (scratch.in0.buf, byte_len.max(16) as u64),
+                (scratch.in1.buf, byte_len.max(16) as u64),
+                (scratch.out.buf, byte_len.max(16) as u64),
+            ];
+            let groups_x = (n as u32).div_ceil(128).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.swiglu_fused,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(byte_len)))
+        }
+
+        /// Dispatches in-place half-split `rope_apply` shader.
+        pub fn rope_apply(
+            &self,
+            qk: &mut [f32],
+            num_heads: usize,
+            head_dim: usize,
+            pos: usize,
+            theta: f32,
+        ) -> Result<(), VulkanError> {
+            let byte_len = num_heads * head_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            scratch
+                .in0
+                .write(Self::as_bytes(&qk[..num_heads * head_dim]));
+            let mut pc = [0u8; 16];
+            pc[0..4].copy_from_slice(&(num_heads as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(head_dim as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&(pos as u32).to_le_bytes());
+            pc[12..16].copy_from_slice(&theta.to_le_bytes());
+            let bufs = [(scratch.in0.buf, byte_len.max(16) as u64)];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.rope_apply,
+                &bufs,
+                &pc,
+                num_heads as u32,
+                1,
+            )?;
+            let out = Self::bytes_to_f32(&scratch.in0.read_vec(byte_len));
+            qk[..num_heads * head_dim].copy_from_slice(&out);
+            Ok(())
+        }
+
+        /// Dispatches `kv_append` shader into host-supplied KV slices.
+        pub fn kv_append(
+            &self,
+            k_cache: &mut [f32],
+            v_cache: &mut [f32],
+            k_src: &[f32],
+            v_src: &[f32],
+            pos: usize,
+        ) -> Result<(), VulkanError> {
+            let kv_dim = k_src.len().min(v_src.len());
+            let cache_bytes = k_cache.len().min(v_cache.len()) * 4;
+            let src_bytes = kv_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, cache_bytes)?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, cache_bytes)?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, src_bytes)?;
+            scratch
+                .in3
+                .ensure_capacity(&self.device, &self.mem_props, src_bytes)?;
+            scratch.in0.write(Self::as_bytes(k_cache));
+            scratch.in1.write(Self::as_bytes(v_cache));
+            scratch.in2.write(Self::as_bytes(&k_src[..kv_dim]));
+            scratch.in3.write(Self::as_bytes(&v_src[..kv_dim]));
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(pos as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(kv_dim as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, cache_bytes.max(16) as u64),
+                (scratch.in1.buf, cache_bytes.max(16) as u64),
+                (scratch.in2.buf, src_bytes.max(16) as u64),
+                (scratch.in3.buf, src_bytes.max(16) as u64),
+            ];
+            let groups_x = (kv_dim as u32).div_ceil(128).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.kv_append,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            let k_out = Self::bytes_to_f32(&scratch.in0.read_vec(cache_bytes));
+            let v_out = Self::bytes_to_f32(&scratch.in1.read_vec(cache_bytes));
+            k_cache[..k_out.len()].copy_from_slice(&k_out);
+            v_cache[..v_out.len()].copy_from_slice(&v_out);
+            Ok(())
+        }
+
+        /// Dispatches online-softmax GQA `attention_decode` shader.
+        #[allow(clippy::too_many_arguments)]
+        pub fn attention_decode(
+            &self,
+            q: &[f32],
+            k_cache: &[f32],
+            v_cache: &[f32],
+            num_heads: usize,
+            num_kv_heads: usize,
+            head_dim: usize,
+            seq_len: usize,
+            scale: f32,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let q_bytes = Self::as_bytes(q);
+            let k_bytes = Self::as_bytes(k_cache);
+            let v_bytes = Self::as_bytes(v_cache);
+            let out_bytes = num_heads * head_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, q_bytes.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, k_bytes.len())?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, v_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, out_bytes)?;
+            scratch.in0.write(q_bytes);
+            scratch.in1.write(k_bytes);
+            scratch.in2.write(v_bytes);
+            let mut pc = [0u8; 20];
+            pc[0..4].copy_from_slice(&(num_heads as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(num_kv_heads as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
+            pc[12..16].copy_from_slice(&(seq_len as u32).to_le_bytes());
+            pc[16..20].copy_from_slice(&scale.to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, q_bytes.len().max(16) as u64),
+                (scratch.in1.buf, k_bytes.len().max(16) as u64),
+                (scratch.in2.buf, v_bytes.len().max(16) as u64),
+                (scratch.out.buf, out_bytes.max(16) as u64),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.attention_decode,
+                &bufs,
+                &pc,
+                num_heads as u32,
+                1,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(out_bytes)))
+        }
+
+        /// Dispatches causal batched GQA `attention_prefill` shader.
+        #[allow(clippy::too_many_arguments)]
+        pub fn attention_prefill(
+            &self,
+            q: &[f32],
+            k_cache: &[f32],
+            v_cache: &[f32],
+            batch_m: usize,
+            start_pos: usize,
+            num_heads: usize,
+            num_kv_heads: usize,
+            head_dim: usize,
+            scale: f32,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let q_bytes = Self::as_bytes(q);
+            let k_bytes = Self::as_bytes(k_cache);
+            let v_bytes = Self::as_bytes(v_cache);
+            let out_bytes = batch_m * num_heads * head_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, q_bytes.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, k_bytes.len())?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, v_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, out_bytes)?;
+            scratch.in0.write(q_bytes);
+            scratch.in1.write(k_bytes);
+            scratch.in2.write(v_bytes);
+            let mut pc = [0u8; 24];
+            pc[0..4].copy_from_slice(&(batch_m as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(start_pos as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&(num_heads as u32).to_le_bytes());
+            pc[12..16].copy_from_slice(&(num_kv_heads as u32).to_le_bytes());
+            pc[16..20].copy_from_slice(&(head_dim as u32).to_le_bytes());
+            pc[20..24].copy_from_slice(&scale.to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, q_bytes.len().max(16) as u64),
+                (scratch.in1.buf, k_bytes.len().max(16) as u64),
+                (scratch.in2.buf, v_bytes.len().max(16) as u64),
+                (scratch.out.buf, out_bytes.max(16) as u64),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.attention_prefill,
+                &bufs,
+                &pc,
+                num_heads as u32,
+                batch_m as u32,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(out_bytes)))
+        }
+
+        /// Dispatches `mla_absorb_kv` latent projection absorption shader.
+        pub fn mla_absorb_kv(
+            &self,
+            latent: &[f32],
+            w: &[f32],
+            latent_dim: usize,
+            out_dim: usize,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let l_bytes = Self::as_bytes(latent);
+            let w_bytes = Self::as_bytes(w);
+            let out_bytes = out_dim * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, l_bytes.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, w_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, out_bytes)?;
+            scratch.in0.write(l_bytes);
+            scratch.in1.write(w_bytes);
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(latent_dim as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(out_dim as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, l_bytes.len().max(16) as u64),
+                (scratch.in1.buf, w_bytes.len().max(16) as u64),
+                (scratch.out.buf, out_bytes.max(16) as u64),
+            ];
+            let groups_x = (out_dim as u32).div_ceil(64).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.mla_absorb_kv,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(out_bytes)))
+        }
+
+        /// Dispatches sparse `moe_route_gather` weighted expert combine shader.
+        pub fn moe_route_gather(
+            &self,
+            experts: &[f32],
+            weights: &[f32],
+            top_k: usize,
+            hidden: usize,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let e_bytes = Self::as_bytes(experts);
+            let w_bytes = Self::as_bytes(weights);
+            let out_bytes = hidden * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, e_bytes.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, w_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, out_bytes)?;
+            scratch.in0.write(e_bytes);
+            scratch.in1.write(w_bytes);
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(top_k as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(hidden as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, e_bytes.len().max(16) as u64),
+                (scratch.in1.buf, w_bytes.len().max(16) as u64),
+                (scratch.out.buf, out_bytes.max(16) as u64),
+            ];
+            let groups_x = (hidden as u32).div_ceil(64).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.moe_route_gather,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(out_bytes)))
+        }
+
+        /// Dispatches `logits_proj` LM-head projection over Q4_G64 weights.
+        pub fn logits_proj(
+            &self,
+            packed: &[u8],
+            scales: &[f32],
+            h: &[f32],
+            vocab_size: usize,
+            hidden_dim: usize,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let s_bytes = Self::as_bytes(scales);
+            let h_bytes = Self::as_bytes(h);
+            let out_bytes = vocab_size * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, packed.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, s_bytes.len())?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, h_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, out_bytes)?;
+            scratch.in0.write(packed);
+            scratch.in1.write(s_bytes);
+            scratch.in2.write(h_bytes);
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(vocab_size as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(hidden_dim as u32).to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, packed.len().max(16) as u64),
+                (scratch.in1.buf, s_bytes.len().max(16) as u64),
+                (scratch.in2.buf, h_bytes.len().max(16) as u64),
+                (scratch.out.buf, out_bytes.max(16) as u64),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.logits_proj,
+                &bufs,
+                &pc,
+                vocab_size as u32,
+                1,
+            )?;
+            Ok(Self::bytes_to_f32(&scratch.out.read_vec(out_bytes)))
+        }
+
+        /// Dispatches in-place `rep_penalty` shader over recent token IDs.
+        pub fn rep_penalty(
+            &self,
+            logits: &mut [f32],
+            recent_tokens: &[u32],
+            penalty: f32,
+        ) -> Result<(), VulkanError> {
+            if recent_tokens.is_empty() {
+                return Ok(());
+            }
+            let l_bytes = Self::as_bytes(logits);
+            let t_bytes = Self::as_bytes(recent_tokens);
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, l_bytes.len())?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, t_bytes.len())?;
+            scratch.in0.write(l_bytes);
+            scratch.in1.write(t_bytes);
+            let mut pc = [0u8; 12];
+            pc[0..4].copy_from_slice(&(recent_tokens.len() as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(logits.len() as u32).to_le_bytes());
+            pc[8..12].copy_from_slice(&penalty.to_le_bytes());
+            let bufs = [
+                (scratch.in0.buf, l_bytes.len().max(16) as u64),
+                (scratch.in1.buf, t_bytes.len().max(16) as u64),
+            ];
+            let groups_x = (recent_tokens.len() as u32).div_ceil(64).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.rep_penalty,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            let out = Self::bytes_to_f32(&scratch.in0.read_vec(l_bytes.len()));
+            logits.copy_from_slice(&out);
+            Ok(())
+        }
+
+        /// Dispatches on-device greedy `argmax_sample`, reading back only 4 bytes (`token_id`).
+        pub fn argmax_sample(&self, logits: &[f32]) -> Result<u32, VulkanError> {
+            let l_bytes = Self::as_bytes(logits);
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, l_bytes.len())?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, 16)?;
+            scratch.in0.write(l_bytes);
+            let pc = (logits.len() as u32).to_le_bytes();
+            let bufs = [
+                (scratch.in0.buf, l_bytes.len().max(16) as u64),
+                (scratch.out.buf, 16),
+            ];
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.argmax_sample,
+                &bufs,
+                &pc,
+                1,
+                1,
+            )?;
+            let raw = scratch.out.read_vec(4);
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        }
+
+        /// Dispatches `device_sync_and_mem` fill shader and returns the filled `u32` buffer.
+        pub fn device_sync_and_mem(
+            &self,
+            count: usize,
+            value_bits: u32,
+        ) -> Result<Vec<u32>, VulkanError> {
+            let byte_len = count * 4;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, byte_len)?;
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&value_bits.to_le_bytes());
+            let bufs = [(scratch.out.buf, byte_len.max(16) as u64)];
+            let groups_x = (count as u32).div_ceil(256).max(1);
+            self.dispatch_with_scratch(
+                &mut scratch,
+                &self.pipelines.device_sync_and_mem,
+                &bufs,
+                &pc,
+                groups_x,
+                1,
+            )?;
+            Ok(Self::bytes_to_u32(&scratch.out.read_vec(byte_len)))
+        }
+
+        /// Records `rmsnorm -> barrier -> logits_proj -> barrier -> [rep_penalty -> barrier] -> argmax_sample`
+        /// into a single `vkQueueSubmit` and transfers only **4 bytes** (`next_token_id`) D2H.
+        #[allow(clippy::too_many_arguments)]
+        pub fn logits_rep_penalty_argmax_batched(
+            &self,
+            hidden: &[f32],
+            final_norm: &[f32],
+            rms_eps: f32,
+            lm_head: &VulkanResidentWeight,
+            recent_tokens: &[u32],
+            penalty: f32,
+        ) -> Result<u32, VulkanError> {
+            let h_dim = hidden.len().min(final_norm.len());
+            let h_bytes = h_dim * 4;
+            let vocab = lm_head.out_dim;
+            let l_bytes = vocab * 4;
+            let t_bytes = recent_tokens.len() * 4;
+
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| VulkanError::DriverError("scratch mutex poisoned".into()))?;
+            scratch
+                .in0
+                .ensure_capacity(&self.device, &self.mem_props, h_bytes)?;
+            scratch
+                .in1
+                .ensure_capacity(&self.device, &self.mem_props, h_bytes)?;
+            scratch
+                .in2
+                .ensure_capacity(&self.device, &self.mem_props, h_bytes)?;
+            scratch
+                .in3
+                .ensure_capacity(&self.device, &self.mem_props, t_bytes.max(16))?;
+            scratch
+                .out
+                .ensure_capacity(&self.device, &self.mem_props, l_bytes)?;
+            scratch
+                .out1
+                .ensure_capacity(&self.device, &self.mem_props, 16)?;
+
+            scratch.in0.write(Self::as_bytes(&hidden[..h_dim]));
+            scratch.in1.write(Self::as_bytes(&final_norm[..h_dim]));
+            if !recent_tokens.is_empty() {
+                scratch.in3.write(Self::as_bytes(recent_tokens));
+            }
+
+            let mut pc_rms = [0u8; 8];
+            pc_rms[0..4].copy_from_slice(&(h_dim as u32).to_le_bytes());
+            pc_rms[4..8].copy_from_slice(&rms_eps.to_le_bytes());
+            let mut pc_logits = [0u8; 8];
+            pc_logits[0..4].copy_from_slice(&(vocab as u32).to_le_bytes());
+            pc_logits[4..8].copy_from_slice(&(lm_head.in_dim as u32).to_le_bytes());
+            let pc_arg = (vocab as u32).to_le_bytes();
+
+            unsafe {
+                self.device
+                    .reset_descriptor_pool(scratch.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                    .map_err(|e| VulkanError::DriverError(format!("reset_dpool: {e}")))?;
+                self.device
+                    .reset_command_buffer(scratch.cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| VulkanError::DriverError(format!("reset_cmd: {e}")))?;
+                let bi = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                self.device
+                    .begin_command_buffer(scratch.cmd, &bi)
+                    .map_err(|e| VulkanError::DriverError(format!("begin_cmd: {e}")))?;
+
+                // 1) Final RMSNorm -> scratch.in2
+                cmd_record_dispatch(
+                    &self.device,
+                    scratch.desc_pool,
+                    scratch.cmd,
+                    &self.pipelines.rmsnorm,
+                    &[
+                        (scratch.in0.buf, h_bytes.max(16) as u64),
+                        (scratch.in1.buf, h_bytes.max(16) as u64),
+                        (scratch.in2.buf, h_bytes.max(16) as u64),
+                    ],
+                    &pc_rms,
+                    1,
+                    1,
+                )?;
+                cmd_compute_barrier(&self.device, scratch.cmd);
+
+                // 2) LM-head logits_proj -> scratch.out
+                cmd_record_dispatch(
+                    &self.device,
+                    scratch.desc_pool,
+                    scratch.cmd,
+                    &self.pipelines.logits_proj,
+                    &[
+                        (lm_head.buf_w, lm_head.w_bytes),
+                        (lm_head.buf_s, lm_head.s_bytes),
+                        (scratch.in2.buf, h_bytes.max(16) as u64),
+                        (scratch.out.buf, l_bytes.max(16) as u64),
+                    ],
+                    &pc_logits,
+                    vocab as u32,
+                    1,
+                )?;
+                cmd_compute_barrier(&self.device, scratch.cmd);
+
+                // 3) Optional repetition penalty in place on scratch.out
+                if !recent_tokens.is_empty() {
+                    let mut pc_rep = [0u8; 12];
+                    pc_rep[0..4].copy_from_slice(&(recent_tokens.len() as u32).to_le_bytes());
+                    pc_rep[4..8].copy_from_slice(&(vocab as u32).to_le_bytes());
+                    pc_rep[8..12].copy_from_slice(&penalty.to_le_bytes());
+                    cmd_record_dispatch(
+                        &self.device,
+                        scratch.desc_pool,
+                        scratch.cmd,
+                        &self.pipelines.rep_penalty,
+                        &[
+                            (scratch.out.buf, l_bytes.max(16) as u64),
+                            (scratch.in3.buf, t_bytes.max(16) as u64),
+                        ],
+                        &pc_rep,
+                        (recent_tokens.len() as u32).div_ceil(64).max(1),
+                        1,
+                    )?;
+                    cmd_compute_barrier(&self.device, scratch.cmd);
+                }
+
+                // 4) On-device greedy argmax -> 4 bytes in scratch.out1
+                cmd_record_dispatch(
+                    &self.device,
+                    scratch.desc_pool,
+                    scratch.cmd,
+                    &self.pipelines.argmax_sample,
+                    &[
+                        (scratch.out.buf, l_bytes.max(16) as u64),
+                        (scratch.out1.buf, 16),
+                    ],
+                    &pc_arg,
+                    1,
+                    1,
+                )?;
+
+                self.device
+                    .end_command_buffer(scratch.cmd)
+                    .map_err(|e| VulkanError::DriverError(format!("end_cmd: {e}")))?;
+                self.device
+                    .reset_fences(&[scratch.fence])
+                    .map_err(|e| VulkanError::DriverError(format!("reset_fence: {e}")))?;
+                let submits = [
+                    vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&scratch.cmd))
+                ];
+                self.device
+                    .queue_submit(self.queue, &submits, scratch.fence)
+                    .map_err(|e| VulkanError::DriverError(format!("queue_submit: {e}")))?;
+                self.device
+                    .wait_for_fences(&[scratch.fence], true, u64::MAX)
+                    .map_err(|e| VulkanError::DriverError(format!("wait_for_fences: {e}")))?;
+            }
+            let raw = scratch.out1.read_vec(4);
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        }
+
         pub fn queue_family_index(&self) -> u32 {
             self.queue_family_index
+        }
+
+        pub fn is_dedicated_compute_queue(&self) -> bool {
+            self.dedicated_compute_queue
+        }
+
+        pub fn device_local_vram_bytes(&self) -> u64 {
+            self.device_local_vram_bytes
+        }
+
+        /// Verifies all 18 embedded SPIR-V modules load cleanly as `VkShaderModule`s on the live driver.
+        pub fn verify_all_18_shader_modules(&self) -> Result<usize, VulkanError> {
+            let mut count = 0usize;
+            for (name, spv_bytes) in ALL_SPIRV_MODULES {
+                let words = bytes_to_words(spv_bytes);
+                let ci = vk::ShaderModuleCreateInfo::default().code(&words);
+                let sm = unsafe { self.device.create_shader_module(&ci, None) }
+                    .map_err(|e| VulkanError::DriverError(format!("shader '{name}': {e}")))?;
+                unsafe { self.device.destroy_shader_module(sm, None) };
+                count += 1;
+            }
+            Ok(count)
         }
 
         /// Uploads a Q4_G64 weight matrix once and stages it into `DEVICE_LOCAL` Vulkan VRAM
@@ -1771,9 +2805,7 @@ mod runtime {
             sc.begin_batch(&self.device, self.queue)?;
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (w.buf_w, w.w_bytes),
                     (w.buf_s, w.s_bytes),
@@ -1861,9 +2893,7 @@ mod runtime {
             sc.begin_batch(&self.device, self.queue)?;
             sc.record_dispatch(
                 &self.device,
-                self.rms_dsl,
-                self.rms_pl,
-                self.rms_pipe,
+                &self.pipelines.rmsnorm,
                 &[
                     (sc.h.buf, hidden_range),
                     (sc.norm_w.buf, hidden_range),
@@ -1875,9 +2905,7 @@ mod runtime {
             sc.cmd_compute_barrier(&self.device);
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (proj.buf_w, proj.w_bytes),
                     (proj.buf_s, proj.s_bytes),
@@ -2006,9 +3034,7 @@ mod runtime {
             sc.begin_batch(&self.device, self.queue)?;
             sc.record_dispatch(
                 &self.device,
-                self.rms_dsl,
-                self.rms_pl,
-                self.rms_pipe,
+                &self.pipelines.rmsnorm,
                 &[
                     (sc.h.buf, hidden_range),
                     (sc.norm_w.buf, hidden_range),
@@ -2020,9 +3046,7 @@ mod runtime {
             sc.cmd_compute_barrier(&self.device);
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (q_w.buf_w, q_w.w_bytes),
                     (q_w.buf_s, q_w.s_bytes),
@@ -2034,9 +3058,7 @@ mod runtime {
             )?;
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (k_w.buf_w, k_w.w_bytes),
                     (k_w.buf_s, k_w.s_bytes),
@@ -2048,9 +3070,7 @@ mod runtime {
             )?;
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (v_w.buf_w, v_w.w_bytes),
                     (v_w.buf_s, v_w.s_bytes),
@@ -2210,9 +3230,7 @@ mod runtime {
             // 1. o_out = o_w * attn -> sc.out0
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (o_w.buf_w, o_w.w_bytes),
                     (o_w.buf_s, o_w.s_bytes),
@@ -2226,9 +3244,7 @@ mod runtime {
             // 2. sc.h += sc.out0; sc.normed = RMSNorm(sc.h, ffn_norm)
             sc.record_dispatch(
                 &self.device,
-                self.res_rms_dsl,
-                self.res_rms_pl,
-                self.res_rms_pipe,
+                &self.pipelines.residual_add_rmsnorm,
                 &[
                     (sc.h.buf, hidden_range),
                     (sc.out0.buf, hidden_range),
@@ -2242,9 +3258,7 @@ mod runtime {
             // 3. gate -> sc.out0, up -> sc.out1 (disjoint outputs, overlap in GPU)
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (gate_w.buf_w, gate_w.w_bytes),
                     (gate_w.buf_s, gate_w.s_bytes),
@@ -2256,9 +3270,7 @@ mod runtime {
             )?;
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (up_w.buf_w, up_w.w_bytes),
                     (up_w.buf_s, up_w.s_bytes),
@@ -2272,9 +3284,7 @@ mod runtime {
             // 4. sc.out2 = silu(sc.out0) * sc.out1
             sc.record_dispatch(
                 &self.device,
-                self.swiglu_dsl,
-                self.swiglu_pl,
-                self.swiglu_pipe,
+                &self.pipelines.swiglu_fused,
                 &[
                     (sc.out0.buf, inter_range),
                     (sc.out1.buf, inter_range),
@@ -2287,9 +3297,7 @@ mod runtime {
             // 5. down -> sc.out0
             sc.record_dispatch(
                 &self.device,
-                self.q4_dsl,
-                self.q4_pl,
-                self.q4_pipe,
+                &self.pipelines.q4_gemv,
                 &[
                     (down_w.buf_w, down_w.w_bytes),
                     (down_w.buf_s, down_w.s_bytes),
@@ -2420,6 +3428,113 @@ mod runtime {
                 .map_err(|e| format!("Vulkan KV synchronization failed: {e}"))
         }
 
+        /// Runs a single decode step and returns only the greedy next token ID (`4 B` D2H)
+        /// by batching `rmsnorm -> logits_proj -> [rep_penalty] -> argmax_sample` into one submit.
+        pub fn forward_token_greedy(
+            &mut self,
+            token_id: u32,
+            pos: usize,
+            recent_tokens: &[u32],
+            penalty: f32,
+        ) -> Result<u32, VulkanError> {
+            let mut h = self
+                .embed_table
+                .get(token_id as usize)
+                .cloned()
+                .ok_or_else(|| VulkanError::DriverError(format!("token_id {token_id} OOB")))?;
+            let kv_dim = self.num_kv_heads * self.head_dim;
+            let seq_len = pos + 1;
+            if self.k_caches.len() != self.layers.len() {
+                self.k_caches = vec![Vec::new(); self.layers.len()];
+                self.v_caches = vec![Vec::new(); self.layers.len()];
+            }
+            for (li, layer) in self.layers.iter().enumerate() {
+                let normed = self
+                    .device
+                    .rmsnorm_f32(&h, &layer.attn_norm, self.rms_eps)?;
+                let mut q = self.device.q4_g64_gemv_resident(&layer.q_w, &normed)?;
+                let mut k = self.device.q4_g64_gemv_resident(&layer.k_w, &normed)?;
+                let v = self.device.q4_g64_gemv_resident(&layer.v_w, &normed)?;
+                if let Some(qn) = &layer.q_norm {
+                    for head in q.chunks_exact_mut(self.head_dim) {
+                        let normed_h = self.device.rmsnorm_f32(head, qn, self.rms_eps)?;
+                        head.copy_from_slice(&normed_h);
+                    }
+                }
+                if let Some(kn) = &layer.k_norm {
+                    for head in k.chunks_exact_mut(self.head_dim) {
+                        let normed_h = self.device.rmsnorm_f32(head, kn, self.rms_eps)?;
+                        head.copy_from_slice(&normed_h);
+                    }
+                }
+                self.device.rope_apply(
+                    &mut q,
+                    self.num_heads,
+                    self.head_dim,
+                    pos,
+                    self.rope_theta,
+                )?;
+                self.device.rope_apply(
+                    &mut k,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    pos,
+                    self.rope_theta,
+                )?;
+
+                let needed = seq_len * kv_dim;
+                if self.k_caches[li].len() < needed {
+                    self.k_caches[li].resize(needed, 0.0);
+                    self.v_caches[li].resize(needed, 0.0);
+                }
+                self.device.kv_append(
+                    &mut self.k_caches[li],
+                    &mut self.v_caches[li],
+                    &k,
+                    &v,
+                    pos,
+                )?;
+                let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+                let attn = self.device.attention_decode(
+                    &q,
+                    &self.k_caches[li],
+                    &self.v_caches[li],
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    seq_len,
+                    scale,
+                )?;
+                let o_out = self.device.q4_g64_gemv_resident(&layer.o_w, &attn)?;
+                let ffn_in = self.device.residual_add_rmsnorm(
+                    &mut h,
+                    &o_out,
+                    &layer.ffn_norm,
+                    self.rms_eps,
+                )?;
+                let gate = self.device.q4_g64_gemv_resident(&layer.gate_w, &ffn_in)?;
+                let up = self.device.q4_g64_gemv_resident(&layer.up_w, &ffn_in)?;
+                let swi = self.device.swiglu_fused(&gate, &up)?;
+                let down = self.device.q4_g64_gemv_resident(&layer.down_w, &swi)?;
+                for (dst, d) in h.iter_mut().zip(down.iter()) {
+                    *dst += *d;
+                }
+            }
+            self.seq_pos = seq_len;
+            let lm_head = self
+                .lm_head
+                .as_ref()
+                .ok_or_else(|| VulkanError::DriverError("lm_head freed".to_string()))?;
+            self.device.logits_rep_penalty_argmax_batched(
+                &h,
+                &self.final_norm,
+                self.rms_eps,
+                lm_head,
+                recent_tokens,
+                penalty,
+            )
+        }
+
         pub fn forward_token(
             &mut self,
             token_id: u32,
@@ -2511,6 +3626,15 @@ mod runtime {
     impl oktin_backend::ComputeBackend for VulkanTransformerModel {
         fn backend_name(&self) -> &'static str {
             "vulkan"
+        }
+
+        fn traits(&self) -> oktin_backend::BackendTraits {
+            oktin_backend::BackendTraits {
+                supports_paged_kv: false,
+                supports_resident_decode: true,
+                supports_graphs: false,
+                preferred_kv_layout: "head_major",
+            }
         }
 
         fn kv_transfer(&mut self) -> Option<&mut dyn oktin_backend::KvTransfer> {
@@ -2668,20 +3792,7 @@ mod runtime {
             }
             let sc = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
             sc.destroy(&self.device, self.cmd_pool);
-            destroy_pipeline_triple(
-                &self.device,
-                self.swiglu_dsl,
-                self.swiglu_pl,
-                self.swiglu_pipe,
-            );
-            destroy_pipeline_triple(
-                &self.device,
-                self.res_rms_dsl,
-                self.res_rms_pl,
-                self.res_rms_pipe,
-            );
-            destroy_pipeline_triple(&self.device, self.rms_dsl, self.rms_pl, self.rms_pipe);
-            destroy_pipeline_triple(&self.device, self.q4_dsl, self.q4_pl, self.q4_pipe);
+            self.pipelines.destroy(&self.device);
             unsafe {
                 self.device.destroy_command_pool(self.cmd_pool, None);
                 self.device.destroy_device(None);
@@ -2758,9 +3869,32 @@ pub fn run_live_vulkan_parity() -> Result<Vec<(&'static str, f32)>, VulkanError>
             "rmsnorm_f32 parity failed: max_abs={rms_err:.2e}"
         )));
     }
+    let swi = dev.swiglu_fused(&xr, &wr)?;
+    let swi_err = swi
+        .iter()
+        .zip(xr.iter().zip(wr.iter()))
+        .map(|(&g, (&a, &b))| (g - (a / (1.0 + (-a).exp())) * b).abs())
+        .fold(0.0f32, f32::max);
+    if !swi_err.is_finite() || swi_err >= 1e-4 {
+        return Err(VulkanError::DriverError(format!(
+            "swiglu_fused parity failed: max_abs={swi_err:.2e}"
+        )));
+    }
+    let arena = dev.alloc_arena(1024)?;
+    dev.zero_fill_arena(&arena)?;
+    dev.free_arena(arena);
+    let active_pipes = dev.pipelines().count();
+    if active_pipes != 18 {
+        return Err(VulkanError::DriverError(format!(
+            "expected 18 compiled pipelines, got {active_pipes}"
+        )));
+    }
+    dev.verify_all_18_shader_modules()?;
     Ok(vec![
         ("vulkan_q4_g64_gemv", q4_err),
         ("vulkan_rmsnorm_f32", rms_err),
+        ("vulkan_swiglu_fused", swi_err),
+        ("vulkan_18_spirv_modules", 0.0),
     ])
 }
 
@@ -2769,6 +3903,11 @@ pub fn run_live_vulkan_parity() -> Result<Vec<(&'static str, f32)>, VulkanError>
     Err(VulkanError::NotCompiledWithVulkan)
 }
 
+#[cfg(feature = "vulkan")]
+pub use pipeline_table::{
+    CachedPipeline, DeviceArena, PipelineTable, SHADER_LAYOUT_SPECS, ShaderLayoutSpec,
+    SubgroupCapabilities, cmd_compute_barrier, cmd_record_dispatch,
+};
 #[cfg(feature = "vulkan")]
 pub use runtime::{
     ALL_SPIRV_MODULES, VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel,
@@ -3103,5 +4242,308 @@ mod tests {
         assert!(q8 < bf16);
         assert!(k8v4 < q8);
         assert_eq!(turbo, k8v4);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_vulkan_persistent_scratch_growing_sizes_parity() {
+        let Ok(dev) = VulkanComputeDevice::new() else {
+            return;
+        };
+        // Exercise persistent buffer reuse and growth across 64 -> 256 -> 1024 -> 4096.
+        for &n in &[64usize, 256, 1024, 4096] {
+            let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.017).sin()).collect();
+            let w: Vec<f32> = (0..n)
+                .map(|i| 1.0 + 0.1 * ((i as f32) * 0.03).cos())
+                .collect();
+            let gpu = dev.rmsnorm_f32(&x, &w, 1e-5).unwrap();
+            let cpu = oktin_core::rms_norm_weighted(&x, &w, 1e-5);
+            let max_abs = gpu
+                .iter()
+                .zip(cpu.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs < 1e-5,
+                "persistent scratch rmsnorm mismatch n={n}: max_abs={max_abs:.2e}"
+            );
+        }
+        assert_eq!(dev.verify_all_18_shader_modules().unwrap(), 18);
+        assert!(dev.device_local_vram_bytes() > 0);
+        let _ = dev.is_dedicated_compute_queue();
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_vulkan_all_18_pipelines_live_parity() {
+        let Ok(dev) = VulkanComputeDevice::new() else {
+            return;
+        };
+        // T1: All 18 pipelines compiled and non-null
+        assert_eq!(dev.pipelines().count(), 18);
+        for (name, p) in dev.pipelines().all() {
+            assert_ne!(
+                p.pipeline,
+                ash::vk::Pipeline::null(),
+                "pipeline '{name}' is null"
+            );
+        }
+        // T7: Subgroup capabilities queried
+        let sg = dev.subgroup_caps();
+        assert!(
+            sg.is_standard_width(),
+            "unexpected subgroup_size={}",
+            sg.subgroup_size
+        );
+        let _ = sg.vendor_label();
+
+        // T2: DeviceArena allocate + ZDR vkCmdFillBuffer(0) + destroy
+        let arena = dev.alloc_arena(4096).expect("alloc_arena");
+        assert!(arena.size >= 4096);
+        dev.zero_fill_arena(&arena).expect("zero_fill_arena");
+        dev.free_arena(arena);
+
+        // T3: Per-op numerical parity for all 16 newly wired shaders
+        // 1. embed_lookup
+        let vocab = 8usize;
+        let hidden = 64usize;
+        let table: Vec<f32> = (0..(vocab * hidden)).map(|i| (i as f32) * 0.01).collect();
+        let emb = dev
+            .embed_lookup(&table, vocab, hidden, 3)
+            .expect("embed_lookup");
+        for (i, &v) in emb.iter().enumerate() {
+            assert!((v - table[3 * hidden + i]).abs() < 1e-6);
+        }
+        let emb_oob = dev
+            .embed_lookup(&table, vocab, hidden, 99)
+            .expect("embed_lookup oob");
+        assert!(emb_oob.iter().all(|&v| v == 0.0));
+
+        // 2. residual_add_rmsnorm
+        let mut res: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.1).sin()).collect();
+        let delta: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.2).cos()).collect();
+        let nw: Vec<f32> = (0..hidden).map(|i| 0.5 + (i as f32) * 0.01).collect();
+        let mut cpu_res = res.clone();
+        for (a, b) in cpu_res.iter_mut().zip(delta.iter()) {
+            *a += *b;
+        }
+        let cpu_normed = oktin_core::rms_norm_weighted(&cpu_res, &nw, 1e-5);
+        let gpu_normed = dev
+            .residual_add_rmsnorm(&mut res, &delta, &nw, 1e-5)
+            .expect("residual_add_rmsnorm");
+        for (i, (&c, &g)) in cpu_res.iter().zip(res.iter()).enumerate() {
+            assert!((c - g).abs() < 1e-5, "residual[{i}] mismatch");
+        }
+        for (i, (&c, &g)) in cpu_normed.iter().zip(gpu_normed.iter()).enumerate() {
+            assert!((c - g).abs() < 1e-4, "residual_normed[{i}] mismatch");
+        }
+
+        // 3. quantize_act_q8
+        let qx: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.13).sin() * 2.5).collect();
+        let (q_vals, q_scales) = dev.quantize_act_q8(&qx).expect("quantize_act_q8");
+        assert_eq!(q_vals.len(), 128);
+        assert_eq!(q_scales.len(), 2);
+        for (i, (&x_i, &q_i)) in qx.iter().zip(q_vals.iter()).enumerate() {
+            let deq = (q_i as f32) * q_scales[i / 64];
+            assert!((x_i - deq).abs() < q_scales[i / 64] + 1e-5);
+        }
+
+        // 4. gemm_prefill (batch_m=3, out_dim=8, in_dim=128)
+        let (batch_m, out_dim, in_dim) = (3usize, 8usize, 128usize);
+        let mut raw_bf16 = Vec::with_capacity(out_dim * in_dim * 2);
+        for i in 0..(out_dim * in_dim) {
+            let v = ((i as f32) * 0.05).sin() * 0.5;
+            raw_bf16.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let mat =
+            oktin_quant::quant::Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim).unwrap();
+        let xb: Vec<f32> = (0..(batch_m * in_dim))
+            .map(|i| ((i as f32) * 0.07).cos())
+            .collect();
+        let gp = dev
+            .gemm_prefill(&mat.packed, &mat.scales, &xb, batch_m, out_dim, in_dim)
+            .expect("gemm_prefill");
+        for m in 0..batch_m {
+            let cpu_row = mat.matvec(&xb[m * in_dim..(m + 1) * in_dim]);
+            for r in 0..out_dim {
+                assert!(
+                    (cpu_row[r] - gp[m * out_dim + r]).abs() < 1e-3,
+                    "gemm_prefill m={m} r={r} mismatch"
+                );
+            }
+        }
+
+        // 5. qkv_proj_fused
+        let (q_dim, k_dim, v_dim) = (4usize, 2usize, 2usize);
+        let x1 = &xb[..in_dim];
+        let (qf, kf, vf) = dev
+            .qkv_proj_fused(&mat.packed, &mat.scales, x1, q_dim, k_dim, v_dim, in_dim)
+            .expect("qkv_proj_fused");
+        let full = mat.matvec(x1);
+        for i in 0..q_dim {
+            assert!((qf[i] - full[i]).abs() < 1e-3);
+        }
+        for i in 0..k_dim {
+            assert!((kf[i] - full[q_dim + i]).abs() < 1e-3);
+        }
+        for i in 0..v_dim {
+            assert!((vf[i] - full[q_dim + k_dim + i]).abs() < 1e-3);
+        }
+
+        // 6. swiglu_fused
+        let gate: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.1).sin()).collect();
+        let up: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.2).cos()).collect();
+        let swi_cpu = oktin_backend::math::swiglu_mul(&gate, &up);
+        let swi_gpu = dev.swiglu_fused(&gate, &up).expect("swiglu_fused");
+        for (i, (&c, &g)) in swi_cpu.iter().zip(swi_gpu.iter()).enumerate() {
+            assert!((c - g).abs() < 1e-5, "swiglu[{i}] mismatch");
+        }
+
+        // 7. rope_apply
+        let (nh, nkh, hd) = (4usize, 2usize, 16usize);
+        let mut qk_gpu: Vec<f32> = (0..(nh * hd)).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let mut qk_cpu = qk_gpu.clone();
+        oktin_backend::math::rope_apply(&mut qk_cpu, nh, hd, 5, 10000.0);
+        dev.rope_apply(&mut qk_gpu, nh, hd, 5, 10000.0)
+            .expect("rope_apply");
+        for (i, (&c, &g)) in qk_cpu.iter().zip(qk_gpu.iter()).enumerate() {
+            assert!((c - g).abs() < 1e-4, "rope[{i}] mismatch");
+        }
+
+        // 8. kv_append
+        let kv_dim = nkh * hd;
+        let max_seq = 4usize;
+        let mut kc = vec![0.0f32; max_seq * kv_dim];
+        let mut vc = vec![0.0f32; max_seq * kv_dim];
+        let ks: Vec<f32> = (0..kv_dim).map(|i| (i as f32) * 0.5).collect();
+        let vs: Vec<f32> = (0..kv_dim).map(|i| -(i as f32) * 0.25).collect();
+        dev.kv_append(&mut kc, &mut vc, &ks, &vs, 2)
+            .expect("kv_append");
+        assert_eq!(&kc[2 * kv_dim..3 * kv_dim], &ks[..]);
+        assert_eq!(&vc[2 * kv_dim..3 * kv_dim], &vs[..]);
+
+        // 9. attention_decode
+        let q_vec: Vec<f32> = (0..(nh * hd)).map(|i| ((i as f32) * 0.09).sin()).collect();
+        let k_all: Vec<f32> = (0..(3 * kv_dim))
+            .map(|i| ((i as f32) * 0.07).cos())
+            .collect();
+        let v_all: Vec<f32> = (0..(3 * kv_dim))
+            .map(|i| ((i as f32) * 0.05).sin())
+            .collect();
+        let attn_cpu = oktin_backend::math::gqa_attention(&q_vec, &k_all, &v_all, nh, nkh, hd, 3);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let attn_gpu = dev
+            .attention_decode(&q_vec, &k_all, &v_all, nh, nkh, hd, 3, scale)
+            .expect("attention_decode");
+        for (i, (&c, &g)) in attn_cpu.iter().zip(attn_gpu.iter()).enumerate() {
+            assert!((c - g).abs() < 1e-4, "attention_decode[{i}] mismatch");
+        }
+
+        // 10. attention_prefill (causal, batch_m=3, start_pos=0)
+        let q_batch: Vec<f32> = (0..(3 * nh * hd))
+            .map(|i| ((i as f32) * 0.08).sin())
+            .collect();
+        let ap_gpu = dev
+            .attention_prefill(&q_batch, &k_all, &v_all, 3, 0, nh, nkh, hd, scale)
+            .expect("attention_prefill");
+        for m in 0..3 {
+            let qm = &q_batch[m * nh * hd..(m + 1) * nh * hd];
+            let cm = oktin_backend::math::gqa_attention(qm, &k_all, &v_all, nh, nkh, hd, m + 1);
+            for (d, &c) in cm.iter().enumerate() {
+                assert!(
+                    (c - ap_gpu[m * nh * hd + d]).abs() < 1e-4,
+                    "attention_prefill m={m} d={d} mismatch"
+                );
+            }
+        }
+
+        // 11. mla_absorb_kv
+        let (ld, od) = (16usize, 8usize);
+        let lat: Vec<f32> = (0..ld).map(|i| (i as f32) * 0.1).collect();
+        let mw: Vec<f32> = (0..(od * ld)).map(|i| ((i as f32) * 0.03).cos()).collect();
+        let mla_gpu = dev.mla_absorb_kv(&lat, &mw, ld, od).expect("mla_absorb_kv");
+        for r in 0..od {
+            let cpu: f32 = (0..ld).map(|i| lat[i] * mw[r * ld + i]).sum();
+            assert!((cpu - mla_gpu[r]).abs() < 1e-4);
+        }
+
+        // 12. moe_route_gather
+        let (top_k, mh) = (3usize, 16usize);
+        let experts: Vec<f32> = (0..(top_k * mh)).map(|i| (i as f32) * 0.05).collect();
+        let gw = [0.5f32, 0.3, 0.2];
+        let moe_gpu = dev
+            .moe_route_gather(&experts, &gw, top_k, mh)
+            .expect("moe_route_gather");
+        for d in 0..mh {
+            let cpu: f32 = (0..top_k).map(|k| gw[k] * experts[k * mh + d]).sum();
+            assert!((cpu - moe_gpu[d]).abs() < 1e-5);
+        }
+
+        // 13. logits_proj
+        let lg_gpu = dev
+            .logits_proj(&mat.packed, &mat.scales, x1, out_dim, in_dim)
+            .expect("logits_proj");
+        for r in 0..out_dim {
+            assert!((full[r] - lg_gpu[r]).abs() < 1e-3);
+        }
+
+        // 14. rep_penalty
+        let mut logits = vec![2.0f32, -1.0, 5.0, 0.5];
+        let expected = [1.0f32, -2.0, 5.0, 0.5];
+        dev.rep_penalty(&mut logits, &[0, 1, 0], 2.0)
+            .expect("rep_penalty");
+        for (i, (&c, &g)) in expected.iter().zip(logits.iter()).enumerate() {
+            assert!((c - g).abs() < 1e-5, "rep_penalty[{i}] mismatch");
+        }
+
+        // 15. argmax_sample (with NaN/Inf filtering)
+        let noisy = [
+            1.0f32,
+            f32::NAN,
+            f32::INFINITY,
+            42.0,
+            7.0,
+            f32::NEG_INFINITY,
+        ];
+        assert_eq!(dev.argmax_sample(&noisy).expect("argmax_sample"), 3);
+
+        // 16. device_sync_and_mem
+        let filled = dev
+            .device_sync_and_mem(300, 0xDEAD_BEEF)
+            .expect("device_sync_and_mem");
+        assert_eq!(filled.len(), 300);
+        assert!(filled.iter().all(|&w| w == 0xDEAD_BEEF));
+
+        // T4/T5: Batched single-submit rmsnorm -> logits_proj -> rep_penalty -> argmax_sample (4 B D2H)
+        let lm_head = dev
+            .upload_q4_weight(&mat.packed, &mat.scales, out_dim, in_dim)
+            .expect("upload lm_head");
+        let h_in: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.19).sin()).collect();
+        let fn_w: Vec<f32> = vec![1.0; in_dim];
+        let h_norm = oktin_core::rms_norm_weighted(&h_in, &fn_w, 1e-5);
+        let mut cpu_logits = mat.matvec(&h_norm);
+        // Penalize CPU argmax token to verify rep_penalty executes inside the batched submit
+        let top0 = cpu_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        if cpu_logits[top0 as usize] > 0.0 {
+            cpu_logits[top0 as usize] /= 5.0;
+        } else {
+            cpu_logits[top0 as usize] *= 5.0;
+        }
+        let expected_tok = cpu_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        let gpu_tok = dev
+            .logits_rep_penalty_argmax_batched(&h_in, &fn_w, 1e-5, &lm_head, &[top0], 5.0)
+            .expect("logits_rep_penalty_argmax_batched");
+        dev.free_resident_weight(lm_head);
+        assert_eq!(gpu_tok, expected_tok, "batched greedy argmax mismatch");
     }
 }
