@@ -8,6 +8,7 @@ pub struct Options {
     directory: PathBuf,
     quota_bytes: u64,
     scope: String,
+    ram_mb: Option<u64>,
 }
 
 fn value<'a>(args: &'a [String], key: &str) -> Result<Option<&'a str>, String> {
@@ -37,7 +38,11 @@ impl Options {
         let dir = value(args, "--kv-cache-ssd")?;
         let limit = value(args, "--kv-cache-ssd-mib")?;
         let scope = value(args, "--kv-cache-scope")?;
-        if dir.is_none() && limit.is_none() && scope.is_none() {
+        let ram_mb = value(args, "--kv-cache-ram-mib")?
+            .map(str::parse::<u64>)
+            .transpose()
+            .map_err(|_| "invalid --kv-cache-ram-mib")?;
+        if dir.is_none() && limit.is_none() && scope.is_none() && ram_mb.is_none() {
             return Ok(None);
         }
         let directory = PathBuf::from(dir.ok_or("missing --kv-cache-ssd")?);
@@ -59,6 +64,7 @@ impl Options {
             .filter(|&n| n > 0)
             .ok_or("invalid --kv-cache-ssd-mib")?;
         Ok(Some(Self {
+            ram_mb,
             directory,
             quota_bytes,
             scope,
@@ -69,6 +75,8 @@ impl Options {
         self,
         loader: &dyn ModelFormatLoader,
         profile: &str,
+        shared: bool,
+        reserve: u64,
     ) -> Result<SnapshotConfig, String> {
         // Hash actual tensor bytes, including every shard, once per startup.
         // Token identity is checked separately against the final tokenized prompt.
@@ -83,7 +91,19 @@ impl Options {
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
+        let mib = oktin_hw::profile::prefix_budget_mb(
+            oktin_hw::profile::available_prefix_ram_mb(),
+            reserve,
+            shared,
+            self.ram_mb,
+        );
+        let warm_bytes = usize::try_from(mib)
+            .ok()
+            .and_then(|n| n.checked_mul(1 << 20))
+            .unwrap_or(0);
+        println!("Host prefix cache  : {} MiB", warm_bytes >> 20);
         Ok(SnapshotConfig {
+            warm_bytes,
             directory: self.directory,
             scope: self.scope,
             quota_bytes: self.quota_bytes,

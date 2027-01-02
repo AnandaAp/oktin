@@ -70,7 +70,10 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         let trims = std::mem::take(&mut q.trim);
         drop(q);
         if !trims.is_empty() {
-            let freed = self.backend.trim_paged_scratch();
+            let freed = self
+                .backend
+                .trim_paged_scratch()
+                .saturating_add(self.snapshots.as_ref().map_or(0, PrefixSnapshots::trim_ram));
             self.update_memory();
             for reply in trims {
                 let _ = reply.0.set(freed);

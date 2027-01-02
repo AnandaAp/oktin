@@ -422,6 +422,7 @@ fn revoking_persistence_stops_publication_before_returning() {
         directory: dir.clone(),
         scope: "test".into(),
         fingerprint: [1; 32],
+        warm_bytes: 4096,
         quota_bytes: 1 << 20,
     };
     let standard = ZdrPolicy::from_flags(ZdrMode::Standard, true, false, true, false, false);

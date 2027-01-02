@@ -307,3 +307,27 @@ fn symlinks_cannot_redirect_the_store_or_lock_file() {
     assert!(SsdCache::open(dir.path(), b"scope", 2, 256, 10_000).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"unmodified");
 }
+
+#[test]
+fn warm_hits_promote_evict_and_trim_without_losing_disk_entries() {
+    let dir = TestDir::new();
+    let mut store = open(&dir, b"private", 65536);
+    store.set_ram_budget(512);
+    for id in 1..=2 {
+        store.save(&[id, id], &[id as u8; 256]).unwrap();
+    }
+    assert_eq!(store.ram_bytes(), 512);
+    store.load(&[1, 1]).unwrap();
+    store.save(&[3, 3], &[3; 256]).unwrap();
+    assert_eq!(store.ram_bytes(), 512);
+    assert_eq!(store.trim_ram(), 512);
+    assert_eq!(store.ram_bytes(), 0);
+    assert_eq!(store.load(&[2, 2]).unwrap().1, vec![2; 256]);
+    assert_eq!(store.ram_bytes(), 256);
+    for f in dir.cache_files() {
+        fs::remove_file(f).unwrap();
+    }
+    assert_eq!(store.load(&[2, 2]).unwrap().1, vec![2; 256]);
+    store.set_ram_budget(0);
+    assert!(store.load(&[2, 2]).is_none());
+}

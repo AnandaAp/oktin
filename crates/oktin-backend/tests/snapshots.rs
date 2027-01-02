@@ -63,6 +63,7 @@ fn contiguous_cache_resumes_at_verified_prefix_and_recomputes_logits() {
     let mut model = Model::default();
     let mut config = SnapshotConfig {
         directory: dir.clone(),
+        warm_bytes: 0,
         quota_bytes: 1 << 20,
         scope: "demo".into(),
         fingerprint: [0; 32],
