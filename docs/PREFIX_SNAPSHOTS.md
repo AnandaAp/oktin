@@ -76,3 +76,15 @@ memory, CPU execution and detected shared memory devices skip this copy.
 Use zero on any unrecognized unified-memory device. The cap covers resident
 payloads, excluding transfer buffers and metadata. Disk writes still occur
 on publication. The trim operation frees warm entries without deleting files.
+
+## Incremental writes
+
+The paged executor exports new completed pages at prefill step boundaries
+after at least 1024 new tokens, then saves the aligned remainder when the
+prompt finishes. Contiguous backends export a full range but only its new
+suffix goes to disk. Each segment is named from the entire prefix and
+records the number of bytes in the suffix. Loading walks the required
+predecessors and checks each segment before restoring anything to a device.
+A missing predecessor means a miss for its descendants. A shorter complete
+prefix can still be used. Eviction is per file. Budget for metadata and space
+for competing branches, not just one sequence.

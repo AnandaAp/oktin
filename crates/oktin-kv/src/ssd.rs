@@ -115,23 +115,65 @@ impl SsdCache {
             .unwrap_or(usize::MAX)
             .min(tokens.len() / self.block_size);
         let keys = self.prefix_keys(tokens, max_blocks)?;
-        for (index, key) in keys.into_iter().enumerate().rev() {
-            let count = (index + 1).checked_mul(self.block_size)?;
-            if let Some(payload) = self.warm().get(&key) {
-                return Some((count, payload));
-            }
-            if let Some(payload) = self.read_snapshot(&key, count, quota) {
-                self.warm().remember(key, &payload);
-                return Some((count, payload));
+        let mut attempted = vec![false; max_blocks];
+        for n in (1..=max_blocks).rev() {
+            if !attempted[n - 1]
+                && let Some(data) = self.chain(&keys[..n], &mut attempted, quota)
+            {
+                return Some((n * self.block_size, data));
             }
         }
         None
     }
 
+    // A segment is keyed by the full prefix, including all ancestors.
+    // Checked payload length determines its only possible predecessor.
+    // Failed segments are never retried during the same locked lookup.
+    fn chain(&self, keys: &[[u8; 32]], attempted: &mut [bool], quota: u64) -> Option<Vec<u8>> {
+        let mut n = keys.len();
+        let mut result = Vec::new();
+        while n > 0 {
+            if std::mem::replace(&mut attempted[n - 1], true) {
+                return None;
+            }
+            let part = self.segment(&keys[n - 1], n * self.block_size, quota)?;
+            let end = n.checked_mul(self.block_bytes)?;
+            if part.len() == end && result.is_empty() {
+                return Some(part);
+            }
+            if result.is_empty() {
+                result.try_reserve_exact(end).ok()?;
+                result.resize(end, 0);
+            }
+            let start = end.checked_sub(part.len())?;
+            result[start..end].copy_from_slice(&part);
+            n = start / self.block_bytes;
+        }
+        Some(result)
+    }
+
+    fn segment(&self, key: &[u8; 32], count: usize, quota: u64) -> Option<Vec<u8>> {
+        if let Some(data) = self.warm().get(key) {
+            return Some(data);
+        }
+        let data = self.read_snapshot(key, count, quota)?;
+        self.warm().remember(*key, &data);
+        Some(data)
+    }
+
     /// Saves one complete snapshot. Tokens and payload must represent exactly
     /// the same nonempty, block-aligned prefix.
     pub fn save(&self, tokens: &[u32], payload: &[u8]) -> io::Result<()> {
-        let total = self.snapshot_size(tokens, payload.len())?;
+        self.append(tokens, 0, payload)
+    }
+
+    /// Store the newly computed blocks after an existing aligned prefix.
+    /// A missing or evicted ancestor invalidates only the dependent suffix.
+    pub fn append(&self, tokens: &[u32], start: usize, payload: &[u8]) -> io::Result<()> {
+        if start >= tokens.len() || !start.is_multiple_of(self.block_size) {
+            return Err(invalid_input("invalid incremental prefix boundary"));
+        }
+        let total = self.snapshot_size(&tokens[start..], payload.len())?;
         let key = self.prefix_key(tokens);
         let mut lock = self.lock()?;
         let quota = read_quota(&mut lock)?;
@@ -229,9 +271,13 @@ impl SsdCache {
     }
 
     fn read_snapshot(&self, key: &[u8; 32], count: usize, quota: u64) -> Option<Vec<u8>> {
-        let payload_len = (count / self.block_size).checked_mul(self.block_bytes)?;
-        let total = (HEADER_LEN as u64).checked_add(u64::try_from(payload_len).ok()?)?;
-        if total > quota {
+        let total = fs::symlink_metadata(self.snapshot_path(key)).ok()?.len();
+        let payload_len = usize::try_from(total.checked_sub(HEADER_LEN as u64)?).ok()?;
+        if total > quota
+            || payload_len == 0
+            || !payload_len.is_multiple_of(self.block_bytes)
+            || payload_len / self.block_bytes > count / self.block_size
+        {
             return None;
         }
         let mut file = self.open_snapshot(key, total)?;

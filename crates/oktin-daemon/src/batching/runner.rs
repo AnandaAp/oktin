@@ -176,7 +176,7 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         let logits = result?;
         self.attach_followers()?;
         if cfg!(feature = "kv-ssd") {
-            self.publish(&batch);
+            self.publish();
         }
         self.sample_rows(&batch, logits)?;
         self.retire()?;
@@ -196,27 +196,30 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
                 job.table = self.pages.allocate_seq(count)?;
                 self.backend
                     .import_kv(self.config.block_size, &job.table.block_ids, &bytes)?;
+                job.checkpoint = count;
                 job.output.cached.store(count, Ordering::Release);
             }
         }
         Ok(())
     }
 
-    fn publish(&mut self, batch: &PagedBatch) {
+    fn publish(&mut self) {
         let Some(cache) = &self.snapshots else { return };
-        for &row in &batch.logits_rows {
-            let job = &self.active[batch.seq_indices[row]];
-            // Publish only evaluated prompt rows. Decode rows may include
-            // an uncommitted sampled token, and the final page is private.
+        let block = self.config.block_size;
+        for job in &mut self.active {
             if job.tokens.len() != job.prompt_len || job.cancel.load(Ordering::Acquire) {
                 continue;
             }
-            let end = cache.cacheable(job.prompt_len);
-            if end > job.output.cached.load(Ordering::Acquire) {
-                let ids = &job.table.block_ids[..end / self.config.block_size];
-                if let Err(e) = cache.publish(&mut self.backend, &job.tokens[..end], ids) {
-                    eprintln!("KV snapshot skipped: {e}");
-                }
+            let available = job.table.total_tokens.min(cache.cacheable(job.prompt_len));
+            let end = available / block * block;
+            // Group writes to avoid one fsync per page during prefill.
+            if end <= job.checkpoint
+                || (end - job.checkpoint < 1024 && job.table.total_tokens < job.prompt_len)
+            {
+                continue;
+            }
+            if let Err(e) = job.publish(cache, &mut self.backend, block, end) {
+                eprintln!("KV snapshot skipped: {e}");
             }
         }
     }
@@ -298,6 +301,19 @@ impl<B> Drop for Runner<B> {
 }
 
 impl Job {
+    fn publish(
+        &mut self,
+        cache: &PrefixSnapshots,
+        backend: &mut dyn KvTransfer,
+        block: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        let ids = &self.table.block_ids[self.checkpoint / block..end / block];
+        cache.extend(backend, &self.tokens[..end], self.checkpoint, ids)?;
+        self.checkpoint = end;
+        Ok(())
+    }
+
     fn leader(
         &self,
         older: &[Job],
