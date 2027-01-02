@@ -32,6 +32,22 @@ impl WeightMap {
         }
     }
 
+    pub(crate) fn raw_slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(len)?;
+        self.mmap.get(offset..end)
+    }
+
+    pub(crate) fn advise_random(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.mmap.advise(Advice::Random)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+
     pub(crate) fn advise(&self, offset: usize, len: usize, hint: AdviceHint) -> io::Result<()> {
         let pages = self.advise_mapping(offset, len, hint)?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

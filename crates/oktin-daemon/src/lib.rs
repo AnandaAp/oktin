@@ -593,7 +593,9 @@ impl DaemonState {
 
     fn detect_arch(model_name: &str) -> oktin_loader::arch::ArchDescriptor {
         let lower = model_name.to_ascii_lowercase();
-        let arch = if lower.contains("qwen3") && lower.contains("moe") {
+        let arch = if lower.contains("qwen4") {
+            oktin_loader::arch::ModelArch::Qwen4Moe
+        } else if lower.contains("qwen3") && lower.contains("moe") {
             oktin_loader::arch::ModelArch::Qwen3Moe
         } else if lower.contains("qwen3") {
             oktin_loader::arch::ModelArch::Qwen3
@@ -2153,5 +2155,19 @@ mod adaptive_kv_guard_tests {
 
         let plan = bridge.prepare(&strict, 1, &sys_tokens);
         assert_eq!(plan.prefix_reuse_len, 0);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_arch_fallback_tests {
+    use super::DaemonState;
+
+    #[test]
+    fn test_detect_arch_qwen4_fallback() {
+        let desc = DaemonState::detect_arch("Qwen4-35B-A3B");
+        assert_eq!(desc.arch, oktin_loader::arch::ModelArch::Qwen4Moe);
+        assert!(desc.is_moe);
+        assert!(desc.has_linear_attention);
+        assert!(desc.rmsnorm_unit_offset);
     }
 }

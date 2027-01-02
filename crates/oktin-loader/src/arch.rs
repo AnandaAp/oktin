@@ -10,6 +10,7 @@ pub enum ModelArch {
     Qwen3Moe,
     Qwen3_5,
     Qwen3_5Moe,
+    Qwen4Moe,
     Gemma2,
     Gemma3,
     Gemma4,
@@ -64,6 +65,7 @@ impl ModelArch {
             "qwen3_moe" => Self::Qwen3Moe,
             "qwen3_5" | "qwen3_5_text" => Self::Qwen3_5,
             "qwen3_5_moe" => Self::Qwen3_5Moe,
+            "qwen4_moe" | "qwen4_moe_text" => Self::Qwen4Moe,
             "gemma2" => Self::Gemma2,
             "gemma3" | "gemma3_text" => Self::Gemma3,
             "gemma4" | "gemma4_text" => Self::Gemma4,
@@ -93,6 +95,8 @@ impl ModelArch {
             "qwen3_5",
             "qwen3_5_text",
             "qwen3_5_moe",
+            "qwen4_moe",
+            "qwen4_moe_text",
             "gemma2",
             "gemma3",
             "gemma3_text",
@@ -159,6 +163,24 @@ impl ModelArch {
                 activation: ActivationKind::SiLU,
                 has_sandwich_norm: false,
                 default_rope_theta: 1_000_000.0,
+                chat_role_start: "<|im_start|>",
+                chat_role_end: "<|im_end|>",
+                is_causal: true,
+                has_linear_attention: true,
+                supports_embedding: true,
+                supports_classification: true,
+                default_pooling: "last",
+            },
+            Self::Qwen4Moe => ArchDescriptor {
+                arch: Self::Qwen4Moe,
+                tensor_prefix: "model.layers.",
+                requires_qk_norm: true,
+                is_moe: true,
+                rmsnorm_unit_offset: true,
+                scale_embeddings: false,
+                activation: ActivationKind::SiLU,
+                has_sandwich_norm: false,
+                default_rope_theta: 10_000_000.0,
                 chat_role_start: "<|im_start|>",
                 chat_role_end: "<|im_end|>",
                 is_causal: true,
@@ -356,6 +378,7 @@ impl ModelArch {
             Self::Qwen3Moe => "qwen3_moe",
             Self::Qwen3_5 => "qwen3_5",
             Self::Qwen3_5Moe => "qwen3_5_moe",
+            Self::Qwen4Moe => "qwen4_moe",
             Self::Gemma2 => "gemma2",
             Self::Gemma3 => "gemma3",
             Self::Gemma4 => "gemma4",
@@ -459,6 +482,31 @@ mod tests {
         assert!(ModelArch::Gemma2.is_supported());
         assert!(!ModelArch::from_model_type("unknown_future_arch").is_supported());
         assert!(ModelArch::supported_model_types().contains(&"qwen3"));
+        assert_eq!(ModelArch::from_model_type("qwen4_moe"), ModelArch::Qwen4Moe);
+        assert_eq!(
+            ModelArch::from_model_type("qwen4_moe_text"),
+            ModelArch::Qwen4Moe
+        );
+        assert_eq!(ModelArch::Qwen4Moe.as_str(), "qwen4_moe");
+        assert!(ModelArch::Qwen4Moe.is_supported());
+        assert!(ModelArch::supported_model_types().contains(&"qwen4_moe"));
+        assert!(ModelArch::supported_model_types().contains(&"qwen4_moe_text"));
+        let q4_desc = ModelArch::Qwen4Moe.descriptor();
+        assert_eq!(q4_desc.tensor_prefix, "model.layers.");
+        assert!(q4_desc.requires_qk_norm);
+        assert!(q4_desc.is_moe);
+        assert!(q4_desc.rmsnorm_unit_offset);
+        assert!(!q4_desc.scale_embeddings);
+        assert_eq!(q4_desc.activation, ActivationKind::SiLU);
+        assert!(!q4_desc.has_sandwich_norm);
+        assert_eq!(q4_desc.default_rope_theta, 10_000_000.0);
+        assert_eq!(q4_desc.chat_role_start, "<|im_start|>");
+        assert_eq!(q4_desc.chat_role_end, "<|im_end|>");
+        assert!(q4_desc.is_causal);
+        assert!(q4_desc.has_linear_attention);
+        assert!(q4_desc.supports_embedding);
+        assert!(q4_desc.supports_classification);
+        assert_eq!(q4_desc.default_pooling, "last");
     }
 
     #[test]

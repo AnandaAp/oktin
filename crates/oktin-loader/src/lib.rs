@@ -154,6 +154,21 @@ pub struct ModelMetadata {
     pub linear_attention: Option<LinearAttentionConfig>,
     pub has_vision: bool,
     pub has_audio: bool,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub shared_expert_intermediate_size: usize,
+    pub ple_layer_ids: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub split_ngram_parts: usize,
+    pub ple_conv_kernel_size: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
+    pub indexer_n_heads: usize,
+    pub indexer_kv_heads: usize,
+    pub indexer_head_dim: usize,
+    pub output_gate_type: Option<String>,
+    pub has_fused_3d_experts: bool,
 }
 
 impl Default for ModelMetadata {
@@ -196,6 +211,21 @@ impl Default for ModelMetadata {
             linear_attention: None,
             has_vision: false,
             has_audio: false,
+            hc_count: 0,
+            hc_lowrank: 0,
+            shared_expert_intermediate_size: 0,
+            ple_layer_ids: Vec::new(),
+            ngram_size: 0,
+            heads_per_ngram: 0,
+            split_ngram_parts: 0,
+            ple_conv_kernel_size: 0,
+            indexer_budget: 0,
+            indexer_compress_ratio: 0,
+            indexer_n_heads: 0,
+            indexer_kv_heads: 0,
+            indexer_head_dim: 0,
+            output_gate_type: None,
+            has_fused_3d_experts: false,
         }
     }
 }

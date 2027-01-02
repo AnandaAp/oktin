@@ -14,16 +14,32 @@ fn string_array_in(obj: &BTreeMap<String, JsonValue>, key: &str) -> Vec<String> 
         .unwrap_or_default()
 }
 
+fn is_non_text_tower_name(name: &str) -> bool {
+    name == "model.visual"
+        || name == "visual"
+        || name.starts_with("model.visual.")
+        || name.starts_with("visual.")
+        || name.starts_with("vision_tower.")
+        || name.starts_with("model.vision_tower.")
+        || name.starts_with("vision_model.")
+        || name.starts_with("model.vision_model.")
+        || name.starts_with("mtp.")
+        || name.starts_with("model.mtp.")
+}
+
 /// Canonicalizes Hugging Face checkpoint keys to Oktin's text-decoder naming
 /// (`model.language_model.layers.N.*` -> `model.layers.N.*`, `model.language_model.norm.weight`
 /// -> `model.norm.weight`). Returns `None` for non-text towers that text-only inference ignores
-/// (`model.visual.*`, `mtp.*`).
+/// (`model.visual.*`, `vision_tower.*`, `vision_model.*`, `mtp.*`, `model.mtp.*`).
 fn canonical_text_tensor_name(name: &str) -> Option<String> {
-    if name == "model.visual" || name.starts_with("model.visual.") || name.starts_with("mtp.") {
+    if is_non_text_tower_name(name) {
         return None;
     }
     for prefix in ["model.language_model.", "language_model."] {
         if let Some(rest) = name.strip_prefix(prefix) {
+            if is_non_text_tower_name(rest) {
+                return None;
+            }
             if rest == "lm_head.weight" {
                 return Some("lm_head.weight".to_string());
             }
@@ -53,7 +69,10 @@ fn parse_linear_attention_config(
         "linear_value_head_dim",
         "linear_attn_config",
     ];
-    let is_qwen35 = matches!(ModelArch::from_model_type(model_type), ModelArch::Qwen3_5);
+    let is_qwen35 = matches!(
+        ModelArch::from_model_type(model_type),
+        ModelArch::Qwen3_5 | ModelArch::Qwen4Moe
+    );
     let has_any_gdn_key = GDN_KEYS
         .iter()
         .any(|k| text_cfg.is_some_and(|t| t.contains_key(*k)) || cfg.contains_key(*k));
@@ -66,10 +85,9 @@ fn parse_linear_attention_config(
 
     if layer_types.is_empty() {
         if is_qwen35 {
-            return Err(LoaderError::InvalidFormat(
-                "qwen3_5 config missing layer_types (expected linear_attention / full_attention entries)"
-                    .to_string(),
-            ));
+            return Err(LoaderError::InvalidFormat(format!(
+                "{model_type} config missing layer_types (expected linear_attention / full_attention entries)"
+            )));
         }
     } else {
         if let Some(bad) = layer_types.iter().find(|t| {
@@ -311,6 +329,25 @@ fn detect_config_capabilities(cfg: &JsonValue) -> Result<DetectedCapabilities, L
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PleShardEntry {
+    pub shard_idx: usize,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    pub rows: usize,
+    pub dim: usize,
+}
+
+/// Matches canonical `model.layers.<layer>.ple.ple_embedding.ngram_embedding.shard_<part>.weight`.
+fn parse_ple_shard_key(canonical_name: &str) -> Option<(usize, usize)> {
+    let rest = canonical_name.strip_prefix("model.layers.")?;
+    let (layer_str, tail) = rest.split_once(".ple.ple_embedding.ngram_embedding.shard_")?;
+    let part_str = tail.strip_suffix(".weight")?;
+    let layer_idx = layer_str.parse::<usize>().ok()?;
+    let part_idx = part_str.parse::<usize>().ok()?;
+    Some((layer_idx, part_idx))
+}
+
 #[derive(Debug)]
 pub struct SafeTensorsLoader {
     shards: Vec<WeightMap>,
@@ -318,6 +355,8 @@ pub struct SafeTensorsLoader {
     entries: Vec<TensorEntry>,
     /// Maps tensor name -> (shard_idx, entry_idx)
     entry_index: HashMap<String, (usize, usize)>,
+    /// Maps 0-indexed layer_idx -> part-ordered PLE shard descriptors (host-mmap only).
+    ple_shards: HashMap<usize, Vec<PleShardEntry>>,
 }
 
 impl SafeTensorsLoader {
@@ -392,6 +431,8 @@ impl SafeTensorsLoader {
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut entries = Vec::new();
         let mut entry_index = HashMap::new();
+        let mut ple_parts_by_layer: HashMap<usize, Vec<(usize, PleShardEntry)>> = HashMap::new();
+        let mut has_fused_3d_experts = false;
 
         for (shard_idx, sp) in shard_paths.iter().enumerate() {
             let file = File::open(sp)?;
@@ -430,6 +471,7 @@ impl SafeTensorsLoader {
                 LoaderError::InvalidFormat("safetensors header is not a JSON object".to_string())
             })?;
 
+            let mut shard_has_ple = false;
             for (name, val) in obj {
                 if name == "__metadata__" {
                     continue;
@@ -526,6 +568,28 @@ impl SafeTensorsLoader {
                     )));
                 }
 
+                if canonical_name.ends_with(".mlp.experts.gate_up_proj") && shape.len() == 3 {
+                    has_fused_3d_experts = true;
+                }
+                if let Some((ple_layer, ple_part)) = parse_ple_shard_key(&canonical_name) {
+                    if dtype != TensorDtype::BF16 || shape.len() != 2 {
+                        return Err(LoaderError::InvalidFormat(format!(
+                            "PLE shard '{canonical_name}' must be 2D BF16, got {dtype:?} with shape {shape:?}"
+                        )));
+                    }
+                    shard_has_ple = true;
+                    ple_parts_by_layer.entry(ple_layer).or_default().push((
+                        ple_part,
+                        PleShardEntry {
+                            shard_idx,
+                            byte_offset: data_base + rel_start,
+                            byte_len,
+                            rows: shape[0],
+                            dim: shape[1],
+                        },
+                    ));
+                }
+
                 let entry_idx = entries.len();
                 entries.push(TensorEntry {
                     name: canonical_name.clone(),
@@ -545,7 +609,13 @@ impl SafeTensorsLoader {
                 }
             }
 
-            shards.push(WeightMap::new(mmap, file));
+            let wm = WeightMap::new(mmap, file);
+            if shard_has_ple && let Err(err) = wm.advise_random() {
+                eprintln!(
+                    "oktin-loader: madvise(MADV_RANDOM) failed for PLE shard {shard_idx}: {err}"
+                );
+            }
+            shards.push(wm);
         }
 
         let mut metadata = ModelMetadata {
@@ -575,6 +645,8 @@ impl SafeTensorsLoader {
                 let detected = detect_config_capabilities(&cfg_val)?;
                 if let JsonValue::Object(cfg) = cfg_val {
                     let text_cfg = cfg.get("text_config").and_then(JsonValue::as_object);
+                    // Matches existing multimodal loader convention: check root config first,
+                    // then fall back to nested `text_config` (where Qwen4 text fields reside).
                     let get_val =
                         |key: &str| cfg.get(key).or_else(|| text_cfg.and_then(|t| t.get(key)));
                     let rope_params = text_cfg
@@ -704,6 +776,55 @@ impl SafeTensorsLoader {
                         .and_then(|q| q.get("quant_method"))
                         .and_then(JsonValue::as_str)
                         .map(str::to_string);
+                    metadata.hc_count =
+                        get_val("hc_count").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+                    metadata.hc_lowrank = get_val("hc_lowrank")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.shared_expert_intermediate_size =
+                        get_val("shared_expert_intermediate_size")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(0) as usize;
+                    metadata.ple_layer_ids = get_val("ple_layer_ids")
+                        .and_then(JsonValue::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(JsonValue::as_u64)
+                                .map(|v| v as usize)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    metadata.ngram_size = get_val("ngram_size")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.heads_per_ngram = get_val("heads_per_ngram")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.split_ngram_parts = get_val("split_ngram_parts")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.ple_conv_kernel_size = get_val("ple_conv_kernel_size")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.indexer_budget = get_val("indexer_budget")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.indexer_compress_ratio = get_val("indexer_compress_ratio")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0)
+                        as usize;
+                    metadata.indexer_n_heads = get_val("indexer_n_heads")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.indexer_kv_heads = get_val("indexer_kv_heads")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.indexer_head_dim = get_val("indexer_head_dim")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0) as usize;
+                    metadata.output_gate_type = get_val("output_gate_type")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
                     metadata.linear_attention = parse_linear_attention_config(
                         &cfg,
                         text_cfg,
@@ -714,14 +835,95 @@ impl SafeTensorsLoader {
                 }
             }
         }
+        metadata.has_fused_3d_experts = has_fused_3d_experts;
+
+        let mut ple_shards: HashMap<usize, Vec<PleShardEntry>> =
+            HashMap::with_capacity(ple_parts_by_layer.len());
+        for (layer_idx, mut parts) in ple_parts_by_layer {
+            parts.sort_by_key(|(part_idx, _)| *part_idx);
+            let first_rows = parts[0].1.rows;
+            let first_dim = parts[0].1.dim;
+            if first_rows == 0 || first_dim == 0 {
+                return Err(LoaderError::InvalidFormat(format!(
+                    "layer {layer_idx} PLE shard_0 has zero dimension ({first_rows}x{first_dim})"
+                )));
+            }
+            let last_idx = parts.len() - 1;
+            for (expected_idx, (part_idx, entry)) in parts.iter().enumerate() {
+                if *part_idx != expected_idx {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "layer {layer_idx} PLE shards must be contiguous 0..{}; found shard_{part_idx} at position {expected_idx}",
+                        parts.len()
+                    )));
+                }
+                if entry.dim != first_dim {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "layer {layer_idx} PLE shard_{part_idx} dim {} does not match shard_0 dim {first_dim}",
+                        entry.dim
+                    )));
+                }
+                if entry.rows == 0 {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "layer {layer_idx} PLE shard_{part_idx} has zero rows"
+                    )));
+                }
+                if expected_idx < last_idx && entry.rows != first_rows {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "layer {layer_idx} PLE shard_{part_idx} rows {} does not match shard_0 rows {first_rows}",
+                        entry.rows
+                    )));
+                }
+                if expected_idx == last_idx && entry.rows > first_rows {
+                    return Err(LoaderError::InvalidFormat(format!(
+                        "layer {layer_idx} final PLE shard_{part_idx} rows {} exceeds shard_0 rows {first_rows}",
+                        entry.rows
+                    )));
+                }
+            }
+            ple_shards.insert(layer_idx, parts.into_iter().map(|(_, e)| e).collect());
+        }
 
         Ok(Self {
             shards,
             metadata,
             entries,
             entry_index,
+            ple_shards,
         })
     }
+    /// Returns the ordered PLE shard descriptors for a 0-indexed layer (host-mmap only).
+    pub fn ple_shard_entries(&self, layer_idx: usize) -> Option<&[PleShardEntry]> {
+        self.ple_shards.get(&layer_idx).map(Vec::as_slice)
+    }
+
+    /// Zero-copy lookup of a single BF16 PLE row (`dim * 2` bytes) directly from the host mmap.
+    ///
+    /// SafeTensors `data_offsets` are only guaranteed to be byte-aligned, so callers must decode
+    /// BF16 lanes via `u16::from_le_bytes` (or copy) rather than casting `&[u8]` to `&[u16]`.
+    pub fn ple_shard_row_bf16(&self, layer_idx: usize, global_row: usize) -> Option<&[u8]> {
+        let parts = self.ple_shards.get(&layer_idx)?;
+        let first_rows = parts.first()?.rows;
+        if first_rows == 0 {
+            return None;
+        }
+        let part_idx = global_row / first_rows;
+        let local_row = global_row % first_rows;
+        let entry = parts.get(part_idx)?;
+        if local_row >= entry.rows {
+            return None;
+        }
+        let row_bytes = entry.dim.checked_mul(2)?;
+        let row_rel = local_row.checked_mul(row_bytes)?;
+        let row_end = row_rel.checked_add(row_bytes)?;
+        if row_end > entry.byte_len {
+            return None;
+        }
+        let abs_offset = entry.byte_offset.checked_add(row_rel)?;
+        self.shards
+            .get(entry.shard_idx)?
+            .raw_slice(abs_offset, row_bytes)
+    }
+
     fn tensor_location(&self, name: &str) -> Result<(&WeightMap, &TensorEntry), LoaderError> {
         let &(shard_idx, entry_idx) = self
             .entry_index
@@ -1093,7 +1295,7 @@ pub fn inspect_model_headers<P: AsRef<Path>>(
     let has_fused_qkv = tensor_names.iter().any(|n| n.ends_with(".qkv_proj.weight"));
     let has_fused_gate_up = tensor_names
         .iter()
-        .any(|n| n.ends_with(".gate_up_proj.weight"));
+        .any(|n| n.ends_with(".gate_up_proj.weight") || n.ends_with(".experts.gate_up_proj"));
     let has_moe_tensors = tensor_names
         .iter()
         .any(|n| n.contains(".experts.") || n.contains(".block_sparse_moe."));
@@ -1104,7 +1306,12 @@ pub fn inspect_model_headers<P: AsRef<Path>>(
     let has_vision_tensors = tensor_names.iter().any(|n| {
         n.contains("vision_tower.") || n.contains("visual.") || n.contains("vision_model.")
     });
-    let has_tokenizer_json = parent_dir.join("tokenizer.json").exists();
+    let has_tokenizer_json = parent_dir.join("tokenizer.json").exists()
+        || parent_dir
+            .join("tokenizer-compat")
+            .join("tokenizer.json")
+            .exists()
+        || (parent_dir.join("vocab.json").exists() && parent_dir.join("merges.txt").exists());
 
     if let Some(ref qm) = quant_method {
         reasons.push(format!(
@@ -1956,6 +2163,273 @@ mod tests {
         let meta = loader.metadata();
         assert!(meta.has_linear_attention);
         assert_eq!(meta.linear_attention, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen4_moe_text_config_metadata() {
+        let dir = temp_model_dir("qwen4_moe_meta");
+        fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 4,
+                    "vocab_size": 248320,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "num_experts": 256,
+                    "num_experts_per_tok": 8,
+                    "norm_topk_prob": true,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 512,
+                    "hc_count": 4,
+                    "hc_lowrank": 256,
+                    "ple_layer_ids": [2],
+                    "ngram_size": 3,
+                    "heads_per_ngram": 8,
+                    "split_ngram_parts": 128,
+                    "ple_conv_kernel_size": 4,
+                    "indexer_budget": 2048,
+                    "indexer_compress_ratio": 4,
+                    "indexer_n_heads": 4,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 128,
+                    "output_gate_type": "sigmoid",
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                    "linear_conv_kernel_dim": 4,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128
+                }
+            }"#,
+        )
+        .expect("write config");
+        let loader = open_model_auto(write_minimal_safetensors(&dir)).expect("qwen4_moe loads");
+        let meta = loader.metadata();
+        assert_eq!(meta.model_type, "qwen4_moe");
+        assert_eq!(meta.hc_count, 4);
+        assert_eq!(meta.hc_lowrank, 256);
+        assert_eq!(meta.shared_expert_intermediate_size, 512);
+        assert_eq!(meta.ple_layer_ids, vec![2]);
+        assert_eq!(meta.ngram_size, 3);
+        assert_eq!(meta.heads_per_ngram, 8);
+        assert_eq!(meta.split_ngram_parts, 128);
+        assert_eq!(meta.ple_conv_kernel_size, 4);
+        assert_eq!(meta.indexer_budget, 2048);
+        assert_eq!(meta.indexer_compress_ratio, 4);
+        assert_eq!(meta.indexer_n_heads, 4);
+        assert_eq!(meta.indexer_kv_heads, 1);
+        assert_eq!(meta.indexer_head_dim, 128);
+        assert_eq!(meta.output_gate_type.as_deref(), Some("sigmoid"));
+        assert!(meta.norm_topk_prob);
+        assert!(meta.linear_attention.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen4_moe_skips_visual_and_mtp() {
+        assert_eq!(
+            canonical_text_tensor_name(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+            )
+            .as_deref(),
+            Some("model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+        );
+        assert_eq!(
+            canonical_text_tensor_name("model.visual.blocks.0.attn.weight"),
+            None
+        );
+        assert_eq!(
+            canonical_text_tensor_name("vision_tower.encoder.weight"),
+            None
+        );
+        assert_eq!(
+            canonical_text_tensor_name("vision_model.embeddings.weight"),
+            None
+        );
+        assert_eq!(canonical_text_tensor_name("mtp.layers.0.weight"), None);
+
+        // Verify zero-copy PleShardMap lookup across two BF16 PLE shards
+        let dir = temp_model_dir("qwen4_ple_shards");
+        let shard0_data: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8]; // [2, 2] BF16 (4 bytes/row)
+        let shard1_data: Vec<u8> = vec![9, 10, 11, 12, 13, 14, 15, 16]; // [2, 2] BF16
+        let header = r#"{"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]},"model.visual.patch_embed.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"mtp.norm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&shard0_data);
+        bytes.extend_from_slice(&shard1_data);
+        let st_file = dir.join("model.safetensors");
+        fs::write(&st_file, bytes).expect("write st");
+
+        let loader = SafeTensorsLoader::open(&st_file).expect("open ple st");
+        assert_eq!(loader.metadata().tensor_count, 2);
+        assert_eq!(loader.ple_shard_entries(1).map(|s| s.len()), Some(2));
+        assert_eq!(loader.ple_shard_row_bf16(1, 0), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(loader.ple_shard_row_bf16(1, 1), Some(&[5u8, 6, 7, 8][..]));
+        assert_eq!(
+            loader.ple_shard_row_bf16(1, 2),
+            Some(&[9u8, 10, 11, 12][..])
+        );
+        assert_eq!(
+            loader.ple_shard_row_bf16(1, 3),
+            Some(&[13u8, 14, 15, 16][..])
+        );
+        assert_eq!(loader.ple_shard_row_bf16(1, 4), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen4_moe_3d_expert_header_inspect() {
+        let dir = temp_model_dir("qwen4_3d_inspect");
+        fs::create_dir_all(dir.join("tokenizer-compat")).expect("mkdir compat");
+        fs::write(dir.join("tokenizer-compat").join("tokenizer.json"), "{}").expect("tok");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"num_hidden_layers":4,"hidden_size":2048,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"num_experts":256,"num_experts_per_tok":8,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128}}"#,
+        )
+        .expect("write config");
+        // 3D fused expert tensor + q_proj (no dense gate_proj.weight)
+        let header = r#"{"model.language_model.layers.3.self_attn.q_proj.weight":{"dtype":"BF16","shape":[4,4],"data_offsets":[0,32]},"model.language_model.layers.3.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[2,4,4],"data_offsets":[32,96]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[0u8; 96]);
+        let st_file = dir.join("model.safetensors");
+        fs::write(&st_file, bytes).expect("write st");
+
+        let info = inspect_model_headers(&st_file, 4096).expect("inspect");
+        assert_eq!(info.arch, ModelArch::Qwen4Moe);
+        assert!(info.supported, "reasons: {:?}", info.reasons);
+        assert!(info.has_tokenizer_json);
+        assert!(info.has_fused_gate_up);
+        assert!(info.has_moe_tensors);
+        assert_eq!(info.num_experts, 256);
+        assert_eq!(info.num_experts_per_tok, 8);
+
+        let loader = SafeTensorsLoader::open(&st_file).expect("open 3d");
+        assert!(loader.metadata().has_fused_3d_experts);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen4_ple_validation_edge_cases() {
+        assert_eq!(
+            canonical_text_tensor_name("model.language_model.visual.blocks.0.weight"),
+            None
+        );
+        assert_eq!(canonical_text_tensor_name("model.mtp.norm.weight"), None);
+        assert_eq!(
+            canonical_text_tensor_name("model.vision_tower.encoder.weight"),
+            None
+        );
+        assert_eq!(
+            canonical_text_tensor_name("model.vision_model.embeddings.weight"),
+            None
+        );
+
+        let write_st = |tag: &str, header: &str, payload: &[u8]| -> (PathBuf, PathBuf) {
+            let dir = temp_model_dir(tag);
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(payload);
+            let st_file = dir.join("model.safetensors");
+            fs::write(&st_file, bytes).expect("write st");
+            (dir, st_file)
+        };
+
+        // 1. Non-BF16 (F32) PLE shard must fail fast
+        let (dir, st) = write_st(
+            "qwen4_ple_f32",
+            r#"{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#,
+            &[0u8; 16],
+        );
+        assert!(matches!(
+            SafeTensorsLoader::open(&st),
+            Err(LoaderError::InvalidFormat(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Unsorted shards (shard_1 before shard_0) with shorter final shard must succeed
+        let (dir, st) = write_st(
+            "qwen4_ple_unsorted",
+            r#"{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]},"model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[4,12]}}"#,
+            &[9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        let loader = SafeTensorsLoader::open(&st).expect("unsorted ple shards load");
+        assert_eq!(loader.ple_shard_row_bf16(1, 0), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(loader.ple_shard_row_bf16(1, 1), Some(&[5u8, 6, 7, 8][..]));
+        assert_eq!(
+            loader.ple_shard_row_bf16(1, 2),
+            Some(&[9u8, 10, 11, 12][..])
+        );
+        assert_eq!(loader.ple_shard_row_bf16(1, 3), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 3. Gap (shard_0 and shard_2) must fail fast
+        let (dir, st) = write_st(
+            "qwen4_ple_gap",
+            r#"{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]}}"#,
+            &[0u8; 16],
+        );
+        assert!(matches!(
+            SafeTensorsLoader::open(&st),
+            Err(LoaderError::InvalidFormat(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 4. Duplicate index via leading zero (shard_0 and shard_00) must fail fast
+        let (dir, st) = write_st(
+            "qwen4_ple_dup",
+            r#"{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"model.layers.1.ple.ple_embedding.ngram_embedding.shard_00.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]}}"#,
+            &[0u8; 16],
+        );
+        assert!(matches!(
+            SafeTensorsLoader::open(&st),
+            Err(LoaderError::InvalidFormat(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 5. Mismatched dim across shards must fail fast
+        let (dir, st) = write_st(
+            "qwen4_ple_dim",
+            r#"{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight":{"dtype":"BF16","shape":[2,3],"data_offsets":[8,20]}}"#,
+            &[0u8; 20],
+        );
+        assert!(matches!(
+            SafeTensorsLoader::open(&st),
+            Err(LoaderError::InvalidFormat(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 6. Non-uniform rows on a non-final shard must fail fast
+        let (dir, st) = write_st(
+            "qwen4_ple_rows",
+            r#"{"model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight":{"dtype":"BF16","shape":[1,2],"data_offsets":[8,12]},"model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight":{"dtype":"BF16","shape":[1,2],"data_offsets":[12,16]}}"#,
+            &[0u8; 16],
+        );
+        assert!(matches!(
+            SafeTensorsLoader::open(&st),
+            Err(LoaderError::InvalidFormat(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 7. qwen4_moe missing layer_types must fail fast
+        let dir = temp_model_dir("qwen4_missing_layer_types");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"num_hidden_layers":4,"hidden_size":2048,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256}}"#,
+        )
+        .expect("write config");
+        let st_file = write_minimal_safetensors(&dir);
+        assert!(matches!(
+            SafeTensorsLoader::open(&st_file),
+            Err(LoaderError::InvalidFormat(_))
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }
