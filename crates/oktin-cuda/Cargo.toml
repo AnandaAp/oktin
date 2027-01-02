@@ -12,6 +12,7 @@ cuda = ["dep:oktin-backend", "dep:oktin-protocol", "dep:oktin-quant", "dep:oktin
 nvrtc = ["cuda"]
 cuda-sm75-marlin = ["cuda"]
 cuda-sm120 = ["cuda"]
+qwen4-cuda = ["cuda"]
 cuda-turbo-block32 = ["cuda"]
 spec-experimental = []
 trellis-mul1 = ["cuda", "oktin-quant/trellis-mul1"]

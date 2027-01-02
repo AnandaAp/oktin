@@ -1321,6 +1321,7 @@ pub unsafe fn causal_conv1d_silu_resident(
 /// All device pointers must be valid on the active CUDA device; `inject_q4`/`inject_s`/`inj_w_out`
 /// may be null together for the final `hyper_connection_mixer`.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn hc_pre_mix_f32_resident(
     hyper: *const f32,
@@ -1340,30 +1341,38 @@ pub unsafe fn hc_pre_mix_f32_resident(
     eps: f32,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_hc_pre_mix_f32(
-            hyper,
-            hc_norm,
-            mix_down_q4,
-            mix_down_s,
-            mix_up_q4,
-            mix_up_s,
-            inject_q4,
-            inject_s,
-            mixed_out,
-            inj_w_out,
-            seq as i32,
-            hc_count as i32,
-            hidden as i32,
-            lowrank as i32,
-            eps,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_hc_pre_mix_f32(
+                hyper,
+                hc_norm,
+                mix_down_q4,
+                mix_down_s,
+                mix_up_q4,
+                mix_up_s,
+                inject_q4,
+                inject_s,
+                mixed_out,
+                inj_w_out,
+                seq as i32,
+                hc_count as i32,
+                hidden as i32,
+                lowrank as i32,
+                eps,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_hc_post_inject_f32`.
@@ -1371,6 +1380,7 @@ pub unsafe fn hc_pre_mix_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 pub unsafe fn hc_post_inject_f32_resident(
     hyper: *mut f32,
     block_out: *const f32,
@@ -1380,21 +1390,29 @@ pub unsafe fn hc_post_inject_f32_resident(
     hidden: usize,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_hc_post_inject_f32(
-            hyper,
-            block_out,
-            inj_w,
-            seq as i32,
-            hc_count as i32,
-            hidden as i32,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_hc_post_inject_f32(
+                hyper,
+                block_out,
+                inj_w,
+                seq as i32,
+                hc_count as i32,
+                hidden as i32,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_moe_router_topk8_f32`.
@@ -1402,6 +1420,7 @@ pub unsafe fn hc_post_inject_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn moe_router_topk8_f32_resident(
     hidden: *const f32,
@@ -1414,23 +1433,31 @@ pub unsafe fn moe_router_topk8_f32_resident(
     norm_topk_prob: bool,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_moe_router_topk8_f32(
-            hidden,
-            gate_w_bf16,
-            topk_idx,
-            topk_w,
-            seq as i32,
-            num_experts as i32,
-            hidden_dim as i32,
-            if norm_topk_prob { 1 } else { 0 },
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_moe_router_topk8_f32(
+                hidden,
+                gate_w_bf16,
+                topk_idx,
+                topk_w,
+                seq as i32,
+                num_experts as i32,
+                hidden_dim as i32,
+                if norm_topk_prob { 1 } else { 0 },
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_moe_q4_bf16scale_decode_f32`.
@@ -1438,6 +1465,7 @@ pub unsafe fn moe_router_topk8_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn moe_q4_bf16scale_decode_f32_resident(
     x: *const f32,
@@ -1453,26 +1481,34 @@ pub unsafe fn moe_q4_bf16scale_decode_f32_resident(
     hidden_dim: usize,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_moe_q4_bf16scale_decode_f32(
-            x,
-            gate_up_q4,
-            gate_up_s,
-            down_q4,
-            down_s,
-            topk_idx,
-            topk_w,
-            out,
-            num_experts as i32,
-            inter_dim as i32,
-            hidden_dim as i32,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_moe_q4_bf16scale_decode_f32(
+                x,
+                gate_up_q4,
+                gate_up_s,
+                down_q4,
+                down_s,
+                topk_idx,
+                topk_w,
+                out,
+                num_experts as i32,
+                inter_dim as i32,
+                hidden_dim as i32,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_moe_q4_bf16scale_prefill_f32`.
@@ -1481,6 +1517,7 @@ pub unsafe fn moe_q4_bf16scale_decode_f32_resident(
 /// All device pointers must be valid on the active CUDA device and `out` must be zeroed prior to
 /// launch.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn moe_q4_bf16scale_prefill_f32_resident(
     x: *const f32,
@@ -1500,30 +1537,38 @@ pub unsafe fn moe_q4_bf16scale_prefill_f32_resident(
     hidden_dim: usize,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_moe_q4_bf16scale_prefill_f32(
-            x,
-            gate_up_q4,
-            gate_up_s,
-            down_q4,
-            down_s,
-            sorted_tok_idx,
-            expert_offsets,
-            sorted_weights,
-            gate_up_scratch_bf16,
-            out,
-            seq as i32,
-            num_experts as i32,
-            total_assignments as i32,
-            inter_dim as i32,
-            hidden_dim as i32,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_moe_q4_bf16scale_prefill_f32(
+                x,
+                gate_up_q4,
+                gate_up_s,
+                down_q4,
+                down_s,
+                sorted_tok_idx,
+                expert_offsets,
+                sorted_weights,
+                gate_up_scratch_bf16,
+                out,
+                seq as i32,
+                num_experts as i32,
+                total_assignments as i32,
+                inter_dim as i32,
+                hidden_dim as i32,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_ple_gate_dilated_conv_f32`.
@@ -1531,6 +1576,7 @@ pub unsafe fn moe_q4_bf16scale_prefill_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ple_gate_dilated_conv_f32_resident(
     hyper: *mut f32,
@@ -1552,32 +1598,40 @@ pub unsafe fn ple_gate_dilated_conv_f32_resident(
     eps: f32,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_ple_gate_dilated_conv_f32(
-            hyper,
-            emb_bf16,
-            key_proj_q4,
-            key_proj_s,
-            val_proj_q4,
-            val_proj_s,
-            norm_key,
-            norm_query,
-            norm_conv,
-            conv_w,
-            conv_state,
-            seq as i32,
-            hc_count as i32,
-            hidden as i32,
-            kernel_size as i32,
-            dilation as i32,
-            eps,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_ple_gate_dilated_conv_f32(
+                hyper,
+                emb_bf16,
+                key_proj_q4,
+                key_proj_s,
+                val_proj_q4,
+                val_proj_s,
+                norm_key,
+                norm_query,
+                norm_conv,
+                conv_w,
+                conv_state,
+                seq as i32,
+                hc_count as i32,
+                hidden as i32,
+                kernel_size as i32,
+                dilation as i32,
+                eps,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_qsa_indexer_score_and_mask_f32`.
@@ -1585,6 +1639,7 @@ pub unsafe fn ple_gate_dilated_conv_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn qsa_indexer_score_and_mask_f32_resident(
     q_idx: *const f32,
@@ -1607,33 +1662,41 @@ pub unsafe fn qsa_indexer_score_and_mask_f32_resident(
     eps: f32,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_qsa_indexer_score_and_mask_f32(
-            q_idx,
-            k_idx,
-            q_norm_w,
-            k_norm_w,
-            rope_cos,
-            rope_sin,
-            k_comp_cache_bf16,
-            k_tail_f32,
-            tail_len,
-            topk_block_mask,
-            seq as i32,
-            kv_start_pos as i32,
-            n_heads as i32,
-            head_dim as i32,
-            compress_ratio as i32,
-            budget_blocks as i32,
-            rotary_dim as i32,
-            eps,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_qsa_indexer_score_and_mask_f32(
+                q_idx,
+                k_idx,
+                q_norm_w,
+                k_norm_w,
+                rope_cos,
+                rope_sin,
+                k_comp_cache_bf16,
+                k_tail_f32,
+                tail_len,
+                topk_block_mask,
+                seq as i32,
+                kv_start_pos as i32,
+                n_heads as i32,
+                head_dim as i32,
+                compress_ratio as i32,
+                budget_blocks as i32,
+                rotary_dim as i32,
+                eps,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_qwen4_gdn_gated_norm_f32`.
@@ -1641,6 +1704,7 @@ pub unsafe fn qsa_indexer_score_and_mask_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 pub unsafe fn qwen4_gdn_gated_norm_f32_resident(
     y: *mut f32,
     z: *const f32,
@@ -1650,21 +1714,29 @@ pub unsafe fn qwen4_gdn_gated_norm_f32_resident(
     eps: f32,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc = unsafe {
-        ffi::oktin_launch_qwen4_gdn_gated_norm_f32(
-            y,
-            z,
-            norm_w,
-            num_heads as i32,
-            head_dim as i32,
-            eps,
-            stream,
-        )
-    };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_qwen4_gdn_gated_norm_f32(
+                y,
+                z,
+                norm_w,
+                num_heads as i32,
+                head_dim as i32,
+                eps,
+                stream,
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }
 
 /// Safe wrapper for `oktin_launch_qwen4_sigmoid_scale_f32`.
@@ -1672,16 +1744,26 @@ pub unsafe fn qwen4_gdn_gated_norm_f32_resident(
 /// # Safety
 /// All device pointers must be valid on the active CUDA device.
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "qwen4-cuda"), allow(unused_variables))]
 pub unsafe fn qwen4_sigmoid_scale_f32_resident(
     out: *mut f32,
     gate_scalar: *const f32,
     n: usize,
     stream: *mut c_void,
 ) -> Result<(), CudaError> {
-    let rc =
-        unsafe { ffi::oktin_launch_qwen4_sigmoid_scale_f32(out, gate_scalar, n as i32, stream) };
-    if rc != 0 {
-        return Err(CudaError::KernelError(rc));
+    #[cfg(feature = "qwen4-cuda")]
+    {
+        let rc = unsafe {
+            ffi::oktin_launch_qwen4_sigmoid_scale_f32(out, gate_scalar, n as i32, stream)
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "qwen4-cuda"))]
+    {
+        // Reused to avoid adding a new CudaError variant in the minimal feature-gate commit.
+        Err(CudaError::NotCompiledWithCuda)
+    }
 }

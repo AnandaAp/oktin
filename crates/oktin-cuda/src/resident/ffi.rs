@@ -762,6 +762,10 @@ unsafe extern "C" {
         kernel_size: i32,
         d_out: *mut f32,
     ) -> i32;
+}
+
+#[cfg(feature = "qwen4-cuda")]
+unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     pub fn oktin_launch_hc_pre_mix_f32(
         hyper: *const f32,

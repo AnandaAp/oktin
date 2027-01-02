@@ -4084,6 +4084,9 @@ mod qwen4_moe_cuda_tests {
         assert!(build_rs.contains("cargo:rerun-if-changed=kernels/qwen4_moe_kernels.cu"));
         assert!(build_rs.contains("kernels/qwen4_moe_kernels.cu"));
         assert!(build_rs.contains("qwen4_moe_kernels.o"));
+        assert!(build_rs.contains("CARGO_FEATURE_QWEN4_CUDA"));
+        assert!(build_rs.contains("if enable_qwen4_cuda {"));
+        assert!(build_rs.contains("remove_file(&lib_path)"));
     }
 
     #[test]

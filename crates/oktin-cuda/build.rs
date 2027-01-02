@@ -289,11 +289,14 @@ fn main() {
         .is_some_and(|cc| cc >= 61);
 
     let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
-    let sources = [
+    let enable_qwen4_cuda = env::var("CARGO_FEATURE_QWEN4_CUDA").is_ok();
+    let mut sources = vec![
         ("kernels/oktin_kernels.cu", &obj_path),
         ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
-        ("kernels/qwen4_moe_kernels.cu", &qwen4_moe_obj_path),
     ];
+    if enable_qwen4_cuda {
+        sources.push(("kernels/qwen4_moe_kernels.cu", &qwen4_moe_obj_path));
+    }
     for (src, dst) in sources {
         let mut cmd = Command::new(&nvcc);
         cmd.args([
@@ -354,26 +357,27 @@ fn main() {
     }
 
     let archive_ok = if cfg!(target_os = "windows") {
-        Command::new(&nvcc)
-            .arg("-lib")
-            .arg(&obj_path)
-            .arg(&mini_blas_obj_path)
-            .arg(&qwen4_moe_obj_path)
-            .arg("-o")
+        let mut cmd = Command::new(&nvcc);
+        cmd.arg("-lib").arg(&obj_path).arg(&mini_blas_obj_path);
+        if enable_qwen4_cuda {
+            cmd.arg(&qwen4_moe_obj_path);
+        }
+        cmd.arg("-o")
             .arg(&lib_path)
             .status()
             .expect("failed to archive CUDA library with nvcc -lib")
             .success()
     } else {
-        Command::new("ar")
-            .args(["crs"])
+        let _ = std::fs::remove_file(&lib_path);
+        let mut cmd = Command::new("ar");
+        cmd.args(["crs"])
             .arg(&lib_path)
             .arg(&obj_path)
-            .arg(&mini_blas_obj_path)
-            .arg(&qwen4_moe_obj_path)
-            .status()
-            .expect("failed to invoke ar")
-            .success()
+            .arg(&mini_blas_obj_path);
+        if enable_qwen4_cuda {
+            cmd.arg(&qwen4_moe_obj_path);
+        }
+        cmd.status().expect("failed to invoke ar").success()
     };
     assert!(archive_ok, "archiving oktin_kernels static library failed");
 
