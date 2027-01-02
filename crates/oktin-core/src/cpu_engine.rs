@@ -828,6 +828,29 @@ pub enum HostWeight {
 }
 
 // Indexed collection preserves the order expected by the down projection.
+fn map_ffn_rows(
+    up: &[f32],
+    width: usize,
+    prepare: impl Fn(usize, &[f32]) -> PreparedInput + Sync,
+) -> Vec<PreparedInput> {
+    let rows = up.len() / width;
+    let workers = cpu_threads();
+    if up.len() >= 64 * 1024 && rows >= 8 && workers > 1 {
+        run_in_cpu_pool(|| {
+            up.par_chunks_exact(width)
+                .enumerate()
+                .with_min_len((rows / workers).max(1))
+                .map(|(i, row)| prepare(i, row))
+                .collect()
+        })
+    } else {
+        up.chunks_exact(width)
+            .enumerate()
+            .map(|(i, row)| prepare(i, row))
+            .collect()
+    }
+}
+
 fn prepare_ffn_inputs(
     gate: &[f32],
     up: &[f32],
@@ -835,7 +858,8 @@ fn prepare_ffn_inputs(
     use_gelu: bool,
     need_down_prep: bool,
 ) -> Vec<PreparedInput> {
-    let prepare = |(g, u): (&[f32], &[f32])| {
+    map_ffn_rows(up, id, |i, u| {
+        let g = &gate[i * id..(i + 1) * id];
         PreparedInput::new_for(
             g.iter()
                 .zip(u)
@@ -850,23 +874,7 @@ fn prepare_ffn_inputs(
                 .collect(),
             need_down_prep,
         )
-    };
-    let rows = gate.len() / id;
-    let workers = cpu_threads();
-    if gate.len() >= 64 * 1024 && rows >= 8 && workers > 1 {
-        run_in_cpu_pool(|| {
-            gate.par_chunks_exact(id)
-                .zip(up.par_chunks_exact(id))
-                .with_min_len((rows / workers).max(1))
-                .map(prepare)
-                .collect()
-        })
-    } else {
-        gate.chunks_exact(id)
-            .zip(up.chunks_exact(id))
-            .map(prepare)
-            .collect()
-    }
+    })
 }
 
 impl HostWeight {
@@ -4025,10 +4033,9 @@ impl CpuLayer {
                 }
             }
             let act = SensitiveInputs::new(
-                up[..t * id]
-                    .chunks_exact(id)
-                    .map(|u| PreparedInput::new_for(u.to_vec(), need_down_prep))
-                    .collect(),
+                map_ffn_rows(&up[..t * id], id, |_, u| {
+                    PreparedInput::new_for(u.to_vec(), need_down_prep)
+                }),
                 strict_paged,
             );
             self.down_w.matmul(&act, &mut proj);
