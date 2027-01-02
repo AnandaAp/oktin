@@ -1425,20 +1425,24 @@ fn format_run_speed_summary(
     let total_s = total_ms / 1000.0;
     let ttft_fmt = format_duration_ms(ttft_ms);
 
-    let mut summary = if output_tokens > 1 && decode_s >= 1e-4 {
-        let decode_tps = (output_tokens - 1) as f64 / decode_s;
-        format!(
-            "{output_tokens} tokens · {decode_tps:.2} tokens/s · first token {ttft_fmt} · total {total_s:.2}s"
-        )
-    } else if output_tokens == 1 {
-        format!("1 token · first token {ttft_fmt} · total {total_s:.2}s")
-    } else {
-        format!("{output_tokens} tokens · first token {ttft_fmt} · total {total_s:.2}s")
-    };
-
+    let mut details = format!("started in {ttft_fmt}, took {total_s:.2}s total");
     if cached_tokens > 0 {
-        summary.push_str(&format!(" · cached {cached_tokens}"));
+        let noun = if cached_tokens == 1 {
+            "token"
+        } else {
+            "tokens"
+        };
+        details.push_str(&format!(", reused {cached_tokens} cached prompt {noun}"));
     }
+
+    let summary = if output_tokens > 1 && decode_s >= 1e-4 {
+        let decode_tps = (output_tokens - 1) as f64 / decode_s;
+        format!("Generated {output_tokens} tokens at {decode_tps:.2} tokens/s ({details})")
+    } else if output_tokens == 1 {
+        format!("Generated 1 token ({details})")
+    } else {
+        format!("Generated {output_tokens} tokens ({details})")
+    };
     Some(summary)
 }
 
@@ -2365,7 +2369,7 @@ mod daemon_timeout_tests {
             .expect("summary should be emitted");
         assert_eq!(
             out,
-            "51 tokens · 20.00 tokens/s · first token 250 ms · total 2.75s"
+            "Generated 51 tokens at 20.00 tokens/s (started in 250 ms, took 2.75s total)"
         );
     }
 
@@ -2376,7 +2380,7 @@ mod daemon_timeout_tests {
             .expect("summary should be emitted");
         assert_eq!(
             out,
-            "21 tokens · 10.00 tokens/s · first token 1.45s · total 3.45s · cached 512"
+            "Generated 21 tokens at 10.00 tokens/s (started in 1.45s, took 3.45s total, reused 512 cached prompt tokens)"
         );
     }
 
@@ -2385,7 +2389,10 @@ mod daemon_timeout_tests {
         let single = r#"{"id":"1-run-3","ok":true,"event":"done","usage":{"prompt_tokens":8,"cached_tokens":0,"output_tokens":1,"ttft_ms":95}}"#;
         let out = super::format_run_speed_summary(single, 98.0, Some(96.0), Some(0.0), 1)
             .expect("single-token summary should be emitted");
-        assert_eq!(out, "1 token · first token 95 ms · total 0.10s");
+        assert_eq!(
+            out,
+            "Generated 1 token (started in 95 ms, took 0.10s total)"
+        );
 
         let empty = r#"{"id":"1-run-4","ok":true,"event":"done","usage":{"prompt_tokens":8,"cached_tokens":0,"output_tokens":0,"ttft_ms":40}}"#;
         assert_eq!(
@@ -2401,7 +2408,7 @@ mod daemon_timeout_tests {
             .expect("fallback summary should use delta count and client timers");
         assert_eq!(
             out,
-            "11 tokens · 10.00 tokens/s · first token 200 ms · total 1.20s"
+            "Generated 11 tokens at 10.00 tokens/s (started in 200 ms, took 1.20s total)"
         );
     }
 }
