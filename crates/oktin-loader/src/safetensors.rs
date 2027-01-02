@@ -348,9 +348,61 @@ fn parse_ple_shard_key(canonical_name: &str) -> Option<(usize, usize)> {
     Some((layer_idx, part_idx))
 }
 
+/// Owned, zero-copy host-mmap store for Per-Layer N-gram Embedding (PLE) BF16 shards.
+///
+/// Retains only the `WeightMap` shards referenced by PLE tables so non-PLE model shards can
+/// be unmapped after resident loading completes.
+#[derive(Clone, Debug)]
+pub struct PleShardStore {
+    shards: Vec<std::sync::Arc<WeightMap>>,
+    ple_shards: HashMap<usize, Vec<PleShardEntry>>,
+}
+
+impl PleShardStore {
+    /// Returns true if this store has validated PLE shards for `layer_idx` (0-indexed).
+    pub fn has_layer(&self, layer_idx: usize) -> bool {
+        self.ple_shards
+            .get(&layer_idx)
+            .is_some_and(|parts| !parts.is_empty())
+    }
+
+    /// Returns the per-row embedding width (`dim`) of the PLE table for `layer_idx`.
+    pub fn layer_dim(&self, layer_idx: usize) -> Option<usize> {
+        self.ple_shards
+            .get(&layer_idx)
+            .and_then(|parts| parts.first())
+            .map(|e| e.dim)
+    }
+
+    /// Zero-copy lookup of a single BF16 PLE row (`dim * 2` bytes) directly from the host mmap.
+    pub fn row_bf16(&self, layer_idx: usize, global_row: usize) -> Option<&[u8]> {
+        let parts = self.ple_shards.get(&layer_idx)?;
+        let first_rows = parts.first()?.rows;
+        if first_rows == 0 {
+            return None;
+        }
+        let part_idx = global_row / first_rows;
+        let local_row = global_row % first_rows;
+        let entry = parts.get(part_idx)?;
+        if local_row >= entry.rows {
+            return None;
+        }
+        let row_bytes = entry.dim.checked_mul(2)?;
+        let row_rel = local_row.checked_mul(row_bytes)?;
+        let row_end = row_rel.checked_add(row_bytes)?;
+        if row_end > entry.byte_len {
+            return None;
+        }
+        let abs_offset = entry.byte_offset.checked_add(row_rel)?;
+        self.shards
+            .get(entry.shard_idx)?
+            .raw_slice(abs_offset, row_bytes)
+    }
+}
+
 #[derive(Debug)]
 pub struct SafeTensorsLoader {
-    shards: Vec<WeightMap>,
+    shards: Vec<std::sync::Arc<WeightMap>>,
     metadata: ModelMetadata,
     entries: Vec<TensorEntry>,
     /// Maps tensor name -> (shard_idx, entry_idx)
@@ -615,7 +667,7 @@ impl SafeTensorsLoader {
                     "oktin-loader: madvise(MADV_RANDOM) failed for PLE shard {shard_idx}: {err}"
                 );
             }
-            shards.push(wm);
+            shards.push(std::sync::Arc::new(wm));
         }
 
         let mut metadata = ModelMetadata {
@@ -964,6 +1016,34 @@ impl ModelFormatLoader for SafeTensorsLoader {
         let (shard, entry) = self.tensor_location(name)?;
         shard.advise_mapping(entry.data_offset as usize, entry.byte_len, hint)?;
         Ok(())
+    }
+
+    fn ple_shard_store(&self) -> Option<PleShardStore> {
+        if self.ple_shards.is_empty() {
+            return None;
+        }
+        let mut shard_remap: HashMap<usize, usize> = HashMap::new();
+        let mut compact_shards: Vec<std::sync::Arc<WeightMap>> = Vec::new();
+        let mut remapped_ple: HashMap<usize, Vec<PleShardEntry>> =
+            HashMap::with_capacity(self.ple_shards.len());
+        for (&layer_idx, parts) in &self.ple_shards {
+            let mut out_parts = Vec::with_capacity(parts.len());
+            for entry in parts {
+                let new_idx = *shard_remap.entry(entry.shard_idx).or_insert_with(|| {
+                    let idx = compact_shards.len();
+                    compact_shards.push(std::sync::Arc::clone(&self.shards[entry.shard_idx]));
+                    idx
+                });
+                let mut cloned = *entry;
+                cloned.shard_idx = new_idx;
+                out_parts.push(cloned);
+            }
+            remapped_ple.insert(layer_idx, out_parts);
+        }
+        Some(PleShardStore {
+            shards: compact_shards,
+            ple_shards: remapped_ple,
+        })
     }
 }
 

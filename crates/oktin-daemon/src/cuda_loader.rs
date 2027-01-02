@@ -883,6 +883,12 @@ pub fn load_resident_cuda_with_options_and_label(
             is_causal: meta.is_causal,
             is_encoder_post_ln: arch_desc.arch.is_encoder_only(),
             rope_scaling: oktin_core::cpu_engine::RopeScaling::None,
+            hc_count: meta.hc_count,
+            hc_lowrank: meta.hc_lowrank,
+            norm_topk_prob: meta.norm_topk_prob,
+            indexer_budget: meta.indexer_budget,
+            indexer_compress_ratio: meta.indexer_compress_ratio,
+            output_gate_sigmoid: meta.output_gate_type.as_deref() == Some("sigmoid"),
         };
         let rope =
             oktin_core::cpu_engine::Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);

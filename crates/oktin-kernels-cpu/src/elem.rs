@@ -507,3 +507,60 @@ pub unsafe fn rmsnorm_scale_inplace_avx2(x: &mut [f32], w: &[f32], inv: f32) {
         }
     }
 }
+
+/// Unit-offset RMSNorm: `dst[i] = src[i] * rsqrt(mean(src^2) + eps) * (1.0 + weight[i])`.
+///
+/// Uses `sum_sq_f64_avx2` on x86_64 when AVX2+FMA is available for accurate variance
+/// accumulation, falling back to scalar f64 accumulation otherwise.
+pub fn rmsnorm_unit_offset_f32(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
+    let n = dst.len().min(src.len()).min(weight.len());
+    if n == 0 {
+        return;
+    }
+    let sum_sq: f64 = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                unsafe { sum_sq_f64_avx2(&src[..n]) }
+            } else {
+                src[..n].iter().map(|&v| (v as f64) * (v as f64)).sum()
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            src[..n].iter().map(|&v| (v as f64) * (v as f64)).sum()
+        }
+    };
+    let inv = (1.0 / (sum_sq / (n as f64) + (eps as f64)).sqrt()) as f32;
+    for i in 0..n {
+        dst[i] = src[i] * inv * (1.0 + weight[i]);
+    }
+}
+
+/// Grouped unit-offset RMSNorm (`Qwen4MoeTextRMSNorm`): normalizes each contiguous group of
+/// `group_size` elements independently and multiplies by `(1.0 + weight[i])`.
+pub fn rmsnorm_unit_offset_grouped_f32(
+    dst: &mut [f32],
+    src: &[f32],
+    weight: &[f32],
+    group_size: usize,
+    eps: f32,
+) {
+    let n = dst.len().min(src.len()).min(weight.len());
+    if n == 0 {
+        return;
+    }
+    let g = if group_size == 0 || group_size >= n {
+        n
+    } else {
+        group_size
+    };
+    let mut off = 0usize;
+    while off < n {
+        let end = (off + g).min(n);
+        rmsnorm_unit_offset_f32(&mut dst[off..end], &src[off..end], &weight[off..end], eps);
+        off = end;
+    }
+}

@@ -37,6 +37,7 @@ pub enum TensorDtype {
     Int4Awq = 5,
     Int4Gptq = 6,
     MlxQ4 = 7,
+    I64 = 8,
 }
 
 impl TensorDtype {
@@ -50,6 +51,7 @@ impl TensorDtype {
             5 => Some(Self::Int4Awq),
             6 => Some(Self::Int4Gptq),
             7 => Some(Self::MlxQ4),
+            8 => Some(Self::I64),
             _ => None,
         }
     }
@@ -62,6 +64,7 @@ impl TensorDtype {
             "I8" | "Q8_0" => Some(Self::Q8_0),
             "U8" | "Q4_0" => Some(Self::Q4_0),
             "I32" => Some(Self::Int4Awq), // packed int32 container for AWQ/GPTQ
+            "I64" => Some(Self::I64),
             _ => None,
         }
     }
@@ -69,6 +72,7 @@ impl TensorDtype {
     /// Exact byte width per tensor shape element for SafeTensors validation, or `0` if variable-packed.
     pub fn element_size(self) -> usize {
         match self {
+            Self::I64 => 8,
             Self::F32 | Self::Int4Awq | Self::Int4Gptq => 4,
             Self::F16 | Self::BF16 => 2,
             Self::Q8_0 | Self::Q4_0 => 1,
@@ -249,6 +253,11 @@ pub trait ModelFormatLoader: Send + Sync {
     /// File-backed loaders keep the clean file cache for these reads.
     fn advise_streaming(&self, name: &str, hint: AdviceHint) -> Result<(), LoaderError> {
         self.advise_tensor(name, hint)
+    }
+
+    /// Returns an owned, zero-copy host-mmap PLE shard store for layers that have PLE tables.
+    fn ple_shard_store(&self) -> Option<safetensors::PleShardStore> {
+        None
     }
 }
 
@@ -823,6 +832,6 @@ fn parse_oktin_directory(
 
 mod safetensors;
 pub use safetensors::{
-    ModelInspection, SafeTensorsLoader, TierMemoryEstimate, detect_format, inspect_model_headers,
-    open_model_auto,
+    ModelInspection, PleShardStore, SafeTensorsLoader, TierMemoryEstimate, detect_format,
+    inspect_model_headers, open_model_auto,
 };

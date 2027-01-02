@@ -83,4 +83,32 @@ mod tests {
             assert!((dst[i] - x[i] * inv).abs() < 1e-6);
         }
     }
+
+    #[test]
+    fn rmsnorm_unit_offset_grouped_matches_f64_oracle() {
+        let src: Vec<f32> = (0..16).map(|i| (i as f32) * 0.3 - 2.0).collect();
+        let weight: Vec<f32> = (0..16).map(|i| (i as f32) * 0.05 - 0.25).collect();
+        let eps = 1e-6f32;
+        let mut dst = vec![0.0f32; 16];
+        elem::rmsnorm_unit_offset_grouped_f32(&mut dst, &src, &weight, 8, eps);
+        for g in 0..2 {
+            let base = g * 8;
+            let mean_sq: f64 = src[base..base + 8]
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                / 8.0;
+            let inv = (1.0 / (mean_sq + eps as f64).sqrt()) as f32;
+            for i in 0..8 {
+                let expected = src[base + i] * inv * (1.0 + weight[base + i]);
+                assert!(
+                    (dst[base + i] - expected).abs() < 1e-6,
+                    "mismatch at {}: got {}, expected {}",
+                    base + i,
+                    dst[base + i],
+                    expected
+                );
+            }
+        }
+    }
 }

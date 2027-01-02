@@ -33,6 +33,10 @@ pub struct CpuResidentEngine {
     pub cold_stream_plan: Option<crate::flash_stream::NeuronBundlePlan>,
     has_linear_attention: bool,
     paged: Option<CpuPagedCache>,
+    /// Final 4-stream -> 1-stream collapse (`model.hyper_connection_mixer.*`) for Qwen4-MoE.
+    pub hyper_mixer: Option<crate::hyper_conn::HyperConnWeights>,
+    /// Zero-copy host-mmap PLE shard store retained only for shards containing PLE tables.
+    pub ple_shards: Option<oktin_loader::PleShardStore>,
 }
 
 /// Minimum available host RAM (MiB) required before issuing speculative `MADV_WILLNEED`
@@ -290,13 +294,67 @@ impl CpuResidentEngine {
                 .and_then(|be| owned_f32(be).ok());
             Some((w, b))
         });
+        let hyper_mixer = if let Some(hm_norm_e) = entries
+            .iter()
+            .find(|e| e.name == "model.hyper_connection_mixer.hc_norm.weight")
+        {
+            let hc_norm = owned_f32(hm_norm_e)?;
+            let load_mat = |name: &str| -> Result<HostWeight, String> {
+                let e = entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| format!("missing tensor: {name}"))?;
+                let raw = loader.weights_slice(name).map_err(|err| err.to_string())?;
+                let bf16 = to_bf16_bytes(name, e.dtype, raw)?;
+                let (od, id) = match e.shape.as_slice() {
+                    [o, i] => (*o, *i),
+                    _ => return Err(format!("invalid shape for {name}")),
+                };
+                let mut w = HostWeight::from_bf16_with_tier(&bf16, od, id, None)?;
+                w.repack_q4_auto_tiles();
+                let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
+                Ok(w)
+            };
+            let mix_down = load_mat("model.hyper_connection_mixer.input_mix_weight_down.weight")?;
+            let mix_up = load_mat("model.hyper_connection_mixer.input_mix_weight_up.weight")?;
+            if cfg.hidden == 0 || !hc_norm.len().is_multiple_of(cfg.hidden) {
+                return Err(format!(
+                    "model.hyper_connection_mixer.hc_norm.weight len {} is not divisible by hidden_size {}",
+                    hc_norm.len(),
+                    cfg.hidden
+                ));
+            }
+            let hc_count = if cfg.hc_count > 0 {
+                cfg.hc_count
+            } else {
+                hc_norm.len() / cfg.hidden
+            };
+            if hc_norm.len() != hc_count.saturating_mul(cfg.hidden) {
+                return Err(format!(
+                    "model.hyper_connection_mixer.hc_norm.weight len {} != hc_count({}) * hidden({})",
+                    hc_norm.len(),
+                    hc_count,
+                    cfg.hidden
+                ));
+            }
+            Some(crate::hyper_conn::HyperConnWeights {
+                hc_count,
+                hidden: cfg.hidden,
+                hc_norm,
+                mix_down,
+                mix_up,
+                block_inject: None,
+            })
+        } else {
+            None
+        };
         let mut final_norm = if let Ok(norm_name) = find(&["model.norm.weight", "norm.weight"]) {
             let norm_entry = entries
                 .iter()
                 .find(|e| e.name == norm_name)
                 .ok_or_else(|| format!("missing tensor: {norm_name}"))?;
             owned_f32(norm_entry)?
-        } else if cfg.is_encoder_post_ln {
+        } else if cfg.is_encoder_post_ln || hyper_mixer.is_some() {
             Vec::new()
         } else {
             return Err("missing tensor: model.norm.weight, norm.weight".to_string());
@@ -375,6 +433,14 @@ impl CpuResidentEngine {
             "{}",
             timings.into_inner().format_summary(t_load_start.elapsed())
         );
+        let ple_shards = loader.ple_shard_store();
+        for (l_idx, layer) in layers.iter().enumerate() {
+            if layer.ple.is_some() && !ple_shards.as_ref().is_some_and(|s| s.has_layer(l_idx)) {
+                return Err(format!(
+                    "layer {l_idx}: PLE weights present but host-mmap PLE shard table is missing"
+                ));
+            }
+        }
         let is_moe = layers.iter().any(|layer| layer.moe.is_some());
         let mut moe_cache = crate::moe_cache::MoeExpertCache::new(is_moe, 8);
         if zdr_strict {
@@ -407,6 +473,8 @@ impl CpuResidentEngine {
             cold_stream_plan,
             has_linear_attention: loader.metadata().has_linear_attention,
             paged: None,
+            hyper_mixer,
+            ple_shards,
         })
     }
 
@@ -940,6 +1008,46 @@ impl CpuResidentEngine {
         self.score_head.is_some()
     }
 
+    /// Dispatches through the 4-stream Qwen4 Hyper-Connection + PLE path when active,
+    /// otherwise through the standard single-stream layer loop. Returns `true` if hyper-streams
+    /// were used (in which case `hyper_connection_mixer` already normalized `hidden`).
+    #[inline(never)]
+    fn forward_all_layers_auto(
+        &mut self,
+        hidden: &mut Vec<f32>,
+        tokens: &[u32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+    ) -> bool {
+        if cfg.hc_count > 0 && self.hyper_mixer.is_some() {
+            let mut hyper = crate::hyper_conn::init_hyper_streams(hidden, cfg.hc_count, cfg.hidden);
+            self.maybe_prewarm_hot_experts();
+            let ple_shards = self.ple_shards.as_ref();
+            for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+                layer.forward_hyper_tokens(
+                    &mut hyper,
+                    tokens,
+                    start_pos,
+                    cfg,
+                    &self.rope,
+                    Some((&mut self.moe_cache, layer_idx, self.trim_level)),
+                    |global_row| ple_shards.and_then(|s| s.row_bf16(layer_idx, global_row)),
+                );
+            }
+            if let Some(ref mixer) = self.hyper_mixer {
+                let (collapsed, _) = mixer.pre_block_mix(&hyper, cfg.rms_eps);
+                *hidden = collapsed;
+            }
+            if self.layers.first().is_some_and(|l| l.zdr_strict) {
+                oktin_protocol::zeroize_f32(&mut hyper);
+            }
+            true
+        } else {
+            self.forward_all_layers_moe(hidden, start_pos, cfg);
+            false
+        }
+    }
+
     /// Feeds `tokens` at `start_pos..` and returns raw logits for the final token.
     pub fn forward_logits(&mut self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
         if tokens.is_empty() {
@@ -961,13 +1069,15 @@ impl CpuResidentEngine {
             }
         }
         let cfg = self.cfg.clone();
-        self.forward_all_layers_moe(&mut hidden, start_pos, &cfg);
+        let used_hyper = self.forward_all_layers_auto(&mut hidden, tokens, start_pos, &cfg);
         let last = &hidden[(tokens.len() - 1) * h..];
         let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
-        let normed = [PreparedInput::new_for(
-            rmsnorm(last, &self.final_norm, self.cfg.rms_eps),
-            lm_w.needs_q4_prep(),
-        )];
+        let lm_in = if used_hyper {
+            last.to_vec()
+        } else {
+            rmsnorm(last, &self.final_norm, self.cfg.rms_eps)
+        };
+        let normed = [PreparedInput::new_for(lm_in, lm_w.needs_q4_prep())];
         let mut logits = vec![0.0f32; self.cfg.vocab];
         lm_w.matmul(&normed, &mut logits);
         if let Some(cap) = self.cfg.final_logit_softcapping
@@ -1013,7 +1123,7 @@ impl CpuResidentEngine {
             }
         }
         let cfg = self.cfg.clone();
-        self.forward_all_layers_moe(&mut hidden, start_pos, &cfg);
+        let used_hyper = self.forward_all_layers_auto(&mut hidden, tokens, start_pos, &cfg);
         if !compute_logits {
             self.decode_scratch.hidden_buf = hidden;
             return 0;
@@ -1021,12 +1131,17 @@ impl CpuResidentEngine {
 
         let last = &hidden[(tokens.len() - 1) * h..];
         let lm_w = self.lm_head.as_ref().unwrap_or(&self.embed);
-        rmsnorm_into(
-            last,
-            &self.final_norm,
-            self.cfg.rms_eps,
-            &mut self.decode_scratch.normed_buf,
-        );
+        if used_hyper {
+            self.decode_scratch.normed_buf.clear();
+            self.decode_scratch.normed_buf.extend_from_slice(last);
+        } else {
+            rmsnorm_into(
+                last,
+                &self.final_norm,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.normed_buf,
+            );
+        }
         let normed_ref = self
             .decode_scratch
             .prep
@@ -2293,6 +2408,10 @@ mod tests {
             top_k: 1,
             norm_topk_prob: true,
             experts: vec![expert(), expert()],
+            fused_gate_up: None,
+            fused_down: None,
+            inter_dim: 0,
+            shared_expert: None,
         });
         engine.moe_cache = crate::moe_cache::MoeExpertCache::new(true, 8);
     }
@@ -2451,6 +2570,12 @@ mod tests {
             is_causal: true,
             is_encoder_post_ln: false,
             rope_scaling: RopeScaling::None,
+            hc_count: 0,
+            hc_lowrank: 0,
+            norm_topk_prob: true,
+            indexer_budget: 0,
+            indexer_compress_ratio: 4,
+            output_gate_sigmoid: false,
         };
         let make_w = |rows: usize, cols: usize, seed: usize| -> HostWeight {
             let bytes: Vec<u8> = (0..rows * cols)
@@ -2486,6 +2611,11 @@ mod tests {
                 attn_output_gate: false,
                 moe: None,
                 linear_attn: None,
+                attn_hc: None,
+                mlp_hc: None,
+                ple: None,
+                qsa_indexer: None,
+                qsa_state: None,
                 kv: HeadMajorKv::default(),
                 turbo_seed: 0,
                 turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
@@ -2529,6 +2659,8 @@ mod tests {
                 cold_stream_plan: None,
                 has_linear_attention: false,
                 paged: None,
+                hyper_mixer: None,
+                ple_shards: None,
             }
         }
     }
@@ -2829,6 +2961,10 @@ mod tests {
             top_k: 0,
             norm_topk_prob: false,
             experts: Vec::new(),
+            fused_gate_up: None,
+            fused_down: None,
+            inter_dim: 0,
+            shared_expert: None,
         });
         engine.set_zdr_strict(true);
         assert!(engine.prepare_paged(2, 8).is_err());

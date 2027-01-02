@@ -536,6 +536,12 @@ mod tests {
             is_causal: true,
             is_encoder_post_ln: false,
             rope_scaling: RopeScaling::None,
+            hc_count: 0,
+            hc_lowrank: 0,
+            norm_topk_prob: true,
+            indexer_budget: 0,
+            indexer_compress_ratio: 4,
+            output_gate_sigmoid: false,
         }
     }
 

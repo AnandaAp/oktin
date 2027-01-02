@@ -1370,6 +1370,15 @@ impl HostWeight {
         });
     }
 
+    /// Zero-allocation single-token matvec over a contiguous row slice `r0..r0 + out.len()`.
+    pub fn matmul_single_rows(&self, r0: usize, x: PreparedInputRef<'_>, out: &mut [f32]) {
+        assert!(r0.saturating_add(out.len()) <= self.out_dim());
+        if out.is_empty() {
+            return;
+        }
+        self.dot_chunk_1(r0, x, out);
+    }
+
     /// Computes `out[t * out_dim + r] = W[r] · xs[t]` for every token `t`.
     ///
     /// Each weight row is streamed from RAM once and applied to all tokens while it sits in L1,
@@ -1815,6 +1824,12 @@ pub struct CpuModelConfig {
     pub is_causal: bool,
     pub is_encoder_post_ln: bool,
     pub rope_scaling: RopeScaling,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub norm_topk_prob: bool,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
+    pub output_gate_sigmoid: bool,
 }
 
 impl CpuModelConfig {
@@ -1881,10 +1896,11 @@ impl CpuModelConfig {
                 (kvd / hd).max(1)
             };
             let expected_qd = nh * hd;
-            let gated_qd = meta
+            let gated_qd = (meta
                 .linear_attention
                 .is_some_and(|config| config.attn_output_gate)
-                .then(|| expected_qd.saturating_mul(2));
+                || meta.output_gate_type.as_deref() == Some("sigmoid"))
+            .then(|| expected_qd.saturating_mul(2));
             let q_dim = if gated_qd == Some(qd) {
                 expected_qd
             } else {
@@ -1994,6 +2010,14 @@ impl CpuModelConfig {
             shape0_opt(&format!("{layer_prefix}0.mlp.experts.0.gate_proj.weight"))
         {
             (id, true)
+        } else if let Some(e) = entries.iter().find(|e| {
+            e.name == format!("{layer_prefix}0.mlp.experts.gate_up_proj") && e.shape.len() == 3
+        }) {
+            let two_id = e.shape[1];
+            if !two_id.is_multiple_of(2) || two_id == 0 {
+                return Err(format!("fused 3D gate_up_proj has invalid dim1: {two_id}"));
+            }
+            (two_id / 2, true)
         } else {
             return Err(format!(
                 "missing tensor: {layer_prefix}0.mlp.gate_proj.weight (or gate_up_proj / experts)"
@@ -2041,6 +2065,12 @@ impl CpuModelConfig {
             is_causal,
             is_encoder_post_ln,
             rope_scaling: RopeScaling::None,
+            hc_count: meta.hc_count,
+            hc_lowrank: meta.hc_lowrank,
+            norm_topk_prob: meta.norm_topk_prob,
+            indexer_budget: meta.indexer_budget,
+            indexer_compress_ratio: meta.indexer_compress_ratio,
+            output_gate_sigmoid: meta.output_gate_type.as_deref() == Some("sigmoid"),
         })
     }
 }
@@ -2149,6 +2179,25 @@ impl Rope {
             }
         }
     }
+
+    /// Applies partial RoPE on the first `rotary_dim` lanes of a single head vector at `pos`.
+    #[inline]
+    pub fn apply_partial(&self, head: &mut [f32], pos: usize, rotary_dim: usize) {
+        let half = rotary_dim.min(self.rotary_dim).min(head.len()) / 2;
+        if half == 0 {
+            return;
+        }
+        let pos_f64 = pos as f64;
+        let af = self.attn_factor;
+        for (i, &f) in self.inv_freq.iter().take(half).enumerate() {
+            let (s, c) = (pos_f64 * f).sin_cos();
+            let (sf, cf) = ((s * af) as f32, (c * af) as f32);
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cf - x1 * sf;
+            head[i + half] = x1 * cf + x0 * sf;
+        }
+    }
 }
 
 pub(crate) fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
@@ -2240,7 +2289,63 @@ impl CpuMoeExpert {
     }
 }
 
-/// Sparse MoE router + experts block (Mixtral / Qwen2-MoE / Qwen3-MoE).
+/// Sigmoid-gated shared expert MLP (`Qwen4MoeTextSparseMoeBlock.shared_expert`).
+pub struct CpuSharedExpert {
+    pub gate_w: HostWeight,
+    pub up_w: HostWeight,
+    pub down_w: HostWeight,
+    pub gate_router: Vec<f32>,
+}
+
+impl CpuSharedExpert {
+    pub fn memory_bytes(&self) -> usize {
+        self.gate_w.memory_bytes()
+            + self.up_w.memory_bytes()
+            + self.down_w.memory_bytes()
+            + self.gate_router.len() * 4
+    }
+
+    pub fn forward_token(
+        &self,
+        x_prep: &PreparedInput,
+        x: &[f32],
+        use_gelu_tanh: bool,
+    ) -> Vec<f32> {
+        let id = self.gate_w.out_dim();
+        let hidden = self.down_w.out_dim();
+        let mut gate = vec![0.0f32; id];
+        let mut up = vec![0.0f32; id];
+        self.gate_w.matmul(std::slice::from_ref(x_prep), &mut gate);
+        self.up_w.matmul(std::slice::from_ref(x_prep), &mut up);
+        let act_vec = swiglu_activate_vec(&gate, &up, use_gelu_tanh);
+        let act_prep = PreparedInput::new_for(act_vec, self.down_w.needs_q4_prep());
+        let mut s_out = vec![0.0f32; hidden];
+        self.down_w.matmul(&[act_prep], &mut s_out);
+        let gate_logit: f32 = self.gate_router.iter().zip(x).map(|(&a, &b)| a * b).sum();
+        let gate_scale = 1.0f32 / (1.0 + (-gate_logit).exp());
+        for v in &mut s_out {
+            *v *= gate_scale;
+        }
+        s_out
+    }
+}
+
+#[inline(never)]
+fn swiglu_activate_vec(gate: &[f32], up: &[f32], use_gelu_tanh: bool) -> Vec<f32> {
+    gate.iter()
+        .zip(up)
+        .map(|(&g, &u)| {
+            let a = if use_gelu_tanh {
+                gelu_tanh(g)
+            } else {
+                g / (1.0 + (-g).exp())
+            };
+            a * u
+        })
+        .collect()
+}
+
+/// Sparse MoE router + experts block (Mixtral / Qwen2-MoE / Qwen3-MoE / Qwen4-MoE).
 pub struct CpuMoeBlock {
     pub router: Vec<f32>,
     pub num_experts: usize,
@@ -2248,6 +2353,14 @@ pub struct CpuMoeBlock {
     pub top_k: usize,
     pub norm_topk_prob: bool,
     pub experts: Vec<CpuMoeExpert>,
+    /// Flattened 3D fused `gate_up_proj` (`[num_experts * 2 * inter_dim, hidden]`) for Qwen4-MoE.
+    pub fused_gate_up: Option<HostWeight>,
+    /// Flattened 3D fused `down_proj` (`[num_experts * hidden, inter_dim]`) for Qwen4-MoE.
+    pub fused_down: Option<HostWeight>,
+    /// Per-expert intermediate dimension when using `fused_gate_up` / `fused_down`.
+    pub inter_dim: usize,
+    /// Optional sigmoid-gated shared expert (Qwen4-MoE).
+    pub shared_expert: Option<CpuSharedExpert>,
 }
 
 impl CpuMoeBlock {
@@ -2258,6 +2371,29 @@ impl CpuMoeBlock {
                 .iter()
                 .map(|e| e.gate_w.memory_bytes() + e.up_w.memory_bytes() + e.down_w.memory_bytes())
                 .sum::<usize>()
+            + self
+                .fused_gate_up
+                .as_ref()
+                .map_or(0, HostWeight::memory_bytes)
+            + self.fused_down.as_ref().map_or(0, HostWeight::memory_bytes)
+            + self
+                .shared_expert
+                .as_ref()
+                .map_or(0, CpuSharedExpert::memory_bytes)
+    }
+
+    /// Returns per-expert memory footprint for cache telemetry (handles both 2D and 3D fused layouts).
+    pub fn expert_memory_bytes(&self, expert_id: usize) -> usize {
+        if let Some(ex) = self.experts.get(expert_id) {
+            return ex.memory_bytes();
+        }
+        if let (Some(gu), Some(dn)) = (&self.fused_gate_up, &self.fused_down) {
+            return (gu.memory_bytes() + dn.memory_bytes())
+                .checked_div(self.num_experts.max(1))
+                .unwrap_or(1)
+                .max(1);
+        }
+        1
     }
 
     /// Executes sparse top-k MoE routing for one token (`x.len() == hidden`) and returns `[hidden]`.
@@ -2288,33 +2424,196 @@ impl CpuMoeBlock {
         }
         let mut out = vec![0.0f32; self.hidden];
         let x_prep = PreparedInput::new(x.to_vec());
-        for &(expert_id, weight) in &probs {
-            let ex = &self.experts[expert_id];
-            let id = ex.gate_w.out_dim();
-            let mut gate = vec![0.0f32; id];
-            let mut up = vec![0.0f32; id];
-            ex.gate_w.matmul(std::slice::from_ref(&x_prep), &mut gate);
-            ex.up_w.matmul(std::slice::from_ref(&x_prep), &mut up);
-            let act_vec: Vec<f32> = gate
-                .iter()
-                .zip(&up)
-                .map(|(&g, &u)| {
-                    let a = if use_gelu_tanh {
-                        gelu_tanh(g)
-                    } else {
-                        g / (1.0 + (-g).exp())
-                    };
-                    a * u
-                })
-                .collect();
-            let act_prep = PreparedInput::new_for(act_vec, ex.down_w.needs_q4_prep());
+        if let (Some(fused_gu), Some(fused_dn)) = (&self.fused_gate_up, &self.fused_down) {
+            let id = self.inter_dim;
+            let mut gate_up = vec![0.0f32; 2 * id];
             let mut e_out = vec![0.0f32; self.hidden];
-            ex.down_w.matmul(&[act_prep], &mut e_out);
-            for (o, &v) in out.iter_mut().zip(&e_out) {
-                *o += weight * v;
+            for &(expert_id, weight) in &probs {
+                fused_gu.matmul_single_rows(expert_id * 2 * id, x_prep.as_ref(), &mut gate_up);
+                let (gate, up) = gate_up.split_at(id);
+                let act_vec = swiglu_activate_vec(gate, up, use_gelu_tanh);
+                let act_prep = PreparedInput::new_for(act_vec, fused_dn.needs_q4_prep());
+                fused_dn.matmul_single_rows(expert_id * self.hidden, act_prep.as_ref(), &mut e_out);
+                for (o, &v) in out.iter_mut().zip(&e_out) {
+                    *o += weight * v;
+                }
+            }
+        } else {
+            for &(expert_id, weight) in &probs {
+                let ex = &self.experts[expert_id];
+                let id = ex.gate_w.out_dim();
+                let mut gate = vec![0.0f32; id];
+                let mut up = vec![0.0f32; id];
+                ex.gate_w.matmul(std::slice::from_ref(&x_prep), &mut gate);
+                ex.up_w.matmul(std::slice::from_ref(&x_prep), &mut up);
+                let act_vec = swiglu_activate_vec(&gate, &up, use_gelu_tanh);
+                let act_prep = PreparedInput::new_for(act_vec, ex.down_w.needs_q4_prep());
+                let mut e_out = vec![0.0f32; self.hidden];
+                ex.down_w.matmul(&[act_prep], &mut e_out);
+                for (o, &v) in out.iter_mut().zip(&e_out) {
+                    *o += weight * v;
+                }
+            }
+        }
+        if let Some(ref shared) = self.shared_expert {
+            let s_out = shared.forward_token(&x_prep, x, use_gelu_tanh);
+            for (o, &v) in out.iter_mut().zip(&s_out) {
+                *o += v;
             }
         }
         (out, probs)
+    }
+}
+
+/// QSA Sparse Attention Indexer weights (`Qwen4MoeTextQSAIndexer`).
+pub struct QsaIndexerWeights {
+    pub index_qk_proj: HostWeight,
+    pub q_layernorm: Vec<f32>,
+    pub k_layernorm: Vec<f32>,
+    pub n_heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub budget: usize,
+    pub compress_ratio: usize,
+}
+
+/// Rolling compressed K-cache and incomplete group tail for `Qwen4MoeTextQSAIndexer`.
+#[derive(Clone, Debug, Default)]
+pub struct QsaIndexerState {
+    /// Compressed K blocks `[num_blocks * head_dim]`.
+    pub compressed_k: Vec<f32>,
+    /// Rolling incomplete group K vectors `[tail_len * head_dim]`.
+    pub tail_k: Vec<f32>,
+    /// Token positions for each entry in `tail_k`.
+    pub tail_pos: Vec<usize>,
+    /// Total tokens ingested into this indexer state.
+    pub total_tokens: usize,
+}
+
+impl QsaIndexerState {
+    pub fn clear_zeroize(&mut self) {
+        oktin_protocol::zeroize_f32(&mut self.compressed_k);
+        oktin_protocol::zeroize_f32(&mut self.tail_k);
+        self.compressed_k.clear();
+        self.tail_k.clear();
+        self.tail_pos.clear();
+        self.total_tokens = 0;
+    }
+}
+
+impl QsaIndexerWeights {
+    pub fn memory_bytes(&self) -> usize {
+        self.index_qk_proj.memory_bytes() + (self.q_layernorm.len() + self.k_layernorm.len()) * 4
+    }
+
+    /// Processes one token at `pos`, updates the compressed K-cache, and returns either:
+    /// - `None` when `total_tokens <= budget` (dense causal attention over `0..=pos`), or
+    /// - `Some(positions)` containing the sorted causal token positions selected by top-block scoring.
+    #[inline(never)]
+    pub fn step_and_select(
+        &self,
+        state: &mut QsaIndexerState,
+        x_tok: &[f32],
+        pos: usize,
+        rope: &Rope,
+        rotary_dim: usize,
+        eps: f32,
+    ) -> Option<Vec<usize>> {
+        debug_assert_eq!(self.kv_heads, 1, "QsaIndexerWeights expects kv_heads == 1");
+        let hd = self.head_dim;
+        let q_len = self.n_heads * hd;
+        let k_len = self.kv_heads * hd;
+        let x_prep = PreparedInput::new_for(x_tok.to_vec(), self.index_qk_proj.needs_q4_prep());
+        let mut qk = vec![0.0f32; q_len + k_len];
+        self.index_qk_proj.matmul(&[x_prep], &mut qk);
+        let (q_raw, k_raw) = qk.split_at(q_len);
+
+        let rdim = rotary_dim.min(hd);
+        let mut q_normed = vec![0.0f32; q_len];
+        for h in 0..self.n_heads {
+            let off = h * hd;
+            oktin_kernels_cpu::elem::rmsnorm_unit_offset_f32(
+                &mut q_normed[off..off + hd],
+                &q_raw[off..off + hd],
+                &self.q_layernorm,
+                eps,
+            );
+            rope.apply_partial(&mut q_normed[off..off + hd], pos, rdim);
+        }
+
+        // Accumulate K into the current compression group of size `compress_ratio`.
+        let cr = self.compress_ratio.max(1);
+        state.tail_k.extend_from_slice(&k_raw[..hd]);
+        state.tail_pos.push(pos);
+        state.total_tokens += 1;
+
+        if state.tail_pos.len() == cr {
+            let mut k_mean = vec![0.0f32; hd];
+            let inv_cr = 1.0f32 / (cr as f32);
+            for g in 0..cr {
+                let row = &state.tail_k[g * hd..(g + 1) * hd];
+                for d in 0..hd {
+                    k_mean[d] += row[d];
+                }
+            }
+            for v in &mut k_mean {
+                *v *= inv_cr;
+            }
+            let mut k_comp = vec![0.0f32; hd];
+            oktin_kernels_cpu::elem::rmsnorm_unit_offset_f32(
+                &mut k_comp,
+                &k_mean,
+                &self.k_layernorm,
+                eps,
+            );
+            // Upstream rotates the compressed block with the first token's RoPE position.
+            rope.apply_partial(&mut k_comp, state.tail_pos[0], rdim);
+            state.compressed_k.extend_from_slice(&k_comp);
+            state.tail_k.clear();
+            state.tail_pos.clear();
+        }
+
+        if self.budget == 0 || state.total_tokens <= self.budget {
+            return None;
+        }
+
+        let num_blocks = state.compressed_k.len() / hd;
+        let top_blocks = (self.budget / cr).max(1).min(num_blocks);
+        let inv_sqrt_hd = 1.0f32 / (hd as f32).sqrt();
+        let mut block_scores: Vec<(usize, f32)> = (0..num_blocks)
+            .map(|blk| {
+                let kb = &state.compressed_k[blk * hd..(blk + 1) * hd];
+                let mut sum = 0.0f32;
+                for h in 0..self.n_heads {
+                    let qh = &q_normed[h * hd..(h + 1) * hd];
+                    let dot: f32 = qh.iter().zip(kb).map(|(&a, &b)| a * b).sum();
+                    if dot > 0.0 {
+                        sum += dot;
+                    }
+                }
+                (blk, sum * inv_sqrt_hd)
+            })
+            .collect();
+        block_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        block_scores.truncate(top_blocks);
+
+        let mut selected = Vec::with_capacity(top_blocks * cr + state.tail_pos.len());
+        for (blk, _) in block_scores {
+            let start = blk * cr;
+            let end = (start + cr).min(pos + 1);
+            for p in start..end {
+                selected.push(p);
+            }
+        }
+        // Always include the current partial tail tokens (up to `pos`).
+        for &tp in &state.tail_pos {
+            if tp <= pos {
+                selected.push(tp);
+            }
+        }
+        selected.sort_unstable();
+        selected.dedup();
+        Some(selected)
     }
 }
 
@@ -2529,6 +2828,11 @@ pub struct CpuLayer {
     pub attn_output_gate: bool,
     pub moe: Option<CpuMoeBlock>,
     pub linear_attn: Option<CpuLinearAttn>,
+    pub attn_hc: Option<crate::hyper_conn::HyperConnWeights>,
+    pub mlp_hc: Option<crate::hyper_conn::HyperConnWeights>,
+    pub ple: Option<crate::ple::PleLayer>,
+    pub qsa_indexer: Option<QsaIndexerWeights>,
+    pub qsa_state: Option<QsaIndexerState>,
     kv: HeadMajorKv,
     turbo_seed: u64,
     turbo_mode: crate::kv_turbo::TurboQuantMode,
@@ -2807,6 +3111,11 @@ impl CpuLayer {
                 attn_output_gate: false,
                 moe: None,
                 linear_attn: None,
+                attn_hc: None,
+                mlp_hc: None,
+                ple: None,
+                qsa_indexer: None,
+                qsa_state: None,
                 kv: HeadMajorKv::default(),
                 turbo_seed: 0,
                 turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
@@ -3141,27 +3450,82 @@ impl CpuLayer {
                 .copied()
                 .unwrap_or(meta.hidden_size as usize);
             let top_k = meta.num_experts_per_tok.max(1);
-            let mut experts = Vec::with_capacity(num_experts);
-            for ei in 0..num_experts {
-                let (g_sfx, u_sfx, d_sfx) = if is_mixtral {
-                    (
-                        format!("block_sparse_moe.experts.{ei}.w1.weight"),
-                        format!("block_sparse_moe.experts.{ei}.w3.weight"),
-                        format!("block_sparse_moe.experts.{ei}.w2.weight"),
-                    )
-                } else {
-                    (
-                        format!("mlp.experts.{ei}.gate_proj.weight"),
-                        format!("mlp.experts.{ei}.up_proj.weight"),
-                        format!("mlp.experts.{ei}.down_proj.weight"),
-                    )
-                };
-                experts.push(CpuMoeExpert {
-                    gate_w: weight(&g_sfx)?,
-                    up_w: weight(&u_sfx)?,
-                    down_w: weight(&d_sfx)?,
-                });
-            }
+            let fused_gu_name = format!("{layer_base}mlp.experts.gate_up_proj");
+            let fused_dn_name = format!("{layer_base}mlp.experts.down_proj");
+            let (experts, fused_gate_up, fused_down, inter_dim) = if let (Some(gue), Some(dne)) = (
+                entries
+                    .iter()
+                    .find(|e| e.name == fused_gu_name && e.shape.len() == 3),
+                entries
+                    .iter()
+                    .find(|e| e.name == fused_dn_name && e.shape.len() == 3),
+            ) {
+                let id = gue.shape[1] / 2;
+                let gu_raw = read(&fused_gu_name)?;
+                let gu_bf16 = to_bf16_bytes(&fused_gu_name, gue.dtype, gu_raw)?;
+                let dn_raw = read(&fused_dn_name)?;
+                let dn_bf16 = to_bf16_bytes(&fused_dn_name, dne.dtype, dn_raw)?;
+                let gu_tier = policy.resolve_tensor(&fused_gu_name, total_layers);
+                let dn_tier = policy.resolve_tensor(&fused_dn_name, total_layers);
+                let mut gu_w = HostWeight::from_bf16_with_tier(
+                    &gu_bf16,
+                    gue.shape[0] * gue.shape[1],
+                    gue.shape[2],
+                    gu_tier,
+                )?;
+                let mut dn_w = HostWeight::from_bf16_with_tier(
+                    &dn_bf16,
+                    dne.shape[0] * dne.shape[1],
+                    dne.shape[2],
+                    dn_tier,
+                )?;
+                gu_w.repack_q4_auto_tiles();
+                dn_w.repack_q4_auto_tiles();
+                let _ = loader.advise_tensor(&fused_gu_name, AdviceHint::DontNeed);
+                let _ = loader.advise_tensor(&fused_dn_name, AdviceHint::DontNeed);
+                (Vec::new(), Some(gu_w), Some(dn_w), id)
+            } else {
+                let mut experts = Vec::with_capacity(num_experts);
+                for ei in 0..num_experts {
+                    let (g_sfx, u_sfx, d_sfx) = if is_mixtral {
+                        (
+                            format!("block_sparse_moe.experts.{ei}.w1.weight"),
+                            format!("block_sparse_moe.experts.{ei}.w3.weight"),
+                            format!("block_sparse_moe.experts.{ei}.w2.weight"),
+                        )
+                    } else {
+                        (
+                            format!("mlp.experts.{ei}.gate_proj.weight"),
+                            format!("mlp.experts.{ei}.up_proj.weight"),
+                            format!("mlp.experts.{ei}.down_proj.weight"),
+                        )
+                    };
+                    experts.push(CpuMoeExpert {
+                        gate_w: weight(&g_sfx)?,
+                        up_w: weight(&u_sfx)?,
+                        down_w: weight(&d_sfx)?,
+                    });
+                }
+                (experts, None, None, 0)
+            };
+            let shared_expert = if entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}mlp.shared_expert.gate_proj.weight"))
+            {
+                let se_gate_name = format!("{layer_base}mlp.shared_expert_gate.weight");
+                let se_gate_e = entries
+                    .iter()
+                    .find(|e| e.name == se_gate_name)
+                    .ok_or_else(|| format!("missing tensor: {se_gate_name}"))?;
+                Some(CpuSharedExpert {
+                    gate_w: weight("mlp.shared_expert.gate_proj.weight")?,
+                    up_w: weight("mlp.shared_expert.up_proj.weight")?,
+                    down_w: weight("mlp.shared_expert.down_proj.weight")?,
+                    gate_router: owned_f32(&se_gate_name, se_gate_e.dtype)?,
+                })
+            } else {
+                None
+            };
             let dummy = HostWeight::Bf16 {
                 data: Vec::new(),
                 out_dim: 0,
@@ -3188,14 +3552,250 @@ impl CpuLayer {
                     top_k,
                     norm_topk_prob: meta.norm_topk_prob,
                     experts,
+                    fused_gate_up,
+                    fused_down,
+                    inter_dim,
+                    shared_expert,
                 }),
             )
         } else {
             return Err(format!("missing MLP tensors in layer {l}"));
         };
 
+        let mut load_hc =
+            |prefix: &str| -> Result<Option<crate::hyper_conn::HyperConnWeights>, String> {
+                let norm_sfx = format!("{prefix}.hc_norm.weight");
+                // Load raw weights without pre-adding +1.0: HyperConnWeights applies unit-offset RMSNorm.
+                let Some(hc_norm) = vec_opt(&norm_sfx)? else {
+                    return Ok(None);
+                };
+                let hidden = meta.hidden_size as usize;
+                if hidden == 0 || !hc_norm.len().is_multiple_of(hidden) {
+                    return Err(format!(
+                        "layer {l}: {prefix}.hc_norm.weight len {} is not divisible by hidden_size {}",
+                        hc_norm.len(),
+                        hidden
+                    ));
+                }
+                let hc_count = if meta.hc_count > 0 {
+                    meta.hc_count
+                } else {
+                    hc_norm.len() / hidden
+                };
+                if hc_norm.len() != hc_count.saturating_mul(hidden) {
+                    return Err(format!(
+                        "layer {l}: {prefix}.hc_norm.weight len {} != hc_count({}) * hidden({})",
+                        hc_norm.len(),
+                        hc_count,
+                        hidden
+                    ));
+                }
+                let mix_down = weight(&format!("{prefix}.input_mix_weight_down.weight"))?;
+                let mix_up = weight(&format!("{prefix}.input_mix_weight_up.weight"))?;
+                let inj_sfx = format!("{prefix}.block_inject_weight.weight");
+                let block_inject = if entries
+                    .iter()
+                    .any(|e| e.name == format!("{layer_base}{inj_sfx}"))
+                {
+                    Some(weight(&inj_sfx)?)
+                } else {
+                    None
+                };
+                Ok(Some(crate::hyper_conn::HyperConnWeights {
+                    hc_count,
+                    hidden,
+                    hc_norm,
+                    mix_down,
+                    mix_up,
+                    block_inject,
+                }))
+            };
+        let attn_hc = load_hc("attn_hyper_connection")?;
+        let mlp_hc = load_hc("mlp_hyper_connection")?;
+        let qsa_indexer = if !has_gdn
+            && entries
+                .iter()
+                .any(|e| e.name == format!("{layer_base}self_attn.indexer.index_qk_proj.weight"))
+        {
+            let index_qk_proj = weight("self_attn.indexer.index_qk_proj.weight")?;
+            // Load raw weights without pre-adding +1.0: QsaIndexerWeights applies unit-offset RMSNorm.
+            let q_layernorm =
+                vec_opt("self_attn.indexer.q_layernorm.weight")?.ok_or_else(|| {
+                    format!("missing tensor: {layer_base}self_attn.indexer.q_layernorm.weight")
+                })?;
+            let k_layernorm =
+                vec_opt("self_attn.indexer.k_layernorm.weight")?.ok_or_else(|| {
+                    format!("missing tensor: {layer_base}self_attn.indexer.k_layernorm.weight")
+                })?;
+            let head_dim = if meta.indexer_head_dim > 0 {
+                meta.indexer_head_dim
+            } else {
+                q_layernorm.len()
+            };
+            let n_heads = if meta.indexer_n_heads > 0 {
+                meta.indexer_n_heads
+            } else {
+                4
+            };
+            let kv_heads = if meta.indexer_kv_heads > 0 {
+                meta.indexer_kv_heads
+            } else {
+                1
+            };
+            if kv_heads != 1 {
+                return Err(format!(
+                    "layer {l}: unsupported indexer_kv_heads={kv_heads} (expected 1)"
+                ));
+            }
+            Some(QsaIndexerWeights {
+                index_qk_proj,
+                q_layernorm,
+                k_layernorm,
+                n_heads,
+                kv_heads,
+                head_dim,
+                budget: meta.indexer_budget,
+                compress_ratio: meta.indexer_compress_ratio.max(1),
+            })
+        } else {
+            None
+        };
+        let qsa_state = qsa_indexer.as_ref().map(|_| QsaIndexerState::default());
+
+        let has_ple_weights = entries
+            .iter()
+            .any(|e| e.name == format!("{layer_base}ple.key_proj.weight"));
+        let ple_layer_index = meta.ple_layer_ids.iter().position(|&id| id == l + 1);
+        let ple = if has_ple_weights || ple_layer_index.is_some() {
+            let ple_idx = ple_layer_index.unwrap_or(0);
+            let hidden = meta.hidden_size as usize;
+            let hc_count = if meta.hc_count > 0 {
+                meta.hc_count
+            } else {
+                attn_hc.as_ref().map_or(1, |h| h.hc_count)
+            };
+            let hc_hidden = hc_count.saturating_mul(hidden);
+            let ngram_size = if meta.ngram_size > 0 {
+                meta.ngram_size
+            } else {
+                3
+            };
+            if ngram_size != 3 {
+                return Err(format!(
+                    "layer {l}: unsupported PLE ngram_size={ngram_size} (expected 3)"
+                ));
+            }
+            let heads_per_ngram = if meta.heads_per_ngram > 0 {
+                meta.heads_per_ngram
+            } else {
+                8
+            };
+            let conv_kernel_size = if meta.ple_conv_kernel_size > 0 {
+                meta.ple_conv_kernel_size
+            } else {
+                4
+            };
+            let key_proj = weight("ple.key_proj.weight")?;
+            let value_proj = weight("ple.value_proj.weight")?;
+            let ple_embed_dim = key_proj.in_dim();
+            let norm_key = vec_opt("ple.norm_key.weight")?
+                .ok_or_else(|| format!("missing tensor: {layer_base}ple.norm_key.weight"))?;
+            let norm_query = vec_opt("ple.norm_query.weight")?
+                .ok_or_else(|| format!("missing tensor: {layer_base}ple.norm_query.weight"))?;
+            let norm_conv = vec_opt("ple.norm_conv.weight")?
+                .ok_or_else(|| format!("missing tensor: {layer_base}ple.norm_conv.weight"))?;
+            if hidden == 0
+                || hc_hidden == 0
+                || norm_key.len() != hc_hidden
+                || norm_query.len() != hc_hidden
+                || norm_conv.len() != hc_hidden
+            {
+                return Err(format!(
+                    "layer {l}: PLE norm lengths ({}, {}, {}) do not match hc_count({}) * hidden({})",
+                    norm_key.len(),
+                    norm_query.len(),
+                    norm_conv.len(),
+                    hc_count,
+                    hidden
+                ));
+            }
+            let conv1d_w = vec_opt("ple.conv1d.weight")?
+                .ok_or_else(|| format!("missing tensor: {layer_base}ple.conv1d.weight"))?;
+            if conv1d_w.len() != hc_hidden.saturating_mul(conv_kernel_size) {
+                return Err(format!(
+                    "layer {l}: ple.conv1d.weight len {} != hc_hidden({}) * kernel({})",
+                    conv1d_w.len(),
+                    hc_hidden,
+                    conv_kernel_size
+                ));
+            }
+            let load_i64_buf = |sfx: &str| -> Result<Option<Vec<i64>>, String> {
+                let full = format!("{layer_base}{sfx}");
+                let Some(e) = entries.iter().find(|e| e.name == full) else {
+                    return Ok(None);
+                };
+                if e.dtype != oktin_loader::TensorDtype::I64 {
+                    return Err(format!("layer {l}: expected I64 dtype for {full}"));
+                }
+                let raw = loader.weights_slice(&full).map_err(|err| err.to_string())?;
+                if !raw.len().is_multiple_of(8) {
+                    return Err(format!("layer {l}: unaligned I64 buffer {full}"));
+                }
+                Ok(Some(
+                    raw.as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| i64::from_le_bytes(c))
+                        .collect(),
+                ))
+            };
+            let ngram_heads = (ngram_size - 1) * heads_per_ngram;
+            let layer_multipliers = load_i64_buf("ple.ple_embedding.layer_multipliers")?
+                .unwrap_or_else(|| {
+                    crate::ple::build_layer_multipliers(
+                        meta.vocab_size as usize,
+                        ngram_size,
+                        ple_idx,
+                        1234,
+                    )
+                });
+            let (default_sizes, default_offsets) =
+                crate::ple::build_ngram_head_tables(10_000_000, ple_idx, ngram_heads);
+            let head_vocab_sizes =
+                load_i64_buf("ple.ple_embedding.ngram_heads_vocab_sizes")?.unwrap_or(default_sizes);
+            let head_offsets =
+                load_i64_buf("ple.ple_embedding.ngram_heads_offsets")?.unwrap_or(default_offsets);
+            let eos = meta.eos_token_id.unwrap_or(248_044);
+            Some(crate::ple::PleLayer {
+                layer_idx: l,
+                hidden,
+                hc_count,
+                ple_embed_dim,
+                ngram_size,
+                heads_per_ngram,
+                conv_kernel_size,
+                conv_dilation: ngram_size,
+                layer_multipliers,
+                head_vocab_sizes,
+                head_offsets,
+                key_proj,
+                value_proj,
+                norm_key,
+                norm_query,
+                norm_conv,
+                conv1d_w,
+                state: crate::ple::PleLayerState::new(hc_hidden, conv_kernel_size, ngram_size, eos),
+            })
+        } else {
+            None
+        };
+
         let layer = Self {
-            in_norm: norm_req("input_layernorm.weight")?,
+            in_norm: if attn_hc.is_some() {
+                norm_opt("input_layernorm.weight")?.unwrap_or_default()
+            } else {
+                norm_req("input_layernorm.weight")?
+            },
             in_norm_b: None,
             q_w,
             q_b,
@@ -3211,7 +3811,11 @@ impl CpuLayer {
                 weight("self_attn.o_proj.weight")?
             },
             o_b: None,
-            post_norm: norm_req("post_attention_layernorm.weight")?,
+            post_norm: if mlp_hc.is_some() {
+                norm_opt("post_attention_layernorm.weight")?.unwrap_or_default()
+            } else {
+                norm_req("post_attention_layernorm.weight")?
+            },
             post_norm_b: None,
             pre_ffn_norm: norm_opt("pre_feedforward_layernorm.weight")?,
             post_ffn_norm: norm_opt("post_feedforward_layernorm.weight")?,
@@ -3221,9 +3825,15 @@ impl CpuLayer {
             down_w,
             down_b: None,
             has_gate: true,
-            attn_output_gate,
+            attn_output_gate: attn_output_gate
+                || meta.output_gate_type.as_deref() == Some("sigmoid"),
             moe,
             linear_attn,
+            attn_hc,
+            mlp_hc,
+            ple,
+            qsa_indexer,
+            qsa_state,
             kv: HeadMajorKv::default(),
             turbo_seed: 0,
             turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
@@ -3257,6 +3867,22 @@ impl CpuLayer {
         .map(|w| w.memory_bytes())
         .sum::<usize>()
             + self.moe.as_ref().map_or(0, CpuMoeBlock::memory_bytes)
+            + self
+                .attn_hc
+                .as_ref()
+                .map_or(0, crate::hyper_conn::HyperConnWeights::memory_bytes)
+            + self
+                .mlp_hc
+                .as_ref()
+                .map_or(0, crate::hyper_conn::HyperConnWeights::memory_bytes)
+            + self
+                .ple
+                .as_ref()
+                .map_or(0, crate::ple::PleLayer::memory_bytes)
+            + self
+                .qsa_indexer
+                .as_ref()
+                .map_or(0, QsaIndexerWeights::memory_bytes)
             + self
                 .linear_attn
                 .as_ref()
@@ -3327,7 +3953,21 @@ impl CpuLayer {
                 }
             }
         }
+        let prev_len = self
+            .kv
+            .k
+            .first()
+            .and_then(|h| h.len().checked_div(self.kv.head_dim))
+            .unwrap_or(0);
         self.kv.truncate(len);
+        if len == 0 || len < prev_len {
+            if let Some(ref mut ple) = self.ple {
+                ple.state.clear_zeroize();
+            }
+            if let Some(ref mut qs) = self.qsa_state {
+                qs.clear_zeroize();
+            }
+        }
         if self.turbo_seed != 0 && self.turbo_n_kv > 0 && self.turbo_padded_hd > 0 {
             self.truncate_turbo(len, self.turbo_n_kv, self.turbo_padded_hd);
         }
@@ -3383,6 +4023,12 @@ impl CpuLayer {
         self.v_turbo_blocks.clear();
         if let Some(ref mut gdn) = self.linear_attn {
             gdn.clear();
+        }
+        if let Some(ref mut ple) = self.ple {
+            ple.state.clear_zeroize();
+        }
+        if let Some(ref mut qsa) = self.qsa_state {
+            qsa.clear_zeroize();
         }
     }
 
@@ -3453,6 +4099,261 @@ impl CpuLayer {
         )>,
     ) -> Result<(), String> {
         self.forward_impl(hidden, 0, cfg, rope, scratch, moe_ctx, Some(paged))
+    }
+
+    /// Executes one Qwen4-MoE 4-stream Hyper-Connection layer:
+    /// `ple` (layer 1) -> `attn_hc` -> (`linear_attn` | `self_attn` + `qsa_indexer` + `sigmoid(gate)`)
+    /// -> `post_block_inject` -> `mlp_hc` -> `CpuMoeBlock` -> `post_block_inject`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_hyper_tokens<'a, F>(
+        &mut self,
+        hyper: &mut [f32],
+        token_ids: &[u32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        mut moe_ctx: Option<(
+            &mut crate::moe_cache::MoeExpertCache,
+            usize,
+            oktin_hw::governor::TrimLevel,
+        )>,
+        ple_row_lookup: F,
+    ) where
+        F: Fn(usize) -> Option<&'a [u8]>,
+    {
+        let h = cfg.hidden;
+        let hc = cfg.hc_count.max(1);
+        let hc_hidden = hc * h;
+        let t = hyper.len() / hc_hidden;
+        if t == 0 {
+            return;
+        }
+
+        // 1. Optional Per-Layer N-gram Embedding (layer 1).
+        if let Some(ref mut ple) = self.ple {
+            let delta = ple.forward_tokens(hyper, token_ids, cfg.rms_eps, ple_row_lookup);
+            for (dst, &d) in hyper.iter_mut().zip(&delta) {
+                *dst += d;
+            }
+        }
+
+        // 2. Attention pre-block Hyper-Connection mix.
+        let (attn_in, attn_inj) = if let Some(ref ahc) = self.attn_hc {
+            ahc.pre_block_mix(hyper, cfg.rms_eps)
+        } else {
+            let mut mixed = vec![0.0f32; t * h];
+            for s in 0..t {
+                mixed[s * h..(s + 1) * h].copy_from_slice(&hyper[s * hc_hidden..s * hc_hidden + h]);
+            }
+            (mixed, Some(vec![1.0f32; t * hc]))
+        };
+
+        // 3. Attention block (Gated DeltaNet or Full-Attention + QSA Indexer + sigmoid gate).
+        let mut attn_out = vec![0.0f32; t * h];
+        if let Some(ref mut gdn) = self.linear_attn {
+            gdn.forward_tokens_residual(&attn_in, &mut attn_out, t, h, self.zdr_strict);
+        } else {
+            let nh = cfg.num_heads;
+            let nkv = cfg.num_kv_heads;
+            let hd = cfg.head_dim;
+            let rdim = cfg.rotary_dim.min(hd);
+            let q_out_dim = self.q_w.out_dim();
+            let gated = self.attn_output_gate || cfg.output_gate_sigmoid;
+            let need_qkv_prep =
+                self.q_w.needs_q4_prep() || self.k_w.needs_q4_prep() || self.v_w.needs_q4_prep();
+            let inputs: Vec<PreparedInput> = attn_in
+                .chunks_exact(h)
+                .map(|row| PreparedInput::new_for(row.to_vec(), need_qkv_prep))
+                .collect();
+            let mut q_raw = vec![0.0f32; t * q_out_dim];
+            let mut k_buf = vec![0.0f32; t * nkv * hd];
+            let mut v_buf = vec![0.0f32; t * nkv * hd];
+            self.q_w.matmul(&inputs, &mut q_raw);
+            self.k_w.matmul(&inputs, &mut k_buf);
+            self.v_w.matmul(&inputs, &mut v_buf);
+
+            let mut q_buf = vec![0.0f32; t * nh * hd];
+            let mut gate_buf = if gated {
+                vec![0.0f32; t * nh * hd]
+            } else {
+                Vec::new()
+            };
+            if gated {
+                for ti in 0..t {
+                    for head in 0..nh {
+                        let src = ti * q_out_dim + head * hd * 2;
+                        let dst = ti * nh * hd + head * hd;
+                        q_buf[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
+                        gate_buf[dst..dst + hd].copy_from_slice(&q_raw[src + hd..src + hd * 2]);
+                    }
+                }
+            } else {
+                q_buf.copy_from_slice(&q_raw[..t * nh * hd]);
+            }
+
+            // `q_norm` and `k_norm` already include the +1.0 unit offset from `norm_opt` at load time.
+            if let Some(ref qn) = self.q_norm {
+                for head_slice in q_buf.chunks_exact_mut(hd) {
+                    rmsnorm_inplace(head_slice, qn, cfg.rms_eps);
+                }
+            }
+            if let Some(ref kn) = self.k_norm {
+                for head_slice in k_buf.chunks_exact_mut(hd) {
+                    rmsnorm_inplace(head_slice, kn, cfg.rms_eps);
+                }
+            }
+
+            for ti in 0..t {
+                let pos = start_pos + ti;
+                for head in 0..nh {
+                    let off = (ti * nh + head) * hd;
+                    rope.apply_partial(&mut q_buf[off..off + hd], pos, rdim);
+                }
+                for head in 0..nkv {
+                    let off = (ti * nkv + head) * hd;
+                    rope.apply_partial(&mut k_buf[off..off + hd], pos, rdim);
+                }
+            }
+
+            self.kv.ensure(nkv, hd, start_pos + t);
+            self.kv.truncate(start_pos);
+            self.kv.append(t, nkv * hd, &k_buf, &v_buf);
+
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let gqa_ratio = (nh / nkv).max(1);
+            let mut ctx_buf = vec![0.0f32; t * nh * hd];
+
+            for ti in 0..t {
+                let pos = start_pos + ti;
+                let selected = if let (Some(idx_w), Some(idx_st)) =
+                    (self.qsa_indexer.as_ref(), self.qsa_state.as_mut())
+                {
+                    idx_w.step_and_select(
+                        idx_st,
+                        &attn_in[ti * h..(ti + 1) * h],
+                        pos,
+                        rope,
+                        rdim,
+                        cfg.rms_eps,
+                    )
+                } else {
+                    None
+                };
+
+                for head in 0..nh {
+                    let kv_head = head / gqa_ratio;
+                    let qh = &q_buf[(ti * nh + head) * hd..(ti * nh + head + 1) * hd];
+                    let kcol = &self.kv.k[kv_head];
+                    let vcol = &self.kv.v[kv_head];
+                    let out_h = &mut ctx_buf[(ti * nh + head) * hd..(ti * nh + head + 1) * hd];
+
+                    let mut max_s = f32::NEG_INFINITY;
+                    let mut sum_exp = 0.0f32;
+                    let mut attend_pos = |p: usize| {
+                        let kh = &kcol[p * hd..(p + 1) * hd];
+                        let vh = &vcol[p * hd..(p + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for d in 0..hd {
+                            dot += qh[d] * bf16_to_f32(kh[d]);
+                        }
+                        let s = dot * scale;
+                        if !s.is_finite() {
+                            return;
+                        }
+                        if s > max_s {
+                            let corr = if max_s.is_finite() {
+                                (max_s - s).exp()
+                            } else {
+                                0.0
+                            };
+                            sum_exp = sum_exp * corr + 1.0;
+                            for d in 0..hd {
+                                out_h[d] = out_h[d] * corr + bf16_to_f32(vh[d]);
+                            }
+                            max_s = s;
+                        } else {
+                            let w = (s - max_s).exp();
+                            sum_exp += w;
+                            for d in 0..hd {
+                                out_h[d] += w * bf16_to_f32(vh[d]);
+                            }
+                        }
+                    };
+                    if let Some(ref positions) = selected {
+                        for &p in positions {
+                            if p <= pos {
+                                attend_pos(p);
+                            }
+                        }
+                    } else {
+                        for p in 0..=pos {
+                            attend_pos(p);
+                        }
+                    }
+                    let inv = 1.0 / sum_exp.max(1e-12);
+                    for o in out_h.iter_mut().take(hd) {
+                        *o *= inv;
+                    }
+                }
+            }
+
+            if gated {
+                for (c, &g) in ctx_buf.iter_mut().zip(&gate_buf) {
+                    *c *= 1.0f32 / (1.0 + (-g).exp());
+                }
+            }
+
+            let need_o_prep = self.o_w.needs_q4_prep();
+            let o_inputs: Vec<PreparedInput> = ctx_buf
+                .chunks_exact(nh * hd)
+                .map(|row| PreparedInput::new_for(row.to_vec(), need_o_prep))
+                .collect();
+            self.o_w.matmul(&o_inputs, &mut attn_out);
+        }
+
+        // 4. Attention post-block inject into all 4 streams.
+        if let Some(ref inj) = attn_inj {
+            crate::hyper_conn::post_block_inject(hyper, &attn_out, inj, hc, h);
+        }
+
+        // 5. MLP pre-block Hyper-Connection mix.
+        let (mlp_in, mlp_inj) = if let Some(ref mhc) = self.mlp_hc {
+            mhc.pre_block_mix(hyper, cfg.rms_eps)
+        } else {
+            let mut mixed = vec![0.0f32; t * h];
+            for s in 0..t {
+                mixed[s * h..(s + 1) * h].copy_from_slice(&hyper[s * hc_hidden..s * hc_hidden + h]);
+            }
+            (mixed, Some(vec![1.0f32; t * hc]))
+        };
+
+        // 6. Sparse MoE (+ shared expert) forward.
+        let mut mlp_out = vec![0.0f32; t * h];
+        if let Some(ref moe_block) = self.moe {
+            for (ti, row) in mlp_in.chunks_exact(h).enumerate() {
+                let (e_out, active) = moe_block.forward_token(row, cfg.use_gelu_tanh);
+                if let Some((ref mut cache, layer_idx, trim_level)) = moe_ctx {
+                    for (expert_id, gate_weight) in active {
+                        let bytes = moe_block.expert_memory_bytes(expert_id);
+                        cache.record_activation_topk(
+                            layer_idx,
+                            expert_id,
+                            gate_weight,
+                            trim_level,
+                            moe_block.top_k,
+                            bytes,
+                        );
+                    }
+                }
+                mlp_out[ti * h..(ti + 1) * h].copy_from_slice(&e_out);
+            }
+        }
+
+        // 7. MLP post-block inject into all 4 streams.
+        if let Some(ref inj) = mlp_inj {
+            crate::hyper_conn::post_block_inject(hyper, &mlp_out, inj, hc, h);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3884,11 +4785,7 @@ impl CpuLayer {
                 let (mut e_out, active) = moe_block.forward_token(&normed_row, cfg.use_gelu_tanh);
                 if let Some((ref mut cache, layer_idx, trim_level)) = moe_ctx {
                     for (expert_id, gate_weight) in active {
-                        let bytes = moe_block
-                            .experts
-                            .get(expert_id)
-                            .map(CpuMoeExpert::memory_bytes)
-                            .unwrap_or(1);
+                        let bytes = moe_block.expert_memory_bytes(expert_id);
                         cache.record_activation_topk(
                             layer_idx,
                             expert_id,
@@ -4404,6 +5301,12 @@ mod v014_arch_tests {
             is_causal: true,
             is_encoder_post_ln: false,
             rope_scaling: RopeScaling::None,
+            hc_count: 0,
+            hc_lowrank: 0,
+            norm_topk_prob: true,
+            indexer_budget: 0,
+            indexer_compress_ratio: 4,
+            output_gate_sigmoid: false,
         };
         let rope = Rope::new(hd, cfg.rope_theta);
         let make_w = |rows: usize, cols: usize, seed: usize| -> HostWeight {
@@ -4439,6 +5342,11 @@ mod v014_arch_tests {
             attn_output_gate: false,
             moe: None,
             linear_attn: None,
+            attn_hc: None,
+            mlp_hc: None,
+            ple: None,
+            qsa_indexer: None,
+            qsa_state: None,
             kv: HeadMajorKv::default(),
             turbo_seed: 0,
             turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
@@ -4578,6 +5486,10 @@ mod v014_arch_tests {
                 make_ex(&ones_bf16, &down_ones),
                 make_ex(&ones_bf16, &down_ones),
             ],
+            fused_gate_up: None,
+            fused_down: None,
+            inter_dim: 0,
+            shared_expert: None,
         };
         let (out, probs) = moe.forward_token(&[1.0, 0.0, 0.0, 0.0], false);
         assert_eq!(probs.len(), 2);
@@ -4977,6 +5889,11 @@ mod v014_arch_tests {
             attn_output_gate: false,
             moe: None,
             linear_attn: None,
+            attn_hc: None,
+            mlp_hc: None,
+            ple: None,
+            qsa_indexer: None,
+            qsa_state: None,
             kv: HeadMajorKv::default(),
             turbo_seed: 0,
             turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
@@ -5014,6 +5931,12 @@ mod v014_arch_tests {
             is_causal: true,
             is_encoder_post_ln: false,
             rope_scaling: RopeScaling::None,
+            hc_count: 0,
+            hc_lowrank: 0,
+            norm_topk_prob: true,
+            indexer_budget: 0,
+            indexer_compress_ratio: 4,
+            output_gate_sigmoid: false,
         };
         let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0];
@@ -6811,5 +7734,863 @@ mod trellis_mul1_tests {
             .map(|(&dw, &qa)| dw * (qa as f32) * act_scale)
             .sum();
         assert!((dispatched - ref_f32).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_moe_e2e_tests {
+    use super::*;
+    use crate::hyper_conn::{HyperConnWeights, init_hyper_streams};
+    use crate::linear_attn::{GatedDeltaNetConfig, GatedDeltaNetState};
+    use crate::ple::{PleLayer, PleLayerState, build_layer_multipliers, build_ngram_head_tables};
+
+    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            let bits = (v.to_bits() >> 16) as u16;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        out
+    }
+
+    fn det_weight(out_dim: usize, in_dim: usize, seed: usize, scale: f32) -> HostWeight {
+        let vals: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| (((i * 7 + seed * 13) % 11) as f32 - 5.0) * scale)
+            .collect();
+        HostWeight::from_bf16(&bf16_bytes(&vals), out_dim, in_dim, false)
+    }
+
+    fn make_hc(
+        hc_count: usize,
+        hidden: usize,
+        lowrank: usize,
+        combine: bool,
+        seed: usize,
+    ) -> HyperConnWeights {
+        let hc_hidden = hc_count * hidden;
+        HyperConnWeights {
+            hc_count,
+            hidden,
+            hc_norm: vec![0.02f32; hc_hidden],
+            mix_down: det_weight(lowrank, hc_hidden, seed, 0.04),
+            mix_up: det_weight(hc_hidden, lowrank, seed + 1, 0.04),
+            block_inject: if combine {
+                Some(det_weight(hc_count, hc_hidden, seed + 2, 0.05))
+            } else {
+                None
+            },
+        }
+    }
+
+    fn make_fused_moe(
+        num_experts: usize,
+        top_k: usize,
+        hidden: usize,
+        inter_dim: usize,
+        seed: usize,
+    ) -> CpuMoeBlock {
+        let router: Vec<f32> = (0..num_experts * hidden)
+            .map(|i| (((i + seed) % 9) as f32 - 4.0) * 0.1)
+            .collect();
+        CpuMoeBlock {
+            router,
+            num_experts,
+            hidden,
+            top_k,
+            norm_topk_prob: true,
+            experts: Vec::new(),
+            fused_gate_up: Some(det_weight(
+                num_experts * 2 * inter_dim,
+                hidden,
+                seed + 3,
+                0.05,
+            )),
+            fused_down: Some(det_weight(num_experts * hidden, inter_dim, seed + 4, 0.05)),
+            inter_dim,
+            shared_expert: Some(CpuSharedExpert {
+                gate_w: det_weight(inter_dim, hidden, seed + 5, 0.05),
+                up_w: det_weight(inter_dim, hidden, seed + 6, 0.05),
+                down_w: det_weight(hidden, inter_dim, seed + 7, 0.05),
+                gate_router: vec![0.1f32; hidden],
+            }),
+        }
+    }
+
+    #[test]
+    fn test_qwen4_moe_micro_4layer_e2e_parity() {
+        let hidden = 8usize;
+        let hc_count = 4usize;
+        let hc_hidden = hc_count * hidden;
+        let lowrank = 4usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 1usize;
+        let head_dim = 4usize;
+        let rotary_dim = 2usize;
+        let inter_dim = 4usize;
+        let num_experts = 4usize;
+        let top_k = 2usize;
+        let eos = 248_044u32;
+
+        let cfg = CpuModelConfig {
+            hidden,
+            q_dim: num_heads * head_dim,
+            kv_dim: num_kv_heads * head_dim,
+            inter_dim,
+            vocab: 64,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            rms_eps: 1e-6,
+            rope_theta: 10_000_000.0,
+            max_seq: 32,
+            rmsnorm_unit_offset: true,
+            scale_embeddings: false,
+            use_gelu_tanh: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            is_moe: true,
+            is_causal: true,
+            is_encoder_post_ln: false,
+            rope_scaling: RopeScaling::None,
+            hc_count,
+            hc_lowrank: lowrank,
+            norm_topk_prob: true,
+            indexer_budget: 4,
+            indexer_compress_ratio: 2,
+            output_gate_sigmoid: true,
+        };
+        let rope = Rope::new_partial(head_dim, rotary_dim, cfg.rope_theta);
+
+        // PLE table for layer 1
+        let ngram_size = 3usize;
+        let heads_per_ngram = 2usize;
+        let ngram_heads = (ngram_size - 1) * heads_per_ngram;
+        let ple_head_dim = 2usize;
+        let ple_embed_dim = ngram_heads * ple_head_dim;
+        let mults = build_layer_multipliers(64, ngram_size, 0, 7);
+        let (sizes, offsets) = build_ngram_head_tables(16, 0, ngram_heads);
+        let total_ple_rows = (*offsets.last().unwrap() + *sizes.last().unwrap()) as usize;
+        let mut ple_table = Vec::with_capacity(total_ple_rows * ple_head_dim * 2);
+        for r in 0..total_ple_rows {
+            for d in 0..ple_head_dim {
+                let v = (((r + d) % 7) as f32 - 3.0) * 0.1;
+                let bits = (v.to_bits() >> 16) as u16;
+                ple_table.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+
+        let build_layers = || -> Vec<CpuLayer> {
+            let empty_w = || HostWeight::Bf16 {
+                data: Vec::new(),
+                out_dim: 0,
+                in_dim: 0,
+            };
+            let mut layers = Vec::with_capacity(4);
+            for l in 0..4usize {
+                let is_full = l == 3;
+                let linear_attn = if is_full {
+                    None
+                } else {
+                    let gdn_cfg = GatedDeltaNetConfig {
+                        num_heads: 2,
+                        head_dim: 4,
+                        conv_kernel: 4,
+                        rms_eps: 1e-6,
+                    };
+                    let conv_dim = gdn_cfg.conv_dim();
+                    let qkv_dim = gdn_cfg.qkv_dim();
+                    Some(CpuLinearAttn {
+                        in_proj_qkv: det_weight(conv_dim, hidden, 100 + l, 0.05),
+                        in_proj_a: Some(det_weight(gdn_cfg.num_heads, hidden, 110 + l, 0.05)),
+                        in_proj_b: Some(det_weight(gdn_cfg.num_heads, hidden, 120 + l, 0.05)),
+                        conv1d_w: vec![0.1f32; conv_dim * gdn_cfg.conv_kernel],
+                        conv1d_b: None,
+                        out_proj: det_weight(hidden, qkv_dim, 130 + l, 0.05),
+                        a_log: vec![-1.0f32; gdn_cfg.num_heads],
+                        dt_bias: vec![0.5f32; gdn_cfg.num_heads],
+                        state: GatedDeltaNetState::new(gdn_cfg),
+                        snapshot: None,
+                        gdn_radix: oktin_kv::radix::RadixPrefixTree::new(),
+                        allow_prefix_cache: false,
+                    })
+                };
+                let ple = if l == 1 {
+                    Some(PleLayer {
+                        layer_idx: 1,
+                        hidden,
+                        hc_count,
+                        ple_embed_dim,
+                        ngram_size,
+                        heads_per_ngram,
+                        conv_kernel_size: 4,
+                        conv_dilation: 3,
+                        layer_multipliers: mults.clone(),
+                        head_vocab_sizes: sizes.clone(),
+                        head_offsets: offsets.clone(),
+                        key_proj: det_weight(hc_hidden, ple_embed_dim, 200, 0.05),
+                        value_proj: det_weight(hidden, ple_embed_dim, 201, 0.05),
+                        norm_key: vec![0.01f32; hc_hidden],
+                        norm_query: vec![0.01f32; hc_hidden],
+                        norm_conv: vec![0.01f32; hc_hidden],
+                        conv1d_w: vec![0.05f32; hc_hidden * 4],
+                        state: PleLayerState::new(hc_hidden, 4, 3, eos),
+                    })
+                } else {
+                    None
+                };
+                let qsa_indexer = if is_full {
+                    Some(QsaIndexerWeights {
+                        index_qk_proj: det_weight((2 + 1) * 4, hidden, 300, 0.05),
+                        q_layernorm: vec![0.01f32; 4],
+                        k_layernorm: vec![0.01f32; 4],
+                        n_heads: 2,
+                        kv_heads: 1,
+                        head_dim: 4,
+                        budget: cfg.indexer_budget,
+                        compress_ratio: cfg.indexer_compress_ratio,
+                    })
+                } else {
+                    None
+                };
+                let qsa_state = qsa_indexer.as_ref().map(|_| QsaIndexerState::default());
+                layers.push(CpuLayer {
+                    in_norm: Vec::new(),
+                    in_norm_b: None,
+                    q_w: if is_full {
+                        det_weight(num_heads * head_dim * 2, hidden, 400, 0.05)
+                    } else {
+                        empty_w()
+                    },
+                    q_b: None,
+                    q_norm: if is_full {
+                        Some(vec![1.02f32; head_dim])
+                    } else {
+                        None
+                    },
+                    k_w: if is_full {
+                        det_weight(num_kv_heads * head_dim, hidden, 401, 0.05)
+                    } else {
+                        empty_w()
+                    },
+                    k_b: None,
+                    k_norm: if is_full {
+                        Some(vec![1.02f32; head_dim])
+                    } else {
+                        None
+                    },
+                    v_w: if is_full {
+                        det_weight(num_kv_heads * head_dim, hidden, 402, 0.05)
+                    } else {
+                        empty_w()
+                    },
+                    v_b: None,
+                    o_w: if is_full {
+                        det_weight(hidden, num_heads * head_dim, 403, 0.05)
+                    } else {
+                        empty_w()
+                    },
+                    o_b: None,
+                    post_norm: Vec::new(),
+                    post_norm_b: None,
+                    pre_ffn_norm: None,
+                    post_ffn_norm: None,
+                    gate_w: empty_w(),
+                    up_w: empty_w(),
+                    up_b: None,
+                    down_w: empty_w(),
+                    down_b: None,
+                    has_gate: true,
+                    attn_output_gate: is_full,
+                    moe: Some(make_fused_moe(
+                        num_experts,
+                        top_k,
+                        hidden,
+                        inter_dim,
+                        500 + l * 10,
+                    )),
+                    linear_attn,
+                    attn_hc: Some(make_hc(hc_count, hidden, lowrank, true, 600 + l * 10)),
+                    mlp_hc: Some(make_hc(hc_count, hidden, lowrank, true, 700 + l * 10)),
+                    ple,
+                    qsa_indexer,
+                    qsa_state,
+                    kv: HeadMajorKv::default(),
+                    turbo_seed: 0,
+                    turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
+                    turbo_n_kv: 0,
+                    turbo_padded_hd: 0,
+                    zdr_strict: true,
+                    k_turbo: Vec::new(),
+                    k_turbo_scale: Vec::new(),
+                    v_turbo: Vec::new(),
+                    v_turbo_scale: Vec::new(),
+                    k_turbo_blocks: Vec::new(),
+                    v_turbo_blocks: Vec::new(),
+                });
+            }
+            layers
+        };
+
+        let mixer = make_hc(hc_count, hidden, lowrank, false, 900);
+        // 6 tokens (> indexer_budget=4) so both dense and sparse QSA paths are exercised.
+        let tokens = [3u32, 7, 11, 15, 19, 23];
+        let embed: Vec<f32> = tokens
+            .iter()
+            .flat_map(|&tok| (0..hidden).map(move |d| ((tok as usize + d) as f32) * 0.05 - 0.3))
+            .collect();
+
+        let ple_lookup = |row: usize| -> Option<&[u8]> {
+            let off = row * ple_head_dim * 2;
+            ple_table.get(off..off + ple_head_dim * 2)
+        };
+
+        // Run A: full 6-token prefill
+        let mut layers_a = build_layers();
+        let mut hyper_a = init_hyper_streams(&embed, hc_count, hidden);
+        for layer in &mut layers_a {
+            layer.forward_hyper_tokens(&mut hyper_a, &tokens, 0, &cfg, &rope, None, ple_lookup);
+        }
+        let (out_a, no_inj) = mixer.pre_block_mix(&hyper_a, cfg.rms_eps);
+        assert!(no_inj.is_none());
+        assert_eq!(out_a.len(), tokens.len() * hidden);
+        assert!(out_a.iter().all(|v| v.is_finite()));
+
+        // Run B: 4-token prefill + 2 single-token decode steps (must match Run A)
+        let mut layers_b = build_layers();
+        let mut hyper_b1 = init_hyper_streams(&embed[..4 * hidden], hc_count, hidden);
+        for layer in &mut layers_b {
+            layer.forward_hyper_tokens(
+                &mut hyper_b1,
+                &tokens[..4],
+                0,
+                &cfg,
+                &rope,
+                None,
+                ple_lookup,
+            );
+        }
+        let (mut out_b, _) = mixer.pre_block_mix(&hyper_b1, cfg.rms_eps);
+        for pos in 4..6 {
+            let mut hyper_step =
+                init_hyper_streams(&embed[pos * hidden..(pos + 1) * hidden], hc_count, hidden);
+            for layer in &mut layers_b {
+                layer.forward_hyper_tokens(
+                    &mut hyper_step,
+                    &tokens[pos..pos + 1],
+                    pos,
+                    &cfg,
+                    &rope,
+                    None,
+                    ple_lookup,
+                );
+            }
+            let (step_out, _) = mixer.pre_block_mix(&hyper_step, cfg.rms_eps);
+            out_b.extend_from_slice(&step_out);
+        }
+
+        assert_eq!(out_a.len(), out_b.len());
+        for i in 0..out_a.len() {
+            assert!(
+                (out_a[i] - out_b[i]).abs() < 1e-4,
+                "4-layer Qwen4-MoE prefill vs decode mismatch at {i}: {} vs {}",
+                out_a[i],
+                out_b[i]
+            );
+        }
+
+        // Verify ZDR strict clear wipes PLE state, QSA indexer state, GDN state, and KV.
+        assert!(
+            layers_b[1]
+                .ple
+                .as_ref()
+                .unwrap()
+                .state
+                .conv_state
+                .iter()
+                .any(|&v| v != 0.0)
+        );
+        assert!(
+            !layers_b[3]
+                .qsa_state
+                .as_ref()
+                .unwrap()
+                .compressed_k
+                .is_empty()
+        );
+        for layer in &mut layers_b {
+            layer.clear();
+        }
+        assert!(
+            layers_b[1]
+                .ple
+                .as_ref()
+                .unwrap()
+                .state
+                .conv_state
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        assert_eq!(
+            layers_b[1].ple.as_ref().unwrap().state.prev_tokens,
+            [eos, eos]
+        );
+        assert!(
+            layers_b[3]
+                .qsa_state
+                .as_ref()
+                .unwrap()
+                .compressed_k
+                .is_empty()
+        );
+        assert_eq!(layers_b[3].qsa_state.as_ref().unwrap().total_tokens, 0);
+    }
+
+    #[test]
+    fn test_qwen4_moe_safetensors_loader_to_cpu_resident_with_ple_and_i64() {
+        use oktin_loader::SafeTensorsLoader;
+
+        fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                let bits = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        }
+
+        fn i64_to_le_bytes(vals: &[i64]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 8);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+
+        fn det_bf16_bytes(len: usize, seed: u64, scale: f32) -> Vec<u8> {
+            let vals: Vec<f32> = (0..len)
+                .map(|i| {
+                    let x = ((i as u64)
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(seed)
+                        >> 33) as f32
+                        / (u32::MAX as f32);
+                    (x - 0.5) * 2.0 * scale
+                })
+                .collect();
+            f32_to_bf16_bytes(&vals)
+        }
+
+        fn write_safetensors(
+            path: &std::path::Path,
+            tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
+        ) {
+            let mut header = String::from("{");
+            let mut offset = 0usize;
+            for (idx, (name, dtype, shape, data)) in tensors.iter().enumerate() {
+                if idx > 0 {
+                    header.push(',');
+                }
+                let shape_str = shape
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let end = offset + data.len();
+                header.push_str(&format!(
+                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_str}],\"data_offsets\":[{offset},{end}]}}"
+                ));
+                offset = end;
+            }
+            header.push('}');
+            let hdr_bytes = header.as_bytes();
+            let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + offset);
+            file_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+            file_bytes.extend_from_slice(hdr_bytes);
+            for (_, _, _, data) in tensors {
+                file_bytes.extend_from_slice(data);
+            }
+            std::fs::write(path, &file_bytes).expect("write safetensors");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_qwen4_ple_e2e_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let h = 8usize;
+        let hc = 2usize;
+        let hc_h = hc * h;
+        let lr = 4usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 4usize;
+        let vocab = 16usize;
+        let eos = 15u32;
+        let n_exp = 2usize;
+        let inter = 8usize;
+        let ple_embed_dim = 8usize;
+        let ngram_heads = 4usize;
+        let head_dim_ple = ple_embed_dim / ngram_heads; // 2
+
+        let cfg_json = format!(
+            r#"{{
+              "model_type": "qwen4_moe",
+              "text_config": {{
+                "model_type": "qwen4_moe_text",
+                "hidden_size": {h},
+                "num_hidden_layers": 1,
+                "num_attention_heads": {nh},
+                "num_key_value_heads": {nkv},
+                "head_dim": {hd},
+                "vocab_size": {vocab},
+                "eos_token_id": {eos},
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 1.0,
+                "hc_count": {hc},
+                "hc_lowrank": {lr},
+                "num_experts": {n_exp},
+                "num_experts_per_tok": 1,
+                "norm_topk_prob": true,
+                "moe_intermediate_size": {inter},
+                "shared_expert_intermediate_size": {inter},
+                "ple_layer_ids": [1],
+                "ngram_size": 3,
+                "heads_per_ngram": 2,
+                "split_ngram_parts": 2,
+                "ple_conv_kernel_size": 4,
+                "indexer_budget": 4,
+                "indexer_compress_ratio": 2,
+                "indexer_n_heads": 2,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": {hd},
+                "output_gate_type": "sigmoid",
+                "layer_types": ["full_attention"]
+              }}
+            }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let custom_mults = vec![3i64, 7, 11];
+        let custom_sizes = vec![3i64, 3, 5, 5];
+        let custom_offsets = vec![0i64, 3, 6, 11];
+
+        let build_tensors =
+            |ple_scale: f32| -> Vec<(&'static str, &'static str, Vec<usize>, Vec<u8>)> {
+                vec![
+                    (
+                        "model.embed_tokens.weight",
+                        "BF16",
+                        vec![vocab, h],
+                        det_bf16_bytes(vocab * h, 1, 0.2),
+                    ),
+                    (
+                        "lm_head.weight",
+                        "BF16",
+                        vec![vocab, h],
+                        det_bf16_bytes(vocab * h, 2, 0.2),
+                    ),
+                    (
+                        "model.hyper_connection_mixer.hc_norm.weight",
+                        "BF16",
+                        vec![hc_h],
+                        det_bf16_bytes(hc_h, 3, 0.05),
+                    ),
+                    (
+                        "model.hyper_connection_mixer.input_mix_weight_down.weight",
+                        "BF16",
+                        vec![lr, hc_h],
+                        det_bf16_bytes(lr * hc_h, 4, 0.2),
+                    ),
+                    (
+                        "model.hyper_connection_mixer.input_mix_weight_up.weight",
+                        "BF16",
+                        vec![hc_h, lr],
+                        det_bf16_bytes(hc_h * lr, 5, 0.2),
+                    ),
+                    (
+                        "model.layers.0.attn_hyper_connection.hc_norm.weight",
+                        "BF16",
+                        vec![hc_h],
+                        det_bf16_bytes(hc_h, 10, 0.05),
+                    ),
+                    (
+                        "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                        "BF16",
+                        vec![lr, hc_h],
+                        det_bf16_bytes(lr * hc_h, 11, 0.2),
+                    ),
+                    (
+                        "model.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+                        "BF16",
+                        vec![hc_h, lr],
+                        det_bf16_bytes(hc_h * lr, 12, 0.2),
+                    ),
+                    (
+                        "model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+                        "BF16",
+                        vec![hc, hc_h],
+                        det_bf16_bytes(hc * hc_h, 13, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp_hyper_connection.hc_norm.weight",
+                        "BF16",
+                        vec![hc_h],
+                        det_bf16_bytes(hc_h, 14, 0.05),
+                    ),
+                    (
+                        "model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+                        "BF16",
+                        vec![lr, hc_h],
+                        det_bf16_bytes(lr * hc_h, 15, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+                        "BF16",
+                        vec![hc_h, lr],
+                        det_bf16_bytes(hc_h * lr, 16, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+                        "BF16",
+                        vec![hc, hc_h],
+                        det_bf16_bytes(hc * hc_h, 17, 0.2),
+                    ),
+                    (
+                        "model.layers.0.self_attn.q_proj.weight",
+                        "BF16",
+                        vec![2 * nh * hd, h],
+                        det_bf16_bytes(2 * nh * hd * h, 20, 0.2),
+                    ),
+                    (
+                        "model.layers.0.self_attn.k_proj.weight",
+                        "BF16",
+                        vec![nkv * hd, h],
+                        det_bf16_bytes(nkv * hd * h, 21, 0.2),
+                    ),
+                    (
+                        "model.layers.0.self_attn.v_proj.weight",
+                        "BF16",
+                        vec![nkv * hd, h],
+                        det_bf16_bytes(nkv * hd * h, 22, 0.2),
+                    ),
+                    (
+                        "model.layers.0.self_attn.o_proj.weight",
+                        "BF16",
+                        vec![h, nh * hd],
+                        det_bf16_bytes(h * nh * hd, 23, 0.2),
+                    ),
+                    (
+                        "model.layers.0.self_attn.q_norm.weight",
+                        "BF16",
+                        vec![hd],
+                        det_bf16_bytes(hd, 24, 0.05),
+                    ),
+                    (
+                        "model.layers.0.self_attn.k_norm.weight",
+                        "BF16",
+                        vec![hd],
+                        det_bf16_bytes(hd, 25, 0.05),
+                    ),
+                    (
+                        "model.layers.0.self_attn.indexer.index_qk_proj.weight",
+                        "BF16",
+                        vec![(2 + 1) * hd, h],
+                        det_bf16_bytes(3 * hd * h, 26, 0.2),
+                    ),
+                    (
+                        "model.layers.0.self_attn.indexer.q_layernorm.weight",
+                        "BF16",
+                        vec![hd],
+                        det_bf16_bytes(hd, 27, 0.05),
+                    ),
+                    (
+                        "model.layers.0.self_attn.indexer.k_layernorm.weight",
+                        "BF16",
+                        vec![hd],
+                        det_bf16_bytes(hd, 28, 0.05),
+                    ),
+                    (
+                        "model.layers.0.mlp.gate.weight",
+                        "BF16",
+                        vec![n_exp, h],
+                        det_bf16_bytes(n_exp * h, 30, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp.experts.gate_up_proj",
+                        "BF16",
+                        vec![n_exp, 2 * inter, h],
+                        det_bf16_bytes(n_exp * 2 * inter * h, 31, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp.experts.down_proj",
+                        "BF16",
+                        vec![n_exp, h, inter],
+                        det_bf16_bytes(n_exp * h * inter, 32, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp.shared_expert.gate_proj.weight",
+                        "BF16",
+                        vec![inter, h],
+                        det_bf16_bytes(inter * h, 33, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp.shared_expert.up_proj.weight",
+                        "BF16",
+                        vec![inter, h],
+                        det_bf16_bytes(inter * h, 34, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp.shared_expert.down_proj.weight",
+                        "BF16",
+                        vec![h, inter],
+                        det_bf16_bytes(h * inter, 35, 0.2),
+                    ),
+                    (
+                        "model.layers.0.mlp.shared_expert_gate.weight",
+                        "BF16",
+                        vec![1, h],
+                        det_bf16_bytes(h, 36, 0.2),
+                    ),
+                    (
+                        "model.layers.0.ple.key_proj.weight",
+                        "BF16",
+                        vec![hc_h, ple_embed_dim],
+                        det_bf16_bytes(hc_h * ple_embed_dim, 40, 0.25),
+                    ),
+                    (
+                        "model.layers.0.ple.value_proj.weight",
+                        "BF16",
+                        vec![h, ple_embed_dim],
+                        det_bf16_bytes(h * ple_embed_dim, 41, 0.25),
+                    ),
+                    (
+                        "model.layers.0.ple.norm_key.weight",
+                        "BF16",
+                        vec![hc_h],
+                        det_bf16_bytes(hc_h, 42, 0.05),
+                    ),
+                    (
+                        "model.layers.0.ple.norm_query.weight",
+                        "BF16",
+                        vec![hc_h],
+                        det_bf16_bytes(hc_h, 43, 0.05),
+                    ),
+                    (
+                        "model.layers.0.ple.norm_conv.weight",
+                        "BF16",
+                        vec![hc_h],
+                        det_bf16_bytes(hc_h, 44, 0.05),
+                    ),
+                    (
+                        "model.layers.0.ple.conv1d.weight",
+                        "BF16",
+                        vec![hc_h, 1, 4],
+                        det_bf16_bytes(hc_h * 4, 45, 0.2),
+                    ),
+                    (
+                        "model.layers.0.ple.ple_embedding.layer_multipliers",
+                        "I64",
+                        vec![3],
+                        i64_to_le_bytes(&custom_mults),
+                    ),
+                    (
+                        "model.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes",
+                        "I64",
+                        vec![4],
+                        i64_to_le_bytes(&custom_sizes),
+                    ),
+                    (
+                        "model.layers.0.ple.ple_embedding.ngram_heads_offsets",
+                        "I64",
+                        vec![4],
+                        i64_to_le_bytes(&custom_offsets),
+                    ),
+                    (
+                        "model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                        "BF16",
+                        vec![8, head_dim_ple],
+                        det_bf16_bytes(8 * head_dim_ple, 50, ple_scale),
+                    ),
+                    (
+                        "model.layers.0.ple.ple_embedding.ngram_embedding.shard_1.weight",
+                        "BF16",
+                        vec![8, head_dim_ple],
+                        det_bf16_bytes(8 * head_dim_ple, 51, ple_scale),
+                    ),
+                ]
+            };
+
+        let st_path = dir.join("model.safetensors");
+        let raw_tensors = build_tensors(0.5);
+        write_safetensors(&st_path, &raw_tensors);
+
+        let mut engine = {
+            let loader = SafeTensorsLoader::open(&st_path).expect("open qwen4 safetensors");
+            CpuResidentEngine::load(&loader, 32, false).expect("load qwen4 resident engine")
+            // loader is intentionally dropped here to verify PleShardStore owns its mmap Arc.
+        };
+
+        assert!(engine.hyper_mixer.is_some());
+        assert!(engine.ple_shards.as_ref().is_some_and(|s| s.has_layer(0)));
+        let ple = engine.layers[0].ple.as_ref().expect("layer 0 PLE loaded");
+        assert_eq!(ple.layer_multipliers, custom_mults);
+        assert_eq!(ple.head_vocab_sizes, custom_sizes);
+        assert_eq!(ple.head_offsets, custom_offsets);
+
+        let tokens = [1u32, 2, 3, 4, 5];
+        let prefill_logits = engine.forward_logits(&tokens, 0);
+
+        // Reset via truncate(0) and verify PLE + QSA state cleared, then decode token-by-token.
+        engine.layers[0].truncate(0, nkv * hd);
+        assert!(
+            engine.layers[0]
+                .ple
+                .as_ref()
+                .unwrap()
+                .state
+                .conv_state
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        assert_eq!(engine.layers[0].qsa_state.as_ref().unwrap().total_tokens, 0);
+
+        let mut decode_logits = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            decode_logits = engine.forward_logits(&[tok], pos);
+        }
+        assert_eq!(prefill_logits.len(), decode_logits.len());
+        for (i, (&a, &b)) in prefill_logits.iter().zip(&decode_logits).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "SafeTensors -> CpuResidentEngine prefill vs decode mismatch at {i}: {a} vs {b}"
+            );
+        }
+
+        // Rebuild with zeroed PLE shard values and confirm logits change (PLE is live, not bypassed).
+        let raw_zero = build_tensors(0.0);
+        write_safetensors(&st_path, &raw_zero);
+        let mut engine_zero = {
+            let loader = SafeTensorsLoader::open(&st_path).expect("open zero-ple safetensors");
+            CpuResidentEngine::load(&loader, 32, false).expect("load zero-ple engine")
+        };
+        let zero_logits = engine_zero.forward_logits(&tokens, 0);
+        let max_diff = prefill_logits
+            .iter()
+            .zip(zero_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "expected PLE shard values to affect logits, max_diff={max_diff}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

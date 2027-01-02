@@ -5,10 +5,12 @@ pub mod bitnet_158;
 pub mod cpu_engine;
 pub mod flash_stream;
 pub mod grammar;
+pub mod hyper_conn;
 pub mod kv_sink;
 pub mod kv_turbo;
 pub mod linear_attn;
 pub mod moe_cache;
+pub mod ple;
 pub mod runtime;
 pub mod speculative;
 #[cfg(feature = "vision")]

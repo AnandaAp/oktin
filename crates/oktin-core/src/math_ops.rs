@@ -205,7 +205,8 @@ pub(crate) fn decode_tensor_f32(
         | TensorDtype::Q4_0
         | TensorDtype::Int4Awq
         | TensorDtype::Int4Gptq
-        | TensorDtype::MlxQ4 => Err(CoreError::ModelSliceError(format!(
+        | TensorDtype::MlxQ4
+        | TensorDtype::I64 => Err(CoreError::ModelSliceError(format!(
             "tensor '{}' uses raw quantized dtype {:?} without group scales in TransformerEngine fallback; load via resident CPU/CUDA engine",
             entry.name, entry.dtype
         ))),
