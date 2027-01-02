@@ -5,6 +5,7 @@ struct Probe {
     seen: Vec<Vec<u32>>,
     cleared: Vec<usize>,
     fail: bool,
+    cancel_during_forward: Option<Arc<AtomicBool>>,
 }
 impl KvTransfer for Probe {
     fn kv_layout(&self) -> Result<String, String> {
@@ -13,8 +14,8 @@ impl KvTransfer for Probe {
     fn kv_block_bytes(&self, block: usize) -> Result<usize, String> {
         Ok(block * 4)
     }
-    fn export_kv(&mut self, _: usize, _: &[usize]) -> Result<Vec<u8>, String> {
-        unreachable!()
+    fn export_kv(&mut self, block: usize, ids: &[usize]) -> Result<Vec<u8>, String> {
+        Ok(vec![1; self.kv_block_bytes(block)? * ids.len()])
     }
     fn import_kv(&mut self, _: usize, _: &[usize], _: &[u8]) -> Result<(), String> {
         unreachable!()
@@ -27,6 +28,9 @@ impl PagedBackend for Probe {
     fn forward_batch(&mut self, batch: &PagedBatch) -> Result<Vec<Vec<f32>>, String> {
         batch.validate(512, 16)?;
         self.seen.push(batch.tokens.clone());
+        if let Some(flag) = self.cancel_during_forward.take() {
+            flag.store(true, Ordering::Release);
+        }
         if self.fail {
             return Err("probe error".into());
         }
@@ -513,6 +517,62 @@ fn revoking_persistence_stops_publication_before_returning() {
         std::fs::read_dir(dir.join("oktin-ssd-v1"))
             .unwrap()
             .all(|e| e.unwrap().path().extension().is_none())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(feature = "kv-ssd")]
+fn only_explicit_cancellation_saves_complete_evaluated_pages() {
+    use oktin_protocol::{ZdrMode, ZdrPolicy};
+    let (svc, mut runner) = BatchService::pair(config(), Probe::default()).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "oktin-rescue-{}-{}",
+        std::process::id(),
+        oktin_kv::process_boot_nonce()
+    ));
+    let options = SnapshotConfig {
+        directory: dir.clone(),
+        scope: "test".into(),
+        fingerprint: [3; 32],
+        warm_bytes: 0,
+        quota_bytes: 1 << 20,
+    };
+    let standard = ZdrPolicy::from_flags(ZdrMode::Standard, true, false, true, false, false);
+    runner.snapshots = Some(options.bind(standard, &runner.backend, 2).unwrap());
+    for (token, explicit) in [(1, false), (2, true)] {
+        let prompt = [token; 9];
+        let stream = submit(&svc, &prompt, 1);
+        runner.step().unwrap();
+        assert_eq!(runner.active[0].table.total_tokens, 3);
+        if explicit {
+            svc.request_checkpoint(&stream.cancel);
+        }
+        stream.cancel.store(true, Ordering::Release);
+        runner.step().unwrap();
+        assert!(matches!(stream.output.recv(), Err(End::Cancelled)));
+        assert_eq!(runner.pages.free_count(), 12);
+        let hit = runner.snapshots.as_ref().unwrap().lookup(&prompt);
+        assert_eq!(
+            hit.map(|(n, bytes)| (n, bytes.len())),
+            explicit.then_some((2, 8))
+        );
+    }
+    // The final prompt step can finish after the cancellation request.
+    let prompt = [4; 3];
+    let stream = submit(&svc, &prompt, 1);
+    svc.request_checkpoint(&stream.cancel);
+    runner.backend.cancel_during_forward = Some(Arc::clone(&stream.cancel));
+    runner.step().unwrap();
+    assert!(matches!(stream.output.recv(), Err(End::Cancelled)));
+    assert_eq!(
+        runner
+            .snapshots
+            .as_ref()
+            .unwrap()
+            .lookup(&prompt)
+            .map(|p| p.0),
+        Some(2)
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

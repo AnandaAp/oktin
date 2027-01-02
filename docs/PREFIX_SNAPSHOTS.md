@@ -88,3 +88,12 @@ predecessors and checks each segment before restoring anything to a device.
 A missing predecessor means a miss for its descendants. A shorter complete
 prefix can still be used. Eviction is per file. Budget for metadata and space
 for competing branches, not just one sequence.
+
+## Cancelling a long prompt
+
+When an explicit IPC `infer.cancel` reaches a paged request during prefill,
+the owner attempts to publish the completed aligned suffix before releasing
+pages. The cancellation reply acknowledges the request, not persistence.
+Prompt rows from a failed forward pass, partial pages and generated tokens
+are excluded. Session clearing and stream drops do not request an extra
+checkpoint. This requires the same opt-in private SSD configuration.
