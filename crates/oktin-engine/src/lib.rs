@@ -142,16 +142,13 @@ impl OktinEngineBuilder {
         let loader = open_model_auto(&model_path)
             .map_err(|e| EngineError::new("load", format!("failed to open model: {e}")))?;
 
-        let tok_path = if model_path.is_dir() {
-            model_path.join("tokenizer.json")
+        let tok_dir = if model_path.is_dir() {
+            model_path.as_path()
         } else {
-            model_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("tokenizer.json")
+            model_path.parent().unwrap_or_else(|| Path::new("."))
         };
-        let tokenizer = if tok_path.is_file() {
-            BpeTokenizer::from_file(&tok_path).map_err(|e| EngineError::new("tokenizer", e))?
+        let tokenizer = if BpeTokenizer::has_tokenizer_in_dir(tok_dir) {
+            BpeTokenizer::from_dir(tok_dir).map_err(|e| EngineError::new("tokenizer", e))?
         } else {
             BpeTokenizer::empty()
         };

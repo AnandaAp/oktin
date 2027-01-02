@@ -35,10 +35,125 @@ impl BpeTokenizer {
         }
     }
 
+    pub fn has_tokenizer_in_dir<P: AsRef<Path>>(dir: P) -> bool {
+        let dir = dir.as_ref();
+        dir.join("tokenizer.json").is_file()
+            || dir
+                .join("tokenizer-compat")
+                .join("tokenizer.json")
+                .is_file()
+            || (dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file())
+            || (dir.join("tokenizer-compat").join("vocab.json").is_file()
+                && dir.join("tokenizer-compat").join("merges.txt").is_file())
+    }
+
+    #[inline(never)]
+    pub fn from_dir<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let root_tok = dir.join("tokenizer.json");
+        if root_tok.is_file() {
+            return Self::from_file(root_tok);
+        }
+        let compat_dir = dir.join("tokenizer-compat");
+        let compat_tok = compat_dir.join("tokenizer.json");
+        if compat_tok.is_file() {
+            return Self::from_file(compat_tok);
+        }
+        let root_vocab = dir.join("vocab.json");
+        let root_merges = dir.join("merges.txt");
+        if root_vocab.is_file() && root_merges.is_file() {
+            let vocab = fs::read_to_string(&root_vocab)
+                .map_err(|e| format!("failed to read vocab.json: {e}"))?;
+            let merges = fs::read_to_string(&root_merges)
+                .map_err(|e| format!("failed to read merges.txt: {e}"))?;
+            let cfg = fs::read_to_string(dir.join("tokenizer_config.json")).ok();
+            return Self::from_vocab_merges(&vocab, &merges, cfg.as_deref());
+        }
+        let compat_vocab = compat_dir.join("vocab.json");
+        let compat_merges = compat_dir.join("merges.txt");
+        if compat_vocab.is_file() && compat_merges.is_file() {
+            let vocab = fs::read_to_string(&compat_vocab)
+                .map_err(|e| format!("failed to read tokenizer-compat/vocab.json: {e}"))?;
+            let merges = fs::read_to_string(&compat_merges)
+                .map_err(|e| format!("failed to read tokenizer-compat/merges.txt: {e}"))?;
+            let cfg = fs::read_to_string(compat_dir.join("tokenizer_config.json"))
+                .or_else(|_| fs::read_to_string(dir.join("tokenizer_config.json")))
+                .ok();
+            return Self::from_vocab_merges(&vocab, &merges, cfg.as_deref());
+        }
+        Err(format!(
+            "no tokenizer.json or vocab.json+merges.txt found in {}",
+            dir.display()
+        ))
+    }
+
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let content =
             fs::read_to_string(path).map_err(|e| format!("failed to read tokenizer.json: {e}"))?;
         Self::from_json_str(&content)
+    }
+
+    #[inline(never)]
+    pub fn from_vocab_merges(
+        vocab_json: &str,
+        merges_txt: &str,
+        tokenizer_config_json: Option<&str>,
+    ) -> Result<Self, String> {
+        let vocab_root = oktin_loader::json_min::parse_json(vocab_json)
+            .map_err(|e| format!("failed to parse vocab.json: {e}"))?;
+        let vocab_obj = vocab_root
+            .as_object()
+            .ok_or_else(|| "vocab.json root is not an object".to_string())?;
+        let mut vocab_to_id = HashMap::with_capacity(vocab_obj.len());
+        for (token, id_val) in vocab_obj {
+            if let Some(id) = id_val.as_u64() {
+                vocab_to_id.insert(token.clone(), id as u32);
+            }
+        }
+
+        let mut merges = HashMap::new();
+        let mut rank = 0u32;
+        for raw_line in merges_txt.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with("#version:") {
+                continue;
+            }
+            if let Some((a, b)) = line.split_once(' ') {
+                let mut key = String::with_capacity(a.len() + 1 + b.len());
+                key.push_str(a);
+                key.push('\0');
+                key.push_str(b);
+                merges.insert(key, rank);
+                rank = rank.saturating_add(1);
+            }
+        }
+
+        let mut added_tokens: Vec<(u32, String, bool)> = Vec::new();
+        if let Some(cfg_str) = tokenizer_config_json {
+            let cfg_root = oktin_loader::json_min::parse_json(cfg_str)
+                .map_err(|e| format!("failed to parse tokenizer_config.json: {e}"))?;
+            if let Some(decoder_obj) = cfg_root
+                .as_object()
+                .and_then(|o| o.get("added_tokens_decoder"))
+                .and_then(|v| v.as_object())
+            {
+                for (id_str, entry_val) in decoder_obj {
+                    if let Ok(id) = id_str.parse::<u32>()
+                        && let Some(entry_obj) = entry_val.as_object()
+                        && let Some(content) = entry_obj.get("content").and_then(|v| v.as_str())
+                    {
+                        let special = entry_obj
+                            .get("special")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        added_tokens.push((id, content.to_string(), special));
+                    }
+                }
+                added_tokens.sort_by_key(|(id, _, _)| *id);
+            }
+        }
+
+        Self::build_from_parts(vocab_to_id, merges, &added_tokens)
     }
 
     pub fn from_json_str(json_str: &str) -> Result<Self, String> {
@@ -99,46 +214,68 @@ impl BpeTokenizer {
             }
         }
 
-        let mut bos_token_id = None;
-        let mut eos_token_id = None;
-        let mut pad_token_id = None;
-
-        let added_arr_opt = root_obj.get("added_tokens").and_then(|v| v.as_array());
-        if let Some(added) = added_arr_opt {
+        let mut added_tokens: Vec<(u32, String, bool)> = Vec::new();
+        if let Some(added) = root_obj.get("added_tokens").and_then(|v| v.as_array()) {
+            added_tokens.reserve(added.len());
             for tok in added {
                 if let Some(obj) = tok.as_object() {
                     let id = obj.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
                     let content = obj.get("content").and_then(|v| v.as_str());
                     if let (Some(id), Some(content)) = (id, content) {
-                        vocab_to_id.insert(content.to_string(), id);
-                        match content {
-                            "<|im_start|>" | "<s>" | "<|begin_of_text|>" | "<bos>"
-                                if bos_token_id.is_none() =>
-                            {
-                                bos_token_id = Some(id);
-                            }
-                            "<|im_end|>" | "<|endoftext|>" | "</s>" | "<|end_of_text|>"
-                            | "<eos>" | "<|eot_id|>" | "<end_of_turn>" | "<|end|>"
-                                if eos_token_id.is_none() =>
-                            {
-                                eos_token_id = Some(id);
-                            }
-                            "<|pad|>" | "<pad>" if pad_token_id.is_none() => {
-                                pad_token_id = Some(id);
-                            }
-                            _ => {}
-                        }
+                        let special = obj
+                            .get("special")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        added_tokens.push((id, content.to_string(), special));
                     }
                 }
             }
         }
 
-        let uses_gpt2_space = vocab_to_id.keys().any(|k| k.starts_with('Ġ'));
+        Self::build_from_parts(vocab_to_id, merges, &added_tokens)
+    }
+
+    #[inline(never)]
+    fn build_from_parts(
+        mut vocab_to_id: HashMap<String, u32>,
+        merges: HashMap<String, u32>,
+        added_tokens: &[(u32, String, bool)],
+    ) -> Result<Self, String> {
+        let mut bos_token_id = None;
+        let mut eos_token_id = None;
+        let mut pad_token_id = None;
+
+        for (id, content, _) in added_tokens {
+            match content.as_str() {
+                "<|im_start|>" | "<s>" | "<|begin_of_text|>" | "<bos>"
+                    if bos_token_id.is_none() =>
+                {
+                    bos_token_id = Some(*id);
+                }
+                "<|im_end|>" | "<|endoftext|>" | "</s>" | "<|end_of_text|>" | "<eos>"
+                | "<|eot_id|>" | "<end_of_turn>" | "<|end|>"
+                    if eos_token_id.is_none() =>
+                {
+                    eos_token_id = Some(*id);
+                }
+                "<|pad|>" | "<pad>" if pad_token_id.is_none() => {
+                    pad_token_id = Some(*id);
+                }
+                _ => {}
+            }
+        }
+
+        let uses_gpt2_space = vocab_to_id.keys().any(|k| k.starts_with('Ġ'))
+            || added_tokens.iter().any(|(_, c, _)| c.starts_with('Ġ'));
 
         // Precompute a flat raw byte arena + O(1) dense lookup table (with sorted-Vec fallback
         // for out-of-range added_tokens IDs). Pieces are stored as raw pre-decoded bytes so
         // multi-token UTF-8 sequences (emojis, CJK, accented characters) never corrupt into U+FFFD.
-        let dense_len = vocab_to_id.len();
+        let new_added_count = added_tokens
+            .iter()
+            .filter(|(_, c, _)| !vocab_to_id.contains_key(c))
+            .count();
+        let dense_len = vocab_to_id.len() + new_added_count;
         let mut piece_bytes = Vec::with_capacity(dense_len.saturating_mul(6));
         let mut piece_spans = vec![EMPTY_SPAN; dense_len];
         let mut piece_spans_sparse: Vec<(u32, (u32, u16, u8))> = Vec::new();
@@ -206,43 +343,28 @@ impl BpeTokenizer {
             Ok(())
         };
 
-        if let Some(vocab_obj) = vocab_obj_opt {
-            for (piece, id_val) in vocab_obj {
-                if let Some(id) = id_val.as_u64() {
-                    insert_piece(id as u32, piece, 0)?;
-                }
-            }
+        for (piece, &id) in &vocab_to_id {
+            insert_piece(id, piece, 0)?;
         }
-        if let Some(added) = added_arr_opt {
-            for tok in added {
-                if let Some(obj) = tok.as_object() {
-                    let id = obj.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
-                    let content = obj.get("content").and_then(|v| v.as_str());
-                    if let (Some(id), Some(content)) = (id, content) {
-                        let mut extra = 0u8;
-                        if obj
-                            .get("special")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                        {
-                            extra |= TOKEN_FLAG_SPECIAL;
-                        }
-                        if matches!(
-                            content,
-                            "<|im_end|>"
-                                | "<|endoftext|>"
-                                | "</s>"
-                                | "<|end_of_text|>"
-                                | "<eos>"
-                                | "<end_of_turn>"
-                                | "<|eot_id|>"
-                        ) {
-                            extra |= TOKEN_FLAG_EOS;
-                        }
-                        insert_piece(id, content, extra)?;
-                    }
-                }
+        for (id, content, special) in added_tokens {
+            vocab_to_id.insert(content.clone(), *id);
+            let mut extra = 0u8;
+            if *special {
+                extra |= TOKEN_FLAG_SPECIAL;
             }
+            if matches!(
+                content.as_str(),
+                "<|im_end|>"
+                    | "<|endoftext|>"
+                    | "</s>"
+                    | "<|end_of_text|>"
+                    | "<eos>"
+                    | "<end_of_turn>"
+                    | "<|eot_id|>"
+            ) {
+                extra |= TOKEN_FLAG_EOS;
+            }
+            insert_piece(*id, content, extra)?;
         }
         // Keep last-inserted entry on duplicate sparse IDs (matching added_tokens override order).
         piece_spans_sparse.sort_by_key(|&(id, _)| id);
@@ -923,5 +1045,91 @@ mod tests {
             "<think>ok</think><tool_call>ok</tool_call><tool_response>ok</tool_response>",
         );
         assert_eq!(ids, vec![100, 1, 101, 102, 1, 103, 104, 1, 105]);
+    }
+
+    #[test]
+    fn test_from_vocab_merges_roundtrip() {
+        let vocab = r#"{"h": 0, "i": 1, "hi": 2, "Ġ": 3, "Ġt": 4, "Ġth": 5, "e": 6, "Ġthe": 7}"#;
+        let merges = "#version: 0.2\r\nh i\r\nĠ t\r\nĠt h\r\nĠth e\r\n";
+        let tok = BpeTokenizer::from_vocab_merges(vocab, merges, None).expect("parse vocab+merges");
+        let ids = tok.encode("hi the");
+        assert_eq!(ids, vec![2, 7]);
+        assert_eq!(tok.decode(&ids), "hi the");
+        // Reject non-object vocab.json and corrupt tokenizer_config.json
+        assert!(BpeTokenizer::from_vocab_merges("[1, 2]", merges, None).is_err());
+        assert!(BpeTokenizer::from_vocab_merges(vocab, merges, Some("{invalid")).is_err());
+    }
+
+    #[test]
+    fn test_from_dir_compat_fallback() {
+        let base = std::env::temp_dir().join(format!("oktin_tok_compat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let compat = base.join("tokenizer-compat");
+        fs::create_dir_all(&compat).unwrap();
+        assert!(!BpeTokenizer::has_tokenizer_in_dir(&base));
+
+        // 1. Fall back to tokenizer-compat/vocab.json + merges.txt
+        fs::write(compat.join("vocab.json"), r#"{"a": 0, "b": 1, "ab": 2}"#).unwrap();
+        fs::write(compat.join("merges.txt"), "#version: 0.2\na b\n").unwrap();
+        assert!(BpeTokenizer::has_tokenizer_in_dir(&base));
+        let tok_vm = BpeTokenizer::from_dir(&base).expect("load compat vocab+merges");
+        assert_eq!(tok_vm.encode("ab"), vec![2]);
+
+        // 2. tokenizer-compat/tokenizer.json takes precedence over compat vocab+merges
+        fs::write(
+            compat.join("tokenizer.json"),
+            r#"{"model":{"vocab":{"a":0,"b":1,"ab":9},"merges":["a b"]},"added_tokens":[]}"#,
+        )
+        .unwrap();
+        let tok_compat = BpeTokenizer::from_dir(&base).expect("load compat tokenizer.json");
+        assert_eq!(tok_compat.encode("ab"), vec![9]);
+
+        // 3. Root tokenizer.json takes precedence over tokenizer-compat/tokenizer.json
+        fs::write(
+            base.join("tokenizer.json"),
+            r#"{"model":{"vocab":{"a":0,"b":1,"ab":11},"merges":["a b"]},"added_tokens":[]}"#,
+        )
+        .unwrap();
+        let tok_root = BpeTokenizer::from_dir(&base).expect("load root tokenizer.json");
+        assert_eq!(tok_root.encode("ab"), vec![11]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_qwen4_special_tokens_preserve_flags() {
+        let vocab = r#"{"Ġ": 0, "ok": 1}"#;
+        let merges = "#version: 0.2\n";
+        let cfg = r#"{
+            "added_tokens_decoder": {
+                "248044": {"content": "<|endoftext|>", "special": true},
+                "248045": {"content": "<|im_start|>", "special": true},
+                "248046": {"content": "<|im_end|>", "special": true},
+                "248068": {"content": "<think>", "special": false},
+                "248069": {"content": "</think>", "special": false}
+            }
+        }"#;
+        let tok =
+            BpeTokenizer::from_vocab_merges(vocab, merges, Some(cfg)).expect("parse qwen4 config");
+        assert_eq!(tok.bos_token_id(), Some(248045));
+        assert_eq!(tok.eos_token_id(), Some(248044));
+
+        let (_, f_im_start) = tok.token_raw_bytes(248045).expect("im_start");
+        assert_ne!(f_im_start & TOKEN_FLAG_SPECIAL, 0);
+
+        let (_, f_im_end) = tok.token_raw_bytes(248046).expect("im_end");
+        assert_ne!(f_im_end & TOKEN_FLAG_SPECIAL, 0);
+        assert_ne!(f_im_end & TOKEN_FLAG_EOS, 0);
+
+        let (b_think, f_think) = tok.token_raw_bytes(248068).expect("think");
+        assert_eq!(b_think, b"<think>");
+        assert_eq!(f_think & TOKEN_FLAG_SPECIAL, 0);
+
+        let (b_end_think, f_end_think) = tok.token_raw_bytes(248069).expect("end_think");
+        assert_eq!(b_end_think, b"</think>");
+        assert_eq!(f_end_think & TOKEN_FLAG_SPECIAL, 0);
+
+        let ids = tok.encode_with_special("<|im_start|><think>ok</think><|im_end|>");
+        assert_eq!(ids, vec![248045, 248068, 1, 248069, 248046]);
     }
 }

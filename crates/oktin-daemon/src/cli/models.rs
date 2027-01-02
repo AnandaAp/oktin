@@ -677,6 +677,21 @@ fn is_safe_shard_filename(name: &str) -> bool {
         && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+fn is_safe_tokenizer_relpath(rel: &str) -> bool {
+    matches!(
+        rel,
+        "tokenizer.json"
+            | "tokenizer_config.json"
+            | "vocab.json"
+            | "merges.txt"
+            | "tokenizer-compat/tokenizer.json"
+            | "tokenizer-compat/vocab.json"
+            | "tokenizer-compat/merges.txt"
+            | "tokenizer-compat/tokenizer_config.json"
+            | "tokenizer-compat/chat_template.jinja"
+    )
+}
+
 pub(crate) fn is_safe_hf_repo(repo: &str) -> bool {
     if repo.is_empty() || repo.contains("..") || repo.contains('\\') || repo.contains('\0') {
         return false;
@@ -943,15 +958,15 @@ pub(crate) fn cmd_pull(args: &[String]) {
         );
         process::exit(1);
     }
-    let download_file = |file: &str, optional: bool| -> bool {
-        let url = hf_resolve_url(&endpoint, repo, file);
-        let part_dest = dest_dir.join(format!("{file}.part"));
-        let final_dest = dest_dir.join(file);
+    let download_file_as = |remote_file: &str, local_name: &str, optional: bool| -> bool {
+        let url = hf_resolve_url(&endpoint, repo, remote_file);
+        let part_dest = dest_dir.join(format!("{local_name}.part"));
+        let final_dest = dest_dir.join(local_name);
         if final_dest.exists() {
-            println!("Skipping {file} (already downloaded).");
+            println!("Skipping {local_name} (already downloaded).");
             return true;
         }
-        println!("Downloading {file} from {endpoint} ({repo})...");
+        println!("Downloading {remote_file} from {endpoint} ({repo})...");
         let status = Command::new("curl")
             .args([
                 "-fL",
@@ -985,7 +1000,7 @@ pub(crate) fn cmd_pull(args: &[String]) {
                         LogLevel::Error,
                         "oktin-cli",
                         "download_rename_failed",
-                        "Failed to move {file}.part to {file}: {err}"
+                        "Failed to move {local_name}.part to {local_name}: {err}"
                     );
                     process::exit(1);
                 }
@@ -1001,16 +1016,18 @@ pub(crate) fn cmd_pull(args: &[String]) {
                         LogLevel::Error,
                         "oktin-cli",
                         "download_failed",
-                        "Failed to download {file} from {url} (partial file kept for resume)"
+                        "Failed to download {remote_file} from {url} (partial file kept for resume)"
                     );
                     process::exit(1);
                 }
             }
         }
     };
+    let download_file =
+        |file: &str, optional: bool| -> bool { download_file_as(file, file, optional) };
 
     let remote_file_exists = |file: &str| -> bool {
-        let url = format!("{endpoint}/{repo}/resolve/main/{file}");
+        let url = hf_resolve_url(&endpoint, repo, file);
         Command::new("curl")
             .args([
                 "-fsIL",
@@ -1031,7 +1048,75 @@ pub(crate) fn cmd_pull(args: &[String]) {
     };
 
     download_file("config.json", false);
-    download_file("tokenizer.json", false);
+    // Download tokenizer assets with fallback chain:
+    // tokenizer.json -> tokenizer-compat/tokenizer.json -> vocab.json + merges.txt
+    let download_tok = |remote: &str, local: &str, optional: bool| -> bool {
+        if !is_safe_tokenizer_relpath(remote)
+            || local.is_empty()
+            || local.contains('/')
+            || local.contains('\\')
+            || local.contains("..")
+        {
+            return false;
+        }
+        download_file_as(remote, local, optional)
+    };
+    let has_root_cfg = download_tok("tokenizer_config.json", "tokenizer_config.json", true);
+    let local_has_vocab_merges =
+        dest_dir.join("vocab.json").is_file() && dest_dir.join("merges.txt").is_file();
+    let mut has_tok_json = if dest_dir.join("tokenizer.json").is_file() || !local_has_vocab_merges {
+        download_tok("tokenizer.json", "tokenizer.json", true)
+    } else {
+        false
+    };
+    if !has_tok_json
+        && !local_has_vocab_merges
+        && remote_file_exists("tokenizer-compat/tokenizer.json")
+    {
+        has_tok_json = download_tok("tokenizer-compat/tokenizer.json", "tokenizer.json", true);
+        if has_tok_json {
+            let _ = download_tok(
+                "tokenizer-compat/chat_template.jinja",
+                "chat_template.jinja",
+                true,
+            );
+            if !has_root_cfg {
+                let _ = download_tok(
+                    "tokenizer-compat/tokenizer_config.json",
+                    "tokenizer_config.json",
+                    true,
+                );
+            }
+        }
+    }
+    if !has_tok_json {
+        let mut has_vocab = download_tok("vocab.json", "vocab.json", true);
+        let mut has_merges = download_tok("merges.txt", "merges.txt", true);
+        if !has_vocab || !has_merges {
+            if !has_vocab {
+                has_vocab = download_tok("tokenizer-compat/vocab.json", "vocab.json", true);
+            }
+            if !has_merges {
+                has_merges = download_tok("tokenizer-compat/merges.txt", "merges.txt", true);
+            }
+            if !has_root_cfg && (has_vocab || has_merges) {
+                let _ = download_tok(
+                    "tokenizer-compat/tokenizer_config.json",
+                    "tokenizer_config.json",
+                    true,
+                );
+            }
+        }
+        if !(has_vocab && has_merges) {
+            oktin_log!(
+                LogLevel::Error,
+                "oktin-cli",
+                "tokenizer_download_failed",
+                "Failed to download tokenizer.json, tokenizer-compat/tokenizer.json, or vocab.json+merges.txt from {repo}"
+            );
+            process::exit(1);
+        }
+    }
     let has_index = dest_dir.join("model.safetensors.index.json").exists()
         || remote_file_exists("model.safetensors.index.json");
     if has_index || !download_file("model.safetensors", true) {
@@ -1750,6 +1835,34 @@ mod tests {
             "model.bin",
         ] {
             assert!(!is_safe_shard_filename(bad), "should reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_is_safe_tokenizer_relpath() {
+        for ok in [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer-compat/tokenizer.json",
+            "tokenizer-compat/vocab.json",
+            "tokenizer-compat/merges.txt",
+            "tokenizer-compat/tokenizer_config.json",
+            "tokenizer-compat/chat_template.jinja",
+        ] {
+            assert!(is_safe_tokenizer_relpath(ok), "should accept: {ok}");
+        }
+        for bad in [
+            "",
+            "../tokenizer.json",
+            "tokenizer-compat/../config.json",
+            "/etc/passwd",
+            "tokenizer-compat/evil.bin",
+            "other/tokenizer.json",
+            "tokenizer.json?x=1",
+        ] {
+            assert!(!is_safe_tokenizer_relpath(bad), "should reject: {bad}");
         }
     }
 }

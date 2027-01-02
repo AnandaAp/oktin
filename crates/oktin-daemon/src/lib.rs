@@ -1696,10 +1696,13 @@ pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle
         Some(p) => {
             let loader = open_model_auto(&p)
                 .map_err(|e| format!("failed to load model at {}: {e}", p.display()))?;
-            let tok_path = p.with_file_name("tokenizer.json");
-            let tokenizer = tok_path
-                .is_file()
-                .then(|| BpeTokenizer::from_file(tok_path))
+            let tok_dir = if p.is_dir() {
+                p.as_path()
+            } else {
+                p.parent().unwrap_or_else(|| Path::new("."))
+            };
+            let tokenizer = BpeTokenizer::has_tokenizer_in_dir(tok_dir)
+                .then(|| BpeTokenizer::from_dir(tok_dir))
                 .transpose()?;
             let name = p
                 .parent()
