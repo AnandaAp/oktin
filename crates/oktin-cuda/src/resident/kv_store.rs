@@ -35,21 +35,7 @@ impl ResidentCudaEngine {
         let cur_scratch = self
             .prefill_scratch
             .as_ref()
-            .map(|sc| {
-                (sc.b_tokens.bytes()
-                    + sc.b_hidden.bytes()
-                    + sc.b_normed.bytes()
-                    + sc.b_q.bytes()
-                    + sc.b_k.bytes()
-                    + sc.b_v.bytes()
-                    + sc.b_attn.bytes()
-                    + sc.b_proj.bytes()
-                    + sc.b_gate.bytes()
-                    + sc.b_up.bytes()
-                    + sc.b_x_pairs.bytes()
-                    + sc.b_x_scales.bytes()
-                    + sc.b_x_bias.bytes()) as u64
-            })
+            .map(|sc| sc.total_bytes() as u64)
             .unwrap_or(0);
         super::buffers::compute_dynamic_kv_block_capacity(
             total_vram_bytes,
@@ -197,19 +183,7 @@ impl ResidentCudaEngine {
         let mut reclaimed = 0usize;
         self.visual_graphs.clear();
         if let Some(sc) = self.prefill_scratch.take() {
-            reclaimed += sc.b_tokens.bytes()
-                + sc.b_hidden.bytes()
-                + sc.b_normed.bytes()
-                + sc.b_q.bytes()
-                + sc.b_k.bytes()
-                + sc.b_v.bytes()
-                + sc.b_attn.bytes()
-                + sc.b_proj.bytes()
-                + sc.b_gate.bytes()
-                + sc.b_up.bytes()
-                + sc.b_x_pairs.bytes()
-                + sc.b_x_scales.bytes()
-                + sc.b_x_bias.bytes();
+            reclaimed += sc.total_bytes();
         }
         if let Some((_, buf)) = self.verify_logits.take() {
             reclaimed += buf.bytes();

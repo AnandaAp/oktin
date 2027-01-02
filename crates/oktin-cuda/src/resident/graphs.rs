@@ -133,6 +133,8 @@ impl ResidentCudaEngine {
         let can_dp4a_hidden = cfg.hidden.is_multiple_of(64);
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
+        let sm_count = unsafe { oktin_cuda_sm_count() }.max(0) as usize;
+        let use_fused_swiglu_q8 = should_use_fused_swiglu_q8(cfg.inter_dim, sm_count);
         // Pre-configure dynamic SMEM opt-in ONCE before cudaStreamBeginCapture so neither
         // cudaFuncSetAttribute nor cudaMalloc is ever invoked inside an active stream capture.
         let can_fused_norm_q8 = can_dp4a_hidden
@@ -887,7 +889,7 @@ impl ResidentCudaEngine {
                             layer.post_norm.as_ptr(),
                             can_fused_norm_q8,
                         )?;
-                        if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
+                        if use_fused_swiglu_q8 && layer.down_w.q4_ptrs().is_some() {
                             // Reuse d_gate (Q8 pairs, 16B-aligned) and d_up (scales + bias) so
                             // input d_x_pairs/scales/bias never aliases with fused Q8 output.
                             let inter_groups = cfg.inter_dim / 64;

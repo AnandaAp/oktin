@@ -78,10 +78,36 @@ mod cuda_impl {
 
         fn oktin_mini_blas_q4_w4a16_is_available() -> i32;
 
+        fn oktin_mini_blas_f32_to_bf16(
+            src: *const f32,
+            dst_bf16: *mut c_void,
+            n: usize,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn oktin_mini_blas_swiglu_silu_mul_bf16(
+            gate: *const f32,
+            up: *const f32,
+            dst_bf16: *mut c_void,
+            n: usize,
+            stream: *mut c_void,
+        ) -> i32;
+
         fn oktin_mini_blas_q4_w4a16_prefill(
             w_q4: *const u8,
             w_scales_bf16: *const c_void,
             x: *const f32,
+            out: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn oktin_mini_blas_q4_w4a16_prefill_bf16_in(
+            w_q4: *const u8,
+            w_scales_bf16: *const c_void,
+            x_bf16: *const c_void,
             out: *mut f32,
             m: i32,
             n: i32,
@@ -325,6 +351,100 @@ mod cuda_impl {
         }
     }
 
+    /// Converts `n` FP32 activations to round-to-nearest-even BF16 in-device on `stream`.
+    ///
+    /// # Safety
+    /// `src` must be 16-byte aligned with `n` readable floats, `dst_bf16` must be 8-byte aligned
+    /// with `n * 2` writable bytes, and `stream` must be null or a valid CUDA stream handle.
+    pub unsafe fn f32_to_bf16_device(
+        src: *const f32,
+        dst_bf16: *mut c_void,
+        n: usize,
+        stream: *mut c_void,
+    ) -> i32 {
+        if n == 0 {
+            return 0;
+        }
+        // SAFETY: Caller guarantees aligned device pointers for `n` elements and valid `stream`.
+        unsafe { oktin_mini_blas_f32_to_bf16(src, dst_bf16, n, stream) }
+    }
+
+    /// Computes `silu(gate) * up` and writes round-to-nearest-even BF16 output directly to
+    /// `dst_bf16` in a single kernel launch on `stream` (eliminating an intermediate FP32 round-trip).
+    ///
+    /// # Safety
+    /// `gate` and `up` must be 16-byte aligned with `n` readable floats, `dst_bf16` must be
+    /// non-aliasing and 8-byte aligned with `n * 2` writable bytes, and `stream` must be null or
+    /// a valid CUDA stream handle.
+    pub unsafe fn swiglu_silu_mul_bf16_device(
+        gate: *const f32,
+        up: *const f32,
+        dst_bf16: *mut c_void,
+        n: usize,
+        stream: *mut c_void,
+    ) -> i32 {
+        if n == 0 {
+            return 0;
+        }
+        // SAFETY: Caller guarantees aligned, non-aliasing device pointers for `n` elements.
+        unsafe { oktin_mini_blas_swiglu_silu_mul_bf16(gate, up, dst_bf16, n, stream) }
+    }
+
+    /// Device-pointer arguments for [`q4_w4a16_prefill_bf16_in_device`].
+    pub struct Q4W4a16PrefillBf16Args {
+        pub d_weight_q4: *const u8,
+        pub d_scales_bf16: *const c_void,
+        pub d_x_bf16: *const c_void,
+        pub d_out: *mut f32,
+        pub m: usize,
+        pub n: usize,
+        pub k: usize,
+        pub stream: *mut c_void,
+    }
+
+    /// Launches the single-kernel Marlin-style W4A16 BF16 Tensor Core Q4_G64 prefill GEMM
+    /// reading pre-cast BF16 activations directly via `cp.async.cg.shared.global` on `args.stream`.
+    ///
+    /// # Safety
+    /// Device pointers must reference valid 16-byte-aligned allocations sized for `w_q4[n, k/2]`,
+    /// `w_scales_bf16[n, k/64]`, `x_bf16[m, k]`, and `out[m, n]`, with `k % 64 == 0`. `stream`
+    /// must be null (default stream) or a valid CUDA stream handle.
+    pub unsafe fn q4_w4a16_prefill_bf16_in_device(args: Q4W4a16PrefillBf16Args) -> i32 {
+        let Q4W4a16PrefillBf16Args {
+            d_weight_q4,
+            d_scales_bf16,
+            d_x_bf16,
+            d_out,
+            m,
+            n,
+            k,
+            stream,
+        } = args;
+        if m == 0 || n == 0 || k == 0 {
+            return 0;
+        }
+        if !k.is_multiple_of(64) {
+            return 1;
+        }
+        let (Ok(mi), Ok(ni), Ok(ki)) = (checked_i32(m), checked_i32(n), checked_i32(k)) else {
+            return 1;
+        };
+        // SAFETY: Caller guarantees aligned device pointers and `stream` are valid for the given
+        // dimensions with `k % 64 == 0`.
+        unsafe {
+            oktin_mini_blas_q4_w4a16_prefill_bf16_in(
+                d_weight_q4,
+                d_scales_bf16,
+                d_x_bf16,
+                d_out,
+                mi,
+                ni,
+                ki,
+                stream,
+            )
+        }
+    }
+
     /// Safe host wrapper for BF16 Mini-LLM-BLAS GEMM (`out[m, n] = x[m, k] * w[n, k]^T`).
     pub fn bf16_gemm(
         weight_bf16: &[u16],
@@ -438,9 +558,10 @@ mod cuda_impl {
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    Q4Dp4aPrefillArgs, Q4W4a16PrefillArgs, bf16_gemm, bf16_gemm_device, bf16_gemm_device_on_stream,
-    q4_dp4a_prefill_device, q4_gemm, q4_gemm_device, q4_w4a16_is_available,
-    q4_w4a16_prefill_device,
+    Q4Dp4aPrefillArgs, Q4W4a16PrefillArgs, Q4W4a16PrefillBf16Args, bf16_gemm, bf16_gemm_device,
+    bf16_gemm_device_on_stream, f32_to_bf16_device, q4_dp4a_prefill_device, q4_gemm,
+    q4_gemm_device, q4_w4a16_is_available, q4_w4a16_prefill_bf16_in_device,
+    q4_w4a16_prefill_device, swiglu_silu_mul_bf16_device,
 };
 
 #[cfg(test)]

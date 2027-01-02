@@ -387,6 +387,7 @@ impl ResidentCudaEngine {
         let alloc_m = sc.max_m;
         let b_tokens = &sc.b_tokens;
         let b_hidden = &sc.b_hidden;
+        let attn_arena = &sc.attn_arena;
         let b_normed = &sc.b_normed;
         let b_q = &sc.b_q;
         let b_k = &sc.b_k;
@@ -506,30 +507,72 @@ impl ResidentCudaEngine {
                             cfg.rms_eps,
                         ))?;
                         if use_w4a16 && can_dp4a_hidden {
-                            chk(layer.q_w.gemm_batch_w4a16_on_stream(
-                                b_normed.as_f32_ptr(),
-                                b_q.as_f32_ptr(),
-                                m as i32,
-                                cfg.q_dim as i32,
-                                cfg.hidden as i32,
-                                self.decode_stream,
-                            ))?;
-                            chk(layer.k_w.gemm_batch_w4a16_on_stream(
-                                b_normed.as_f32_ptr(),
-                                b_k.as_f32_ptr(),
-                                m as i32,
-                                cfg.kv_dim as i32,
-                                cfg.hidden as i32,
-                                self.decode_stream,
-                            ))?;
-                            chk(layer.v_w.gemm_batch_w4a16_on_stream(
-                                b_normed.as_f32_ptr(),
-                                b_v.as_f32_ptr(),
-                                m as i32,
-                                cfg.kv_dim as i32,
-                                cfg.hidden as i32,
-                                self.decode_stream,
-                            ))?;
+                            // `b_proj` (`max_m * hidden * 4` B) is dead right after
+                            // `oktin_residual_add_rmsnorm` and always fits `m * hidden * 2` B.
+                            let use_bf16_in = b_proj.bytes() >= m * cfg.hidden * 2
+                                && (layer.q_w.q4_ptrs().is_some()
+                                    || layer.k_w.q4_ptrs().is_some()
+                                    || layer.v_w.q4_ptrs().is_some());
+                            if use_bf16_in {
+                                chk(crate::mini_blas::f32_to_bf16_device(
+                                    b_normed.as_f32_ptr(),
+                                    b_proj.as_ptr(),
+                                    m * cfg.hidden,
+                                    self.decode_stream,
+                                ))?;
+                                chk(layer.q_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                    b_normed.as_f32_ptr(),
+                                    b_proj.as_ptr(),
+                                    b_q.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.q_dim as i32,
+                                    cfg.hidden as i32,
+                                    self.decode_stream,
+                                ))?;
+                                chk(layer.k_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                    b_normed.as_f32_ptr(),
+                                    b_proj.as_ptr(),
+                                    b_k.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.kv_dim as i32,
+                                    cfg.hidden as i32,
+                                    self.decode_stream,
+                                ))?;
+                                chk(layer.v_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                    b_normed.as_f32_ptr(),
+                                    b_proj.as_ptr(),
+                                    b_v.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.kv_dim as i32,
+                                    cfg.hidden as i32,
+                                    self.decode_stream,
+                                ))?;
+                            } else {
+                                chk(layer.q_w.gemm_batch_w4a16_on_stream(
+                                    b_normed.as_f32_ptr(),
+                                    b_q.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.q_dim as i32,
+                                    cfg.hidden as i32,
+                                    self.decode_stream,
+                                ))?;
+                                chk(layer.k_w.gemm_batch_w4a16_on_stream(
+                                    b_normed.as_f32_ptr(),
+                                    b_k.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.kv_dim as i32,
+                                    cfg.hidden as i32,
+                                    self.decode_stream,
+                                ))?;
+                                chk(layer.v_w.gemm_batch_w4a16_on_stream(
+                                    b_normed.as_f32_ptr(),
+                                    b_v.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.kv_dim as i32,
+                                    cfg.hidden as i32,
+                                    self.decode_stream,
+                                ))?;
+                            }
                         } else {
                             if can_dp4a_hidden
                                 && (layer.q_w.q4_ptrs().is_some()
@@ -741,14 +784,40 @@ impl ResidentCudaEngine {
                             }
                         }
                         if use_w4a16 && can_dp4a_q {
-                            chk(layer.o_w.gemm_batch_w4a16_on_stream(
-                                b_attn.as_f32_ptr(),
-                                b_proj.as_f32_ptr(),
-                                m as i32,
-                                cfg.hidden as i32,
-                                cfg.q_dim as i32,
-                                self.decode_stream,
-                            ))?;
+                            // `b_q` (`max_m * q_dim * 4` B) is dead after attention and always fits
+                            // `m * q_dim * 2` B. Gate single-use pre-cast so tiny `o_proj` shapes
+                            // (L2-resident `b_attn`) do not pay an extra cast launch.
+                            let amortize_o_cast = (cfg.hidden >= 2048 && m >= 128)
+                                || (m * cfg.q_dim * 4 > 4 * 1024 * 1024);
+                            if amortize_o_cast
+                                && b_q.bytes() >= m * cfg.q_dim * 2
+                                && layer.o_w.q4_ptrs().is_some()
+                            {
+                                chk(crate::mini_blas::f32_to_bf16_device(
+                                    b_attn.as_f32_ptr(),
+                                    b_q.as_ptr(),
+                                    m * cfg.q_dim,
+                                    self.decode_stream,
+                                ))?;
+                                chk(layer.o_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                    b_attn.as_f32_ptr(),
+                                    b_q.as_ptr(),
+                                    b_proj.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                    self.decode_stream,
+                                ))?;
+                            } else {
+                                chk(layer.o_w.gemm_batch_w4a16_on_stream(
+                                    b_attn.as_f32_ptr(),
+                                    b_proj.as_f32_ptr(),
+                                    m as i32,
+                                    cfg.hidden as i32,
+                                    cfg.q_dim as i32,
+                                    self.decode_stream,
+                                ))?;
+                            }
                         } else {
                             if can_dp4a_q && layer.o_w.q4_ptrs().is_some() {
                                 chk(oktin_quantize_q8_g64_batch(
@@ -836,22 +905,54 @@ impl ResidentCudaEngine {
                             ))?;
                         } else {
                             if use_w4a16 && can_dp4a_hidden {
-                                chk(layer.gate_w.gemm_batch_w4a16_on_stream(
-                                    b_normed.as_f32_ptr(),
-                                    b_gate.as_f32_ptr(),
-                                    m as i32,
-                                    cfg.inter_dim as i32,
-                                    cfg.hidden as i32,
-                                    self.decode_stream,
-                                ))?;
-                                chk(layer.up_w.gemm_batch_w4a16_on_stream(
-                                    b_normed.as_f32_ptr(),
-                                    b_up.as_f32_ptr(),
-                                    m as i32,
-                                    cfg.inter_dim as i32,
-                                    cfg.hidden as i32,
-                                    self.decode_stream,
-                                ))?;
+                                // `b_proj` (`max_m * hidden * 4` B) is dead right after
+                                // `oktin_residual_add_rmsnorm` and always fits `m * hidden * 2` B.
+                                let use_bf16_in = b_proj.bytes() >= m * cfg.hidden * 2
+                                    && (layer.gate_w.q4_ptrs().is_some()
+                                        || layer.up_w.q4_ptrs().is_some());
+                                if use_bf16_in {
+                                    chk(crate::mini_blas::f32_to_bf16_device(
+                                        b_normed.as_f32_ptr(),
+                                        b_proj.as_ptr(),
+                                        m * cfg.hidden,
+                                        self.decode_stream,
+                                    ))?;
+                                    chk(layer.gate_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                        b_normed.as_f32_ptr(),
+                                        b_proj.as_ptr(),
+                                        b_gate.as_f32_ptr(),
+                                        m as i32,
+                                        cfg.inter_dim as i32,
+                                        cfg.hidden as i32,
+                                        self.decode_stream,
+                                    ))?;
+                                    chk(layer.up_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                        b_normed.as_f32_ptr(),
+                                        b_proj.as_ptr(),
+                                        b_up.as_f32_ptr(),
+                                        m as i32,
+                                        cfg.inter_dim as i32,
+                                        cfg.hidden as i32,
+                                        self.decode_stream,
+                                    ))?;
+                                } else {
+                                    chk(layer.gate_w.gemm_batch_w4a16_on_stream(
+                                        b_normed.as_f32_ptr(),
+                                        b_gate.as_f32_ptr(),
+                                        m as i32,
+                                        cfg.inter_dim as i32,
+                                        cfg.hidden as i32,
+                                        self.decode_stream,
+                                    ))?;
+                                    chk(layer.up_w.gemm_batch_w4a16_on_stream(
+                                        b_normed.as_f32_ptr(),
+                                        b_up.as_f32_ptr(),
+                                        m as i32,
+                                        cfg.inter_dim as i32,
+                                        cfg.hidden as i32,
+                                        self.decode_stream,
+                                    ))?;
+                                }
                             } else {
                                 if can_dp4a_hidden
                                     && (layer.gate_w.q4_ptrs().is_some()
@@ -894,20 +995,84 @@ impl ResidentCudaEngine {
                                 ))?;
                             }
                             if use_w4a16 && can_dp4a_inter {
-                                chk(oktin_swiglu_silu_mul(
-                                    b_gate.as_f32_ptr(),
-                                    b_up.as_f32_ptr(),
-                                    b_gate.as_f32_ptr(),
-                                    (m * cfg.inter_dim) as i32,
-                                ))?;
-                                chk(layer.down_w.gemm_batch_w4a16_on_stream(
-                                    b_gate.as_f32_ptr(),
-                                    b_proj.as_f32_ptr(),
-                                    m as i32,
-                                    cfg.hidden as i32,
-                                    cfg.inter_dim as i32,
-                                    self.decode_stream,
-                                ))?;
+                                let down_bf16_bytes = m * cfg.inter_dim * 2;
+                                // Prefer 1-launch fused `SwiGLU -> BF16` into the dead contiguous
+                                // `attn_arena` (`b_normed + b_q + b_k + b_v + b_attn`, 0 B extra
+                                // VRAM, fits `m * inter_dim * 2` on full chunks across major LLMs)
+                                // or `b_x_pairs`, and invoke BF16-in W4A16 directly so raw `b_gate`
+                                // is never passed as a fallback `d_x_f32`.
+                                let fused_dst = if let Some((dw, ds)) = layer.down_w.q4_ptrs() {
+                                    if attn_arena.bytes() >= down_bf16_bytes {
+                                        Some((dw, ds, attn_arena.as_ptr()))
+                                    } else if b_x_pairs.bytes() >= down_bf16_bytes {
+                                        Some((dw, ds, b_x_pairs.as_ptr()))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((dw, ds, dst_bf16)) = fused_dst {
+                                    chk(crate::mini_blas::swiglu_silu_mul_bf16_device(
+                                        b_gate.as_f32_ptr(),
+                                        b_up.as_f32_ptr(),
+                                        dst_bf16,
+                                        m * cfg.inter_dim,
+                                        self.decode_stream,
+                                    ))?;
+                                    chk(crate::mini_blas::q4_w4a16_prefill_bf16_in_device(
+                                        crate::mini_blas::Q4W4a16PrefillBf16Args {
+                                            d_weight_q4: dw,
+                                            d_scales_bf16: ds,
+                                            d_x_bf16: dst_bf16,
+                                            d_out: b_proj.as_f32_ptr(),
+                                            m,
+                                            n: cfg.hidden,
+                                            k: cfg.inter_dim,
+                                            stream: self.decode_stream,
+                                        },
+                                    ))?;
+                                } else {
+                                    chk(oktin_swiglu_silu_mul(
+                                        b_gate.as_f32_ptr(),
+                                        b_up.as_f32_ptr(),
+                                        b_gate.as_f32_ptr(),
+                                        (m * cfg.inter_dim) as i32,
+                                    ))?;
+                                    // Fallback: cast into dead `b_up` only when N is wide enough
+                                    // for multi-tile BF16 reuse to pay back the cast pass.
+                                    let amortize_down_cast = (cfg.hidden >= 2048 && m >= 128)
+                                        || (m * cfg.inter_dim * 4 > 4 * 1024 * 1024);
+                                    if amortize_down_cast
+                                        && layer.down_w.q4_ptrs().is_some()
+                                        && b_up.bytes() >= down_bf16_bytes
+                                    {
+                                        chk(crate::mini_blas::f32_to_bf16_device(
+                                            b_gate.as_f32_ptr(),
+                                            b_up.as_ptr(),
+                                            m * cfg.inter_dim,
+                                            self.decode_stream,
+                                        ))?;
+                                        chk(layer.down_w.gemm_batch_w4a16_bf16_in_on_stream(
+                                            b_gate.as_f32_ptr(),
+                                            b_up.as_ptr(),
+                                            b_proj.as_f32_ptr(),
+                                            m as i32,
+                                            cfg.hidden as i32,
+                                            cfg.inter_dim as i32,
+                                            self.decode_stream,
+                                        ))?;
+                                    } else {
+                                        chk(layer.down_w.gemm_batch_w4a16_on_stream(
+                                            b_gate.as_f32_ptr(),
+                                            b_proj.as_f32_ptr(),
+                                            m as i32,
+                                            cfg.hidden as i32,
+                                            cfg.inter_dim as i32,
+                                            self.decode_stream,
+                                        ))?;
+                                    }
+                                }
                             } else {
                                 if can_dp4a_inter && layer.down_w.q4_ptrs().is_some() {
                                     chk(oktin_swiglu_silu_mul_quantize_q8_g64_batch(
@@ -1801,8 +1966,20 @@ mod prefill_chunk_tests {
         };
 
         let avail = crate::mini_blas::q4_w4a16_is_available();
+        let disabled = std::env::var("OKTIN_CUDA_DISABLE_W4A16").ok().as_deref() == Some("1");
+        let sm_ver = crate::resident::cuda_sm_version()
+            .map(|(maj, min)| maj * 10 + min)
+            .unwrap_or(0);
+        if sm_ver >= 80 && !disabled {
+            assert!(
+                avail,
+                "W4A16 prefill must be available on sm_80+ when OKTIN_CUDA_DISABLE_W4A16 != 1"
+            );
+        }
         let cases: &[(usize, usize, usize)] = &[
             (64, 128, 64),
+            (65, 130, 128),
+            (64, 192, 192),
             (128, 128, 256),
             (129, 1024, 256),
             (256, 1024, 2048),
@@ -1946,6 +2123,107 @@ mod prefill_chunk_tests {
                 cos >= 0.99999 && rel_to_peak <= 2.5e-2,
                 "W4A16 parity failed for M={m} N={n} K={k}: cos={cos:.8} max_abs={max_abs:.4e} rel_to_peak={rel_to_peak:.4e}"
             );
+
+            // Verify BF16-input W4A16 path matches FP32-input W4A16 bit-for-bit.
+            let d_x_bf16 = DeviceBuf::alloc(m * k * 2).expect("alloc x_bf16");
+            let d_out_bf16 = DeviceBuf::alloc(m * n * 4).expect("alloc out_bf16");
+            let rc_cast = unsafe {
+                crate::mini_blas::f32_to_bf16_device(
+                    d_x.as_f32_ptr(),
+                    d_x_bf16.as_ptr(),
+                    m * k,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc_cast, 0, "f32_to_bf16 cast failed for M={m} K={k}");
+            let rc_bf16 = unsafe {
+                crate::mini_blas::q4_w4a16_prefill_bf16_in_device(
+                    crate::mini_blas::Q4W4a16PrefillBf16Args {
+                        d_weight_q4: d_w.as_ptr() as *const u8,
+                        d_scales_bf16: d_s.as_ptr(),
+                        d_x_bf16: d_x_bf16.as_ptr(),
+                        d_out: d_out_bf16.as_f32_ptr(),
+                        m,
+                        n,
+                        k,
+                        stream: std::ptr::null_mut(),
+                    },
+                )
+            };
+            assert_eq!(
+                rc_bf16, 0,
+                "W4A16 BF16-in launch failed for M={m} N={n} K={k}"
+            );
+            let mut h_out_bf16 = vec![0.0f32; m * n];
+            unsafe {
+                assert_eq!(oktin_cuda_synchronize(), 0);
+                assert_eq!(
+                    oktin_cuda_memcpy_d2h(
+                        h_out_bf16.as_mut_ptr() as *mut c_void,
+                        d_out_bf16.as_ptr(),
+                        m * n * 4,
+                    ),
+                    0
+                );
+            }
+            for &row in &check_rows {
+                for col in 0..n {
+                    let a = h_out[row * n + col];
+                    let b = h_out_bf16[row * n + col];
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "W4A16 BF16-in mismatch vs FP32-in at M={m} N={n} K={k} ({row}, {col}): f32_in={a} bf16_in={b}"
+                    );
+                }
+            }
+        }
+
+        // Verify fused `swiglu_silu_mul_bf16_device` parity against FP32 SwiGLU + BF16 cast.
+        {
+            let len = 4099usize; // intentionally non-multiple of 4 to cover scalar tail
+            let h_gate = make_data(len, 0x51A1_0001);
+            let h_up = make_data(len, 0x51A1_0002);
+            let d_gate = DeviceBuf::upload_bytes(unsafe {
+                std::slice::from_raw_parts(h_gate.as_ptr() as *const u8, len * 4)
+            })
+            .expect("upload gate");
+            let d_up = DeviceBuf::upload_bytes(unsafe {
+                std::slice::from_raw_parts(h_up.as_ptr() as *const u8, len * 4)
+            })
+            .expect("upload up");
+            let d_bf16 = DeviceBuf::alloc(len * 2).expect("alloc swiglu bf16");
+            let rc = unsafe {
+                crate::mini_blas::swiglu_silu_mul_bf16_device(
+                    d_gate.as_f32_ptr(),
+                    d_up.as_f32_ptr(),
+                    d_bf16.as_ptr(),
+                    len,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0, "swiglu_silu_mul_bf16_device failed");
+            let mut h_got = vec![0u16; len];
+            unsafe {
+                assert_eq!(oktin_cuda_synchronize(), 0);
+                assert_eq!(
+                    oktin_cuda_memcpy_d2h(
+                        h_got.as_mut_ptr() as *mut c_void,
+                        d_bf16.as_ptr(),
+                        len * 2,
+                    ),
+                    0
+                );
+            }
+            for i in 0..len {
+                let g = h_gate[i];
+                let ref_val = (g / (1.0f32 + (-g).exp())) * h_up[i];
+                let got_val = bf16_to_f32(h_got[i]);
+                assert!(
+                    (got_val - ref_val).abs() <= 1e-2 * (1.0 + ref_val.abs()),
+                    "swiglu_silu_mul_bf16[{i}]: got={got_val} ref={ref_val}"
+                );
+            }
         }
     }
 }

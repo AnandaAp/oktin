@@ -105,6 +105,21 @@ pub fn choose_split_k_min_seq(sm_count: usize, num_heads: usize) -> usize {
     }
 }
 
+/// Saturation gate for the fused `oktin_q4_gemv_swiglu_q8_dp4a` decode kernel.
+///
+/// The fused kernel launches `inter_dim / 64` CTAs (1 CTA per 64-element Q8 group). On
+/// mid-range GPUs (`sm_count < 80`, e.g. RTX 3050 / T4 / L4), 2 CTAs/SM suffices to hide
+/// GDDR6 latency. On high-SM HBM GPUs (`sm_count >= 80`, e.g. A100 108 SMs / H100 132 SMs),
+/// requiring 3 CTAs/SM avoids both SM under-utilization on small models (Qwen3-1.7B) and
+/// 2-vs-3 wave tail imbalance on medium widths (e.g. 17,408 on 132-SM H100).
+#[inline]
+pub fn should_use_fused_swiglu_q8(inter_dim: usize, sm_count: usize) -> bool {
+    let min_ctas_per_sm = if sm_count >= 80 { 3 } else { 2 };
+    inter_dim > 0
+        && inter_dim.is_multiple_of(64)
+        && (sm_count == 0 || (inter_dim / 64) >= sm_count.saturating_mul(min_ctas_per_sm))
+}
+
 /// Pure Split-K partition selector: targets ~4 blocks per SM when `num_heads < 4 * sm_count`
 /// so long-context decode saturates mid-range (T4 40 SMs) and datacenter (L4 58 SMs / A100 108 SMs) GPUs.
 /// Returns `1` (disabled) for unsupported `head_dim` or short `max_seq`.
@@ -3619,6 +3634,31 @@ mod splitk_policy_tests {
         // Non-GQA / high-GQA falls back to num_heads
         assert_eq!(choose_split_k_raw_gqa(108, 40, 40, 128, 20480, true), 16);
         assert_eq!(choose_split_k_raw_gqa(108, 40, 0, 128, 20480, true), 1);
+    }
+
+    #[test]
+    fn test_should_use_fused_swiglu_q8_sm_gate() {
+        // A100 (108 SMs, >= 80 tier -> threshold >= 324 CTAs / inter_dim >= 20,736):
+        // Small/medium widths skip fused Q8 to avoid SM under-fill and 2-vs-3 tail imbalance; 32B enabled.
+        assert!(!should_use_fused_swiglu_q8(6144, 108));
+        assert!(!should_use_fused_swiglu_q8(17408, 108));
+        assert!(!should_use_fused_swiglu_q8(18944, 108));
+        assert!(should_use_fused_swiglu_q8(25600, 108));
+        // H100 (132 SMs -> threshold >= 396 CTAs / inter_dim >= 25,344):
+        assert!(!should_use_fused_swiglu_q8(17408, 132));
+        assert!(should_use_fused_swiglu_q8(25600, 132));
+        // L4 (58 SMs, < 80 tier -> threshold >= 116 CTAs / inter_dim >= 7,424):
+        assert!(!should_use_fused_swiglu_q8(6144, 58));
+        assert!(should_use_fused_swiglu_q8(12288, 58));
+        assert!(should_use_fused_swiglu_q8(17408, 58));
+        // T4 (40 SMs -> threshold >= 80 CTAs) & MX130 (3 SMs): Qwen3-1.7B enabled.
+        assert!(should_use_fused_swiglu_q8(6144, 40));
+        assert!(should_use_fused_swiglu_q8(17408, 40));
+        assert!(should_use_fused_swiglu_q8(6144, 3));
+        // Unknown sm_count (0) allows valid multiples of 64; invalid widths rejected.
+        assert!(should_use_fused_swiglu_q8(6144, 0));
+        assert!(!should_use_fused_swiglu_q8(0, 40));
+        assert!(!should_use_fused_swiglu_q8(6140, 40));
     }
 
     #[cfg(feature = "cuda")]

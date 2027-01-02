@@ -63,7 +63,8 @@ static __device__ __forceinline__ void ffn_q8_epilogue(float (&acc)[2][4][4], fl
 #pragma unroll
         for (int i = 16; i; i /= 2)
             peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, i));
-        float scale = peak * (1.f / 127.f), inv = peak > 0 ? 127.f / peak : 0.f;
+        float scale = (peak > 1e-30f) ? (peak * (1.f / 127.f)) : 0.f;
+        float inv = (peak > 1e-30f) ? (127.f / peak) : 0.f;
         int qa = max(-127, min(127, __float2int_rn(a * inv)));
         int qb = max(-127, min(127, __float2int_rn(b * inv)));
         int sum = qa + qb;

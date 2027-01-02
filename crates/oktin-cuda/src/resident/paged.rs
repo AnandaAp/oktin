@@ -163,15 +163,11 @@ impl PagedScratch {
     }
 }
 
-fn prefill_buffers(sc: &PrefillScratch) -> [&DeviceBuf; 13] {
+fn prefill_buffers(sc: &PrefillScratch) -> [&DeviceBuf; 9] {
     [
         &sc.b_tokens,
         &sc.b_hidden,
-        &sc.b_normed,
-        &sc.b_q,
-        &sc.b_k,
-        &sc.b_v,
-        &sc.b_attn,
+        &sc.attn_arena,
         &sc.b_proj,
         &sc.b_gate,
         &sc.b_up,
@@ -1279,21 +1275,7 @@ mod tests {
         .iter()
         .filter_map(|b| b.as_ref())
         .collect();
-        buffers.extend([
-            &sc.b_tokens,
-            &sc.b_hidden,
-            &sc.b_normed,
-            &sc.b_q,
-            &sc.b_k,
-            &sc.b_v,
-            &sc.b_attn,
-            &sc.b_proj,
-            &sc.b_gate,
-            &sc.b_up,
-            &sc.b_x_pairs,
-            &sc.b_x_scales,
-            &sc.b_x_bias,
-        ]);
+        buffers.extend(prefill_buffers(sc));
         for buf in buffers {
             let mut raw = vec![255u8; buf.bytes()];
             let rc =
