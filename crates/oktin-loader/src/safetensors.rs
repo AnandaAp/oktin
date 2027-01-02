@@ -14,7 +14,7 @@ fn string_array_in(obj: &BTreeMap<String, JsonValue>, key: &str) -> Vec<String> 
         .unwrap_or_default()
 }
 
-fn is_non_text_tower_name(name: &str) -> bool {
+pub(crate) fn is_non_text_tower_name(name: &str) -> bool {
     name == "model.visual"
         || name == "visual"
         || name.starts_with("model.visual.")

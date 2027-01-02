@@ -213,6 +213,54 @@ pub fn quantize_group64_bf16scale(
     quantize_group64_scalar_core::<true>(group_bf16, out_packed)
 }
 
+/// Quantizes a 3D BF16 expert tensor `[num_experts, out_dim, in_dim]` into a single flattened
+/// `[num_experts * out_dim, in_dim]` `Q4_G64` payload and little-endian BF16 scale bytes.
+///
+/// Outputs row-major packed nibbles and little-endian BF16 scales.
+/// Wraps `quantize_group64_bf16scale` so CPU and CUDA share bit-exact quantization and layout.
+pub fn quantize_bf16_3d_flattened_bf16scale(
+    raw: &[u8],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !in_dim.is_multiple_of(Q4_GROUP_SIZE) {
+        return None;
+    }
+    let total_rows = num_experts.checked_mul(out_dim)?;
+    let req_bytes = total_rows.checked_mul(in_dim)?.checked_mul(2)?;
+    if raw.len() != req_bytes {
+        return None;
+    }
+    if total_rows == 0 || in_dim == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let groups_per_row = in_dim / Q4_GROUP_SIZE;
+    let packed_per_row = in_dim / 2;
+    let total_groups = total_rows.checked_mul(groups_per_row)?;
+    let mut packed = vec![0u8; total_rows.checked_mul(packed_per_row)?];
+    let mut scales_bf16 = vec![0u8; total_groups.checked_mul(2)?];
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    for row in 0..total_rows {
+        let row_in = &raw[row * in_dim * 2..(row + 1) * in_dim * 2];
+        let row_packed = &mut packed[row * packed_per_row..(row + 1) * packed_per_row];
+        let row_scales = &mut scales_bf16[row * groups_per_row * 2..(row + 1) * groups_per_row * 2];
+        for g in 0..groups_per_row {
+            let group_in = &row_in[g * 128..(g + 1) * 128];
+            let group_out = &mut row_packed[g * 32..(g + 1) * 32];
+            let (s_bits, _) = quantize_group64_bf16scale(group_in, group_out, use_avx2);
+            row_scales[g * 2..g * 2 + 2].copy_from_slice(&s_bits.to_le_bytes());
+        }
+    }
+
+    Some((packed, scales_bf16))
+}
+
 type TilePairFn<'a> = &'a (dyn Fn(usize, &mut [u8], &mut [f32]) + Sync);
 
 /// Shared Rayon parallel chunk driver for `(packed, scales)` pairs so `from_bf16_bytes`,
@@ -1586,5 +1634,65 @@ mod tests {
             assert_eq!(direct.packed, expected.packed);
             assert_eq!(direct.scales, expected.scales);
         }
+    }
+
+    #[test]
+    fn test_quantize_bf16_3d_flattened_bf16scale_parity() {
+        let num_experts = 3usize;
+        let out_dim = 4usize;
+        let in_dim = 128usize;
+        let total_rows = num_experts * out_dim;
+        let mut raw = Vec::with_capacity(total_rows * in_dim * 2);
+        for i in 0..(total_rows * in_dim) {
+            let v = (((i * 17) % 101) as f32 - 50.0) * 0.03;
+            let bits = (v.to_bits() >> 16) as u16;
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        let (packed, scales) =
+            quantize_bf16_3d_flattened_bf16scale(&raw, num_experts, out_dim, in_dim).unwrap();
+        assert_eq!(packed.len(), total_rows * (in_dim / 2));
+        assert_eq!(scales.len(), total_rows * (in_dim / 64) * 2);
+
+        // Verify bit-exact parity against both scalar and AVX2 (when available) paths.
+        let mut ref_group = [0u8; 32];
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+        let mut avx_group = [0u8; 32];
+        for row in 0..total_rows {
+            for g in 0..(in_dim / 64) {
+                let start = (row * in_dim + g * 64) * 2;
+                let (s_bits, _) =
+                    quantize_group64_bf16scale(&raw[start..start + 128], &mut ref_group, false);
+                let p_off = row * (in_dim / 2) + g * 32;
+                let s_off = (row * (in_dim / 64) + g) * 2;
+                assert_eq!(&packed[p_off..p_off + 32], &ref_group);
+                assert_eq!(&scales[s_off..s_off + 2], &s_bits.to_le_bytes());
+                if has_avx2 {
+                    let (s_avx, _) =
+                        quantize_group64_bf16scale(&raw[start..start + 128], &mut avx_group, true);
+                    assert_eq!(&avx_group, &ref_group);
+                    assert_eq!(s_avx, s_bits);
+                }
+            }
+        }
+        // Misaligned in_dim, short buffer, and oversized buffer must return None.
+        assert!(quantize_bf16_3d_flattened_bf16scale(&raw, num_experts, out_dim, 96).is_none());
+        assert!(
+            quantize_bf16_3d_flattened_bf16scale(
+                &raw[..raw.len() - 2],
+                num_experts,
+                out_dim,
+                in_dim
+            )
+            .is_none()
+        );
+        let mut oversized = raw.clone();
+        oversized.extend_from_slice(&[0u8; 2]);
+        assert!(
+            quantize_bf16_3d_flattened_bf16scale(&oversized, num_experts, out_dim, in_dim)
+                .is_none()
+        );
     }
 }

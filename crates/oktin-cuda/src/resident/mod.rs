@@ -4090,7 +4090,7 @@ mod qwen4_moe_cuda_tests {
     fn test_qwen4_hybrid_vram_layout_35b_a3b() {
         // Exact Qwen4-35B-A3B parameters at ctx=16384 with BF16 full-attn KV:
         // 10 full-attn layers (kv_heads=2, head_dim=256), 30 GDN layers (v_heads=32, k=128, v=128,
-        // conv_dim=8192, conv_k=4), 10 QSA indexers (head_dim=64, compress_ratio=16),
+        // conv_dim=8192, conv_k=4), 10 QSA indexers (head_dim=128, compress_ratio=4),
         // layer-1 PLE (hc=4, hidden=2048, kernel=4, dilation=3), 1 GiB scratch.
         let layout = Qwen4HybridVramLayout::compute(
             10,
@@ -4099,8 +4099,8 @@ mod qwen4_moe_cuda_tests {
             2,
             256,
             2,
-            64,
-            16,
+            128,
+            4,
             32,
             128,
             128,
@@ -4118,8 +4118,8 @@ mod qwen4_moe_cuda_tests {
         assert_eq!(layout.gdn_state_bytes, 65_863_680);
         // 4 * 2048 * 9 * 4 = 294,912 B (288 KiB)
         assert_eq!(layout.ple_state_bytes, 294_912);
-        // 10 * (1024 * 64 * 2 + 16 * 64 * 4) = 10 * (131,072 + 4,096) = 1,351,680 B (~1.29 MiB)
-        assert_eq!(layout.qsa_indexer_bytes, 1_351_680);
+        // 10 * (4096 * 128 * 2 + 4 * 128 * 4) = 10 * (1,048,576 + 2,048) = 10,506,240 B (~10.02 MiB)
+        assert_eq!(layout.qsa_indexer_bytes, 10_506_240);
         // Total state + scratch < 1.40 GiB so 18.02 GiB weights + state fits cleanly in 24 GiB L4.
         assert!(layout.total_state_and_scratch_bytes() < 1500 * 1024 * 1024);
     }

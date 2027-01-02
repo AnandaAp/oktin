@@ -11,6 +11,22 @@ pub const Q4_CACHE_MAGIC: [u8; 8] = *b"OKTQ4C01";
 pub const Q4_CACHE_VERSION_V1: u32 = 1;
 pub const Q4_CACHE_VERSION: u32 = 2;
 pub const Q4_CACHE_VERSION_V3: u32 = 3;
+
+/// Returns `true` when a Qwen4-MoE tensor must be skipped during `.oktin` cache quantization
+/// (all non-text towers via `is_non_text_tower_name`, plus host-mmap'd PLE n-gram embedding tables).
+pub fn is_qwen4_skipped_cache_tensor(name: &str) -> bool {
+    if crate::safetensors::is_non_text_tower_name(name) {
+        return true;
+    }
+    let bare = name
+        .strip_prefix("model.language_model.")
+        .or_else(|| name.strip_prefix("language_model."))
+        .unwrap_or(name);
+    crate::safetensors::is_non_text_tower_name(bare)
+        || bare.contains(".ple.ple_embedding.ngram_embedding.shard_")
+        || bare.ends_with(".ple.ple_embedding.ngram_embedding.weight")
+}
+
 pub const Q4_CACHE_HEADER_SIZE_V1: usize = 32;
 pub const Q4_CACHE_HEADER_SIZE: usize = 48;
 pub const Q4_CACHE_HEADER_SIZE_V3: usize = 64;
@@ -1706,6 +1722,121 @@ mod tests {
             mapped.get_typed("model.layers.0.mlp.down_proj").unwrap();
         assert_eq!(kind, PackingLayout::Mul1Trellis16x16);
         assert_eq!((out_d, in_d, data.len(), sc.len()), (16, 16, 256, 4));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_q4_cache_v3_flattened_3d_expert_roundtrip() {
+        assert!(is_qwen4_skipped_cache_tensor(
+            "model.visual.patch_embed.weight"
+        ));
+        assert!(is_qwen4_skipped_cache_tensor(
+            "model.vision_tower.blocks.0.attn.weight"
+        ));
+        assert!(is_qwen4_skipped_cache_tensor("vision_model.encoder.weight"));
+        assert!(is_qwen4_skipped_cache_tensor(
+            "model.mtp.layers.0.mlp.weight"
+        ));
+        assert!(is_qwen4_skipped_cache_tensor("mtp.layers.0.mlp.weight"));
+        assert!(is_qwen4_skipped_cache_tensor(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+        ));
+        assert!(is_qwen4_skipped_cache_tensor(
+            "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+        ));
+        assert!(!is_qwen4_skipped_cache_tensor(
+            "model.layers.0.mlp.experts.gate_up_proj"
+        ));
+        assert!(!is_qwen4_skipped_cache_tensor(
+            "model.layers.1.ple.key_proj.weight"
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_qwen4_v3_3d_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let num_experts = 4usize;
+        let out_dim = 16usize;
+        let in_dim = 64usize;
+        let flat_rows = num_experts * out_dim;
+        // Distinct per-row pattern catches any row permutation or truncation.
+        let mut q4_data = vec![0u8; flat_rows * (in_dim / 2)];
+        for (i, b) in q4_data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let mut scales_bf16 = vec![0u8; flat_rows * (in_dim / 64) * 2];
+        for (i, b) in scales_bf16.iter_mut().enumerate() {
+            *b = ((i * 7 + 13) % 241) as u8;
+        }
+
+        // RowMajor matches quantize_bf16_3d_flattened_bf16scale output (v2 format).
+        let path_rm = dir.join("qwen4_3d_experts_rowmajor.oktin");
+        let meta_rm = Q4CacheMetadata {
+            packing_layout: PackingLayout::RowMajor,
+            ..Default::default()
+        };
+        let mut writer = Q4CacheWriter::create(&path_rm, 0xCAFE_BABE, meta_rm).unwrap();
+        writer
+            .write_entry(&Q4CacheEntry {
+                name: "model.layers.0.mlp.experts.gate_up_proj",
+                out_dim: flat_rows,
+                in_dim,
+                q4_data: &q4_data,
+                scales_bf16: &scales_bf16,
+            })
+            .unwrap();
+        writer.finish().unwrap();
+
+        let bytes_rm = fs::read(&path_rm).unwrap();
+        let report_rm = verify_q4_cache_bytes(&bytes_rm, 0xCAFE_BABE);
+        assert!(report_rm.valid, "errors={:?}", report_rm.errors);
+        assert_eq!(report_rm.version, Q4_CACHE_VERSION);
+        let mapped_rm = Q4CacheMmap::open_verified(&path_rm, 0xCAFE_BABE).unwrap();
+        let (kind_rm, out_d_rm, in_d_rm, got_q4_rm, got_s_rm) = mapped_rm
+            .get_typed("model.layers.0.mlp.experts.gate_up_proj")
+            .unwrap();
+        assert_eq!(kind_rm, PackingLayout::RowMajor);
+        assert_eq!((out_d_rm, in_d_rm), (flat_rows, in_dim));
+        assert_eq!(got_q4_rm, q4_data.as_slice());
+        assert_eq!(got_s_rm, scales_bf16.as_slice());
+
+        // Tiled16Row emits v3 format and requires 16-row alignment.
+        assert_eq!(flat_rows % 16, 0);
+        let path_v3 = dir.join("qwen4_3d_experts_v3.oktin");
+        let meta_v3 = Q4CacheMetadata {
+            packing_layout: PackingLayout::Tiled16Row,
+            ..Default::default()
+        };
+        let mut writer_v3 = Q4CacheWriter::create(&path_v3, 0xCAFE_BABE, meta_v3).unwrap();
+        writer_v3
+            .write_entry(&Q4CacheEntry {
+                name: "model.layers.0.mlp.experts.gate_up_proj",
+                out_dim: flat_rows,
+                in_dim,
+                q4_data: &q4_data,
+                scales_bf16: &scales_bf16,
+            })
+            .unwrap();
+        writer_v3.finish().unwrap();
+
+        let bytes_v3 = fs::read(&path_v3).unwrap();
+        let report_v3 = verify_q4_cache_bytes(&bytes_v3, 0xCAFE_BABE);
+        assert!(report_v3.valid, "errors={:?}", report_v3.errors);
+        assert_eq!(report_v3.version, Q4_CACHE_VERSION_V3);
+        let mapped_v3 = Q4CacheMmap::open_verified(&path_v3, 0xCAFE_BABE).unwrap();
+        let (kind_v3, out_d_v3, in_d_v3, got_q4_v3, got_s_v3) = mapped_v3
+            .get_typed("model.layers.0.mlp.experts.gate_up_proj")
+            .unwrap();
+        assert_eq!(kind_v3, PackingLayout::Tiled16Row);
+        assert_eq!((out_d_v3, in_d_v3), (flat_rows, in_dim));
+        assert_eq!(got_q4_v3, q4_data.as_slice());
+        assert_eq!(got_s_v3, scales_bf16.as_slice());
 
         let _ = fs::remove_dir_all(&dir);
     }

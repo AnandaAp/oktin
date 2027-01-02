@@ -204,6 +204,147 @@ pub fn load_resident_cuda_with_options_and_label(
         .saturating_mul(256)
         .saturating_mul(16)
         .max(64 * 1024 * 1024);
+
+    // Fail-closed hybrid VRAM admission for Qwen4-MoE (weights + full-attn KV + GDN + QSA + PLE
+    // + 1 GiB scratch + 1024 MiB safety margin per qwen4_moe_design_doc.md).
+    if oktin_loader::arch::ModelArch::from_model_type(&meta.model_type)
+        == oktin_loader::arch::ModelArch::Qwen4Moe
+    {
+        let la = meta.linear_attention.as_ref();
+        let num_full = if !meta.layer_types.is_empty() {
+            meta.layer_types
+                .iter()
+                .filter(|t| t.eq_ignore_ascii_case("full_attention"))
+                .count()
+        } else if let Some(interval) = la.map(|c| c.full_attention_interval).filter(|&v| v > 0) {
+            n_layers / interval
+        } else {
+            return Err(
+                "qwen4_missing_layer_types: layer_types and full_attention_interval are both unset"
+                    .to_string(),
+            );
+        };
+        if num_full == 0 {
+            return Err("qwen4_invalid_layer_types: zero full_attention layers found".to_string());
+        }
+        let num_gdn = n_layers.saturating_sub(num_full);
+        let full_head_dim = meta.head_dim.filter(|&d| d > 0).unwrap_or(256);
+        let gdn_k_heads = la.map(|c| c.num_key_heads).filter(|&v| v > 0).unwrap_or(16);
+        let gdn_v_heads = la
+            .map(|c| c.num_value_heads)
+            .filter(|&v| v > 0)
+            .unwrap_or(32);
+        let gdn_k_dim = la.map(|c| c.key_head_dim).filter(|&v| v > 0).unwrap_or(128);
+        let gdn_v_dim = la
+            .map(|c| c.value_head_dim)
+            .filter(|&v| v > 0)
+            .unwrap_or(128);
+        let gdn_conv_dim = 2 * gdn_k_heads * gdn_k_dim + gdn_v_heads * gdn_v_dim;
+        let gdn_conv_kernel = la
+            .map(|c| c.conv_kernel_dim)
+            .filter(|&v| v > 0)
+            .unwrap_or(4);
+        let indexer_head_dim = if meta.indexer_head_dim > 0 {
+            meta.indexer_head_dim
+        } else {
+            128
+        };
+        let indexer_compress_ratio = if meta.indexer_compress_ratio > 0 {
+            meta.indexer_compress_ratio
+        } else {
+            4
+        };
+        let hc_count = if meta.hc_count > 0 { meta.hc_count } else { 4 };
+        let ple_conv_kernel = if meta.ple_conv_kernel_size > 0 {
+            meta.ple_conv_kernel_size
+        } else {
+            4
+        };
+        const QWEN4_PLE_CONV_DILATION: usize = 3;
+
+        // Include 2D and 3D text tensors while skipping vision, MTP, and host-mmap'd PLE shards.
+        // Keep embed_tokens in BF16 (unscaled by gpu_frac); quantize remaining layers at 17/64.
+        let mut embed_bf16_bytes = 0u64;
+        let mut quantizable_bf16_bytes = 0u64;
+        for e in entries {
+            if oktin_loader::q4_cache::is_qwen4_skipped_cache_tensor(&e.name) {
+                continue;
+            }
+            if e.shape.len() != 2 && e.shape.len() != 3 {
+                continue;
+            }
+            let elem_count: u64 = e
+                .shape
+                .iter()
+                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
+            let bf16_bytes = elem_count.saturating_mul(2);
+            if e.name.ends_with("embed_tokens.weight") {
+                embed_bf16_bytes = embed_bf16_bytes.saturating_add(bf16_bytes);
+            } else {
+                quantizable_bf16_bytes = quantizable_bf16_bytes.saturating_add(bf16_bytes);
+            }
+        }
+        let qwen4_weights_bytes = embed_bf16_bytes.saturating_add(
+            quantizable_bf16_bytes.saturating_mul(17) / 64 * gpu_frac_num / gpu_frac_den,
+        );
+
+        // Approximate KV bytes per element: Bf16=2, Q8/Affine8=1 (+scale overhead below),
+        // K8V4/Turbo/Affine4 conservatively use 1 (~0.75 actual).
+        let kv_bpe = match kv_quant {
+            oktin_protocol::KvMode::Bf16 => 2usize,
+            _ => 1usize,
+        };
+        let layout = oktin_cuda::resident::Qwen4HybridVramLayout::compute(
+            num_full,
+            num_gdn,
+            max_seq,
+            meta.num_key_value_heads.max(1) as usize,
+            full_head_dim,
+            kv_bpe,
+            indexer_head_dim,
+            indexer_compress_ratio,
+            gdn_v_heads,
+            gdn_k_dim,
+            gdn_v_dim,
+            gdn_conv_dim,
+            gdn_conv_kernel,
+            hc_count,
+            meta.hidden_size.max(1) as usize,
+            ple_conv_kernel,
+            QWEN4_PLE_CONV_DILATION,
+            1024 * 1024 * 1024,
+        );
+        // Add BF16 group-64 scale overhead (~3.125%) for 8-bit KV modes.
+        let kv_scale_bytes = match kv_quant {
+            oktin_protocol::KvMode::Q8 | oktin_protocol::KvMode::Affine8 => {
+                layout.full_attn_kv_bytes.div_ceil(32)
+            }
+            _ => 0u64,
+        };
+        let required_bytes = qwen4_weights_bytes
+            .saturating_add(layout.full_attn_kv_bytes)
+            .saturating_add(kv_scale_bytes)
+            .saturating_add(layout.qsa_indexer_bytes)
+            .saturating_add(layout.gdn_state_bytes)
+            .saturating_add(layout.ple_state_bytes)
+            .saturating_add(layout.scratch_bytes);
+        // Round required up and free down for strict fail-closed admission.
+        let required_mb = required_bytes.div_ceil(1024 * 1024);
+        let free_mb = free_vram_bytes / (1024 * 1024);
+        if free_mb < required_mb.saturating_add(1024) {
+            return Err(format!(
+                "vram_insufficient_for_resident_qwen4: free={free_mb} MiB < required={required_mb} MiB + 1024 MiB margin"
+            ));
+        }
+        // Fail fast before falling through to the dense self_attn/model.norm loader below.
+        // Keep a direct reference to the 3D BF16 expert quantization helper for GPU wiring.
+        let _qwen4_3d_quant_fn: fn(&[u8], usize, usize, usize) -> Option<(Vec<u8>, Vec<u8>)> =
+            oktin_quant::quant::quantize_bf16_3d_flattened_bf16scale;
+        return Err(
+            "qwen4_cuda_resident_loader_unwired: hybrid VRAM admission passed, but full ResidentCudaEngine Qwen4-MoE forward-path wiring requires CUDA host verification"
+                .to_string(),
+        );
+    }
     // Warm `.oktin` cache hits require no quantization staging buffers; only admit on cold loads.
     let quant_backend = std::cell::Cell::new(if use_q4 && q4_cache.is_none() {
         crate::cold_load::admit_gpu_quantization(
