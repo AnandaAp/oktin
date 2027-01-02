@@ -477,12 +477,12 @@ const Q8_MIN_NORMAL_GROUP: f32 = 1e-36;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const Q8_MAX_FINITE_GROUP: f32 = 1e35;
 
-/// Returns a task row count rounded up to a multiple of 8 (for 8-row/2-tile SIMD streams and FFN `TILE = 256`).
+/// Returns a task row count rounded up to a multiple of 16 (for 16-row VNNI tiles, 8-row/4-row SIMD streams, and FFN `TILE = 256`).
 #[inline]
 fn aligned_rows_per_task(out_dim: usize, threads: usize) -> usize {
     (out_dim / (threads.max(1) * 4))
         .max(MIN_ROWS_PER_TASK)
-        .next_multiple_of(8)
+        .next_multiple_of(16)
 }
 
 /// Executes single-token `Q`, `K`, and `V` projections inside a single flat Rayon parallel
